@@ -1,0 +1,3508 @@
+diff -urN '--exclude=.patched' orig/include/bios_disk.h dosbox-0.74-3/include/bios_disk.h
+--- orig/include/bios_disk.h	2019-06-25 16:15:09.000000000 +0800
++++ dosbox-0.74-3/include/bios_disk.h	2026-12-13 22:12:40.745269100 +0800
+@@ -59,6 +59,8 @@
+ 
+ 	bool hardDrive;
+ 	bool active;
++	bool readOnly = false;
++	bool changed = false;
+ 	FILE *diskimg;
+ 	Bit8u diskname[512];
+ 	Bit8u floppytype;
+diff -urN '--exclude=.patched' orig/include/dos_system.h dosbox-0.74-3/include/dos_system.h
+--- orig/include/dos_system.h	2019-05-03 01:01:20.000000000 +0800
++++ dosbox-0.74-3/include/dos_system.h	2026-12-13 22:04:55.395129300 +0800
+@@ -236,6 +236,8 @@
+ 	virtual Bits UnMount(void)=0;
+ 
+ 	char * GetInfo(void);
++	bool WriteProtected() const;
++	bool readOnly = false;
+ 	char curdir[DOS_PATHLENGTH];
+ 	char info[256];
+ 	/* Can be overridden for example in iso images */
+diff -urN '--exclude=.patched' orig/include/paging.h dosbox-0.74-3/include/paging.h
+--- orig/include/paging.h	2019-06-18 23:39:08.000000000 +0800
++++ dosbox-0.74-3/include/paging.h	2026-12-13 15:50:21.123530200 +0800
+@@ -30,7 +30,7 @@
+ 
+ // disable this to reduce the size of the TLB
+ // NOTE: does not work with the dynamic core (dynrec is fine)
+-#define USE_FULL_TLB
++#undef USE_FULL_TLB
+ 
+ class PageDirectory;
+ 
+diff -urN '--exclude=.patched' orig/include/render.h dosbox-0.74-3/include/render.h
+--- orig/include/render.h	2019-05-03 01:01:20.000000000 +0800
++++ dosbox-0.74-3/include/render.h	2026-12-13 15:50:21.138707700 +0800
+@@ -23,7 +23,7 @@
+ // 1: complex scalers off, scaler cache off, all simple scalers on
+ // 2: complex scalers off, scaler cache on
+ // 3: complex scalers on
+-#define RENDER_USE_ADVANCED_SCALERS 3
++#define RENDER_USE_ADVANCED_SCALERS 0
+ 
+ #include "../src/gui/render_scalers.h"
+ 
+diff -urN '--exclude=.patched' orig/src/cpu/core_dynrec/cache.h dosbox-0.74-3/src/cpu/core_dynrec/cache.h
+--- orig/src/cpu/core_dynrec/cache.h	2019-05-03 01:01:16.000000000 +0800
++++ dosbox-0.74-3/src/cpu/core_dynrec/cache.h	2026-12-13 22:09:13.572823800 +0800
+@@ -18,6 +18,7 @@
+ 
+ 
+ class CodePageHandlerDynRec;	// forward
++#define WMMEM 64
+ 
+ // basic cache block representation
+ class CacheBlockDynRec {
+@@ -39,11 +40,9 @@
+ 		Bit8u * start;			// where in the cache are we
+ 		Bitu size;
+ 		CacheBlockDynRec * next;
+-		// writemap masking maskpointer/start/length
+-		// to allow holes in the writemap
+-		Bit8u * wmapmask;
++		Bit8u * wmapmask;		// holes in the write map for variable immediates
+ 		Bit16u maskstart;
+-		Bit16u masklen;
++		bool big;			// default operand/address size at translation
+ 	} cache;
+ 	struct {
+ 		Bitu index;
+@@ -65,6 +64,7 @@
+ 		CacheBlockDynRec * running;		// the last block that was entered for execution
+ 	} block;
+ 	Bit8u * pos;		// position in the cache block
++	Bit8u * end;
+ 	CodePageHandlerDynRec * free_pages;		// pointer to the free list
+ 	CodePageHandlerDynRec * used_pages;		// pointer to the list of used pages
+ 	CodePageHandlerDynRec * last_page;		// the last used page
+@@ -87,6 +87,9 @@
+ 	CodePageHandlerDynRec() {
+ 		invalidation_map=NULL;
+ 	}
++	~CodePageHandlerDynRec() {
++		free(invalidation_map);
++	}
+ 
+ 	void SetupAt(Bitu _phys_page,PageHandler * _old_pagehandler) {
+ 		// initialize this codepage handler
+@@ -113,6 +116,12 @@
+ 
+ 	// clear out blocks that contain code which has been modified
+ 	bool InvalidateRange(Bitu start,Bitu end) {
++		// The modification history is only a hint. Still evict stale code on OOM.
++		if (!invalidation_map) invalidation_map=(Bit8u*)calloc(4096,1);
++		if (invalidation_map) {
++			for (Bitu i=start;i<=end;i++)
++				if (invalidation_map[i]<4) invalidation_map[i]++;
++		}
+ 		Bits index=1+(end>>DYN_HASH_SHIFT);
+ 		bool is_current_block=false;	// if the current block is modified, it has to be exited as soon as possible
+ 
+@@ -150,11 +159,7 @@
+ 			active_count--;
+ 			if (!active_count) Release();	// delay page releasing until active_count is zero
+ 			return;
+-		} else if (!invalidation_map) {
+-			invalidation_map=(Bit8u*)malloc(4096);
+-			memset(invalidation_map,0,4096);
+ 		}
+-		invalidation_map[addr]++;
+ 		InvalidateRange(addr,addr);
+ 	}
+ 	void writew(PhysPt addr,Bitu val){
+@@ -167,16 +172,7 @@
+ 			active_count--;
+ 			if (!active_count) Release();	// delay page releasing until active_count is zero
+ 			return;
+-		} else if (!invalidation_map) {
+-			invalidation_map=(Bit8u*)malloc(4096);
+-			memset(invalidation_map,0,4096);
+-		}
+-#if defined(WORDS_BIGENDIAN) || !defined(C_UNALIGNED_MEMORY)
+-		host_writew(&invalidation_map[addr],
+-			host_readw(&invalidation_map[addr])+0x101);
+-#else
+-		(*(Bit16u*)&invalidation_map[addr])+=0x101;
+-#endif
++		}
+ 		InvalidateRange(addr,addr+1);
+ 	}
+ 	void writed(PhysPt addr,Bitu val){
+@@ -189,16 +185,7 @@
+ 			active_count--;
+ 			if (!active_count) Release();	// delay page releasing until active_count is zero
+ 			return;
+-		} else if (!invalidation_map) {
+-			invalidation_map=(Bit8u*)malloc(4096);
+-			memset(invalidation_map,0,4096);
+-		}
+-#if defined(WORDS_BIGENDIAN) || !defined(C_UNALIGNED_MEMORY)
+-		host_writed(&invalidation_map[addr],
+-			host_readd(&invalidation_map[addr])+0x1010101);
+-#else
+-		(*(Bit32u*)&invalidation_map[addr])+=0x1010101;
+-#endif
++		}
+ 		InvalidateRange(addr,addr+3);
+ 	}
+ 	bool writeb_checked(PhysPt addr,Bitu val) {
+@@ -212,11 +199,6 @@
+ 				if (!active_count) Release();
+ 			}
+ 		} else {
+-			if (!invalidation_map) {
+-				invalidation_map=(Bit8u*)malloc(4096);
+-				memset(invalidation_map,0,4096);
+-			}
+-			invalidation_map[addr]++;
+ 			if (InvalidateRange(addr,addr)) {
+ 				cpu.exception.which=SMC_CURRENT_BLOCK;
+ 				return true;
+@@ -236,16 +218,6 @@
+ 				if (!active_count) Release();
+ 			}
+ 		} else {
+-			if (!invalidation_map) {
+-				invalidation_map=(Bit8u*)malloc(4096);
+-				memset(invalidation_map,0,4096);
+-			}
+-#if defined(WORDS_BIGENDIAN) || !defined(C_UNALIGNED_MEMORY)
+-			host_writew(&invalidation_map[addr],
+-				host_readw(&invalidation_map[addr])+0x101);
+-#else
+-			(*(Bit16u*)&invalidation_map[addr])+=0x101;
+-#endif
+ 			if (InvalidateRange(addr,addr+1)) {
+ 				cpu.exception.which=SMC_CURRENT_BLOCK;
+ 				return true;
+@@ -265,16 +237,6 @@
+ 				if (!active_count) Release();
+ 			}
+ 		} else {
+-			if (!invalidation_map) {
+-				invalidation_map=(Bit8u*)malloc(4096);
+-				memset(invalidation_map,0,4096);
+-			}
+-#if defined(WORDS_BIGENDIAN) || !defined(C_UNALIGNED_MEMORY)
+-			host_writed(&invalidation_map[addr],
+-				host_readd(&invalidation_map[addr])+0x1010101);
+-#else
+-			(*(Bit32u*)&invalidation_map[addr])+=0x1010101;
+-#endif
+ 			if (InvalidateRange(addr,addr+3)) {
+ 				cpu.exception.which=SMC_CURRENT_BLOCK;
+ 				return true;
+@@ -287,6 +249,7 @@
+     // add a cache block to this page and note it in the hash map
+ 	void AddCacheBlock(CacheBlockDynRec * block) {
+ 		Bitu index=1+(block->page.start>>DYN_HASH_SHIFT);
++		block->cache.big=cpu.code.big;
+ 		block->hash.next=hash_map[index];	// link to old block at index from the new block
+ 		block->hash.index=index;
+ 		hash_map[index]=block;				// put new block at hash position
+@@ -323,7 +286,7 @@
+ 			for (Bitu i=block->cache.maskstart;i<=block->page.end;i++,maskct++) {
+ 				if (write_map[i]) {
+ 					// only adjust writemap if it isn't masked
+-					if ((maskct>=block->cache.masklen) || (!block->cache.wmapmask[maskct])) write_map[i]--;
++					if (maskct>=WMMEM || !block->cache.wmapmask[maskct]) write_map[i]--;
+ 				}
+ 			}
+ 			free(block->cache.wmapmask);
+@@ -336,7 +299,8 @@
+ 	}
+ 
+ 	void Release(void) {
+-		MEM_SetPageHandler(phys_page,1,old_pagehandler);	// revert to old handler
++		if (MEM_GetPageHandler(phys_page)==this)
++			MEM_SetPageHandler(phys_page,1,old_pagehandler);
+ 		PAGING_ClearTLB();
+ 
+ 		// remove page from the lists
+@@ -366,7 +330,7 @@
+ 		CacheBlockDynRec * block=hash_map[1+(start>>DYN_HASH_SHIFT)];
+ 		// see if there's a cache block present at the start address
+ 		while (block) {
+-			if (block->page.start==start) return block;	// found
++			if (block->page.start==start && block->cache.big==cpu.code.big) return block;
+ 			block=block->hash.next;
+ 		}
+ 		return 0;	// none found
+@@ -406,7 +370,7 @@
+ static CacheBlockDynRec * cache_getblock(void) {
+ 	// get a free cache block and advance the free pointer
+ 	CacheBlockDynRec * ret=cache.block.free;
+-	if (!ret) E_Exit("Ran out of CacheBlocks" );
++	if (!ret) throw DynrecAbort{"out of cache blocks"};
+ 	cache.block.free=ret->cache.next;
+ 	ret->cache.next=0;
+ 	return ret;
+@@ -484,6 +448,7 @@
+ 	block->cache.size=size;
+ 	block->cache.next=nextblock;
+ 	cache.pos=block->cache.start;
++	cache.end=cache.pos+CACHE_MAXSIZE;
+ 	return block;
+ }
+ 
+@@ -506,7 +471,7 @@
+ 		Bitu new_size;
+ 		Bitu left=block->cache.size-written;
+ 		// smaller than cache align then don't bother to resize
+-		if (left>CACHE_ALIGN) {
++		if (left>CACHE_ALIGN && cache.block.free) {
+ 			new_size=((written-1)|(CACHE_ALIGN-1))+1;
+ 			CacheBlockDynRec * newblock=cache_getblock();
+ 			// align block now to CACHE_ALIGN
+@@ -540,6 +505,7 @@
+ 
+ // place a 32bit value into the cache
+ static INLINE void cache_addd(Bit32u val) {
++	if (GCC_UNLIKELY(cache.pos>=cache.end)) throw DynrecAbort{"code block too large"};
+ 	*(Bit32u*)cache.pos=val;
+ 	cache.pos+=4;
+ }
+@@ -563,103 +529,75 @@
+ #endif
+ 
+ static bool cache_initialized = false;
++static CodePageHandlerDynRec * cache_pages=NULL;
+ 
+-static void cache_init(bool enable) {
+-	Bits i;
+-	if (enable) {
+-		// see if cache is already initialized
+-		if (cache_initialized) return;
+-		cache_initialized = true;
+-		if (cache_blocks == NULL) {
+-			// allocate the cache blocks memory
+-			cache_blocks=(CacheBlockDynRec*)malloc(CACHE_BLOCKS*sizeof(CacheBlockDynRec));
+-			if(!cache_blocks) E_Exit("Allocating cache_blocks has failed");
+-			memset(cache_blocks,0,sizeof(CacheBlockDynRec)*CACHE_BLOCKS);
+-			cache.block.free=&cache_blocks[0];
+-			// initialize the cache blocks
+-			for (i=0;i<CACHE_BLOCKS-1;i++) {
+-				cache_blocks[i].link[0].to=(CacheBlockDynRec *)1;
+-				cache_blocks[i].link[1].to=(CacheBlockDynRec *)1;
+-				cache_blocks[i].cache.next=&cache_blocks[i+1];
+-			}
+-		}
+-		if (cache_code_start_ptr==NULL) {
+-			// allocate the code cache memory
+-#if defined (WIN32)
+-			cache_code_start_ptr=(Bit8u*)VirtualAlloc(0,CACHE_TOTAL+CACHE_MAXSIZE+PAGESIZE_TEMP-1+PAGESIZE_TEMP,
+-				MEM_COMMIT,PAGE_EXECUTE_READWRITE);
+-			if (!cache_code_start_ptr)
+-				cache_code_start_ptr=(Bit8u*)malloc(CACHE_TOTAL+CACHE_MAXSIZE+PAGESIZE_TEMP-1+PAGESIZE_TEMP);
++static bool cache_init(void) {
++	const Bitu bytes=CACHE_TOTAL+CACHE_MAXSIZE+2*PAGESIZE_TEMP-1;
++#if defined(WIN32)
++	cache_code_start_ptr=(Bit8u*)VirtualAlloc(0,bytes,MEM_COMMIT,PAGE_EXECUTE_READWRITE);
+ #else
+-			cache_code_start_ptr=(Bit8u*)malloc(CACHE_TOTAL+CACHE_MAXSIZE+PAGESIZE_TEMP-1+PAGESIZE_TEMP);
++	cache_code_start_ptr=(Bit8u*)malloc(bytes);
+ #endif
+-			if(!cache_code_start_ptr) E_Exit("Allocating dynamic cache failed");
+-
+-			// align the cache at a page boundary
+-			cache_code=(Bit8u*)(((Bitu)cache_code_start_ptr + PAGESIZE_TEMP-1) & ~(PAGESIZE_TEMP-1));//Bitu is same size as a pointer.
+-
+-			cache_code_link_blocks=cache_code;
+-			cache_code=cache_code+PAGESIZE_TEMP;
+-
++	if (!cache_code_start_ptr) return false;
++	cache_code_link_blocks=(Bit8u*)(((Bitu)cache_code_start_ptr+PAGESIZE_TEMP-1) & ~(PAGESIZE_TEMP-1));
++	cache_code=cache_code_link_blocks+PAGESIZE_TEMP;
+ #if (C_HAVE_MPROTECT)
+-			if(mprotect(cache_code_link_blocks,CACHE_TOTAL+CACHE_MAXSIZE+PAGESIZE_TEMP,PROT_WRITE|PROT_READ|PROT_EXEC))
+-				LOG_MSG("Setting excute permission on the code cache has failed");
++	if (mprotect(cache_code_link_blocks,CACHE_TOTAL+CACHE_MAXSIZE+PAGESIZE_TEMP,
++	             PROT_WRITE|PROT_READ|PROT_EXEC)) return false;
+ #endif
+-			CacheBlockDynRec * block=cache_getblock();
+-			cache.block.first=block;
+-			cache.block.active=block;
+-			block->cache.start=&cache_code[0];
+-			block->cache.size=CACHE_TOTAL;
+-			block->cache.next=0;						// last block in the list
+-		}
+-		// setup the default blocks for block linkage returns
+-		cache.pos=&cache_code_link_blocks[0];
+-		link_blocks[0].cache.start=cache.pos;
+-		// link code that returns with a special return code
+-		dyn_return(BR_Link1,false);
+-		cache.pos=&cache_code_link_blocks[32];
+-		link_blocks[1].cache.start=cache.pos;
+-		// link code that returns with a special return code
+-		dyn_return(BR_Link2,false);
+-
+-		cache.pos=&cache_code_link_blocks[64];
+-		core_dynrec.runcode=(BlockReturn (*)(Bit8u*))cache.pos;
+-//		link_blocks[1].cache.start=cache.pos;
+-		dyn_run_code();
+-
+-		cache.free_pages=0;
+-		cache.last_page=0;
+-		cache.used_pages=0;
+-		// setup the code pages
+-		for (i=0;i<CACHE_PAGES;i++) {
+-			CodePageHandlerDynRec * newpage=new CodePageHandlerDynRec();
+-			newpage->next=cache.free_pages;
+-			cache.free_pages=newpage;
+-		}
+-	}
++
++	cache_blocks=(CacheBlockDynRec*)calloc(CACHE_BLOCKS,sizeof(CacheBlockDynRec));
++	if (!cache_blocks) return false;
++	cache.block.free=&cache_blocks[0];
++	for (Bitu i=0;i<CACHE_BLOCKS-1;i++)
++		cache_blocks[i].cache.next=&cache_blocks[i+1];
++	cache.block.first=cache.block.active=cache_getblock();
++	cache.block.first->cache.start=cache_code;
++	cache.block.first->cache.size=CACHE_TOTAL;
++
++	cache_pages=new(std::nothrow) CodePageHandlerDynRec[CACHE_PAGES];
++	if (!cache_pages) return false;
++	for (Bitu i=0;i<CACHE_PAGES;i++) {
++		cache_pages[i].next=cache.free_pages;
++		cache.free_pages=&cache_pages[i];
++	}
++
++	cache.end=cache_code;
++	cache.pos=link_blocks[0].cache.start=cache_code_link_blocks;
++	dyn_return(BR_Link1,false);
++	cache.pos=link_blocks[1].cache.start=cache_code_link_blocks+32;
++	dyn_return(BR_Link2,false);
++	cache.pos=cache_code_link_blocks+64;
++	core_dynrec.runcode=(BlockReturn (*)(Bit8u*))cache.pos;
++	dyn_run_code();
++#if defined(__TINSPIRE__)
++	// Entry and link stubs live outside the translated block area.
++	clear_cache();
++	if (core_dynrec.runcode(link_blocks[0].cache.start)!=BR_Link1) return false;
++#endif
++	cache_initialized=true;
++	LOG_MSG("DYNREC: %d KiB code cache, %d pages",CACHE_TOTAL/1024,CACHE_PAGES);
++	return true;
+ }
+ 
+ static void cache_close(void) {
+-/*	for (;;) {
+-		if (cache.used_pages) {
+-			CodePageHandler * cpage=cache.used_pages;
+-			CodePageHandler * npage=cache.used_pages->next;
+-			cpage->ClearRelease();
+-			delete cpage;
+-			cache.used_pages=npage;
+-		} else break;
+-	}
+-	if (cache_blocks != NULL) {
++	// A failed translation may have left an unlinked, half-built block.
++	while (cache.used_pages) cache.used_pages->Release();
++	delete[] cache_pages;
++	cache_pages=NULL;
++	if (cache_blocks) {
++		for (Bitu i=0;i<CACHE_BLOCKS;i++)
++			free(cache_blocks[i].cache.wmapmask);
+ 		free(cache_blocks);
+-		cache_blocks = NULL;
++		cache_blocks=NULL;
+ 	}
+-	if (cache_code_start_ptr != NULL) {
+-		### care: under windows VirtualFree() has to be used if
+-		###       VirtualAlloc was used for memory allocation
+-		free(cache_code_start_ptr);
+-		cache_code_start_ptr = NULL;
+-	}
+-	cache_code = NULL;
+-	cache_code_link_blocks = NULL;
+-	cache_initialized = false; */
++#if defined(WIN32)
++	if (cache_code_start_ptr) VirtualFree(cache_code_start_ptr,0,MEM_RELEASE);
++#else
++	free(cache_code_start_ptr);
++#endif
++	cache_code_start_ptr=cache_code=cache_code_link_blocks=NULL;
++	core_dynrec.runcode=NULL;
++	cache={};
++	cache_initialized=false;
+ }
+diff -urN '--exclude=.patched' orig/src/cpu/core_dynrec/decoder_basic.h dosbox-0.74-3/src/cpu/core_dynrec/decoder_basic.h
+--- orig/src/cpu/core_dynrec/decoder_basic.h	2019-05-03 01:01:16.000000000 +0800
++++ dosbox-0.74-3/src/cpu/core_dynrec/decoder_basic.h	2026-12-13 22:09:13.584150700 +0800
+@@ -157,7 +157,8 @@
+ 	Bitu lin_page=lin_addr>>12;
+ 	Bitu phys_page=lin_page;
+ 	// find the physical page that the linear page is mapped to
+-	if (!PAGING_MakePhysPage(phys_page)) {
++	if (!PAGING_MakePhysPage(phys_page) || phys_page>=MEM_TotalPages() ||
++	    !(handler->flags & PFLAG_READABLE)) {
+ 		LOG_MSG("DYNREC:Can't find physpage");
+ 		cph=0;
+ 		return false;
+@@ -188,7 +189,8 @@
+ 	// initialize the code page handler and add the handler to the memory page
+ 	cpagehandler->SetupAt(phys_page,handler);
+ 	MEM_SetPageHandler(phys_page,1,cpagehandler);
+-	PAGING_UnlinkPages(lin_page,1);
++	// All aliases of this physical page must now trap writes.
++	PAGING_ClearTLB();
+ 	cph=cpagehandler;
+ 	return false;
+ }
+@@ -199,8 +201,8 @@
+ 	// trigger possible page fault here
+ 	decode.page.first++;
+ 	Bitu faddr=decode.page.first << 12;
+-	mem_readb(faddr);
+-	MakeCodePage(faddr,decode.page.code);
++	if (MakeCodePage(faddr,decode.page.code) || !decode.page.code)
++		throw DynrecAbort{"cannot translate across page boundary"};
+ 	CacheBlockDynRec * newblock=cache_getblock();
+ 	decode.active_block->crossblock=newblock;
+ 	newblock->crossblock=decode.active_block;
+@@ -229,7 +231,8 @@
+ 		val|=decode_fetchb() << 8;
+ 		return val;
+ 	}
+-	*(Bit16u *)&decode.page.wmap[decode.page.index]+=0x0101;
++	Bit8u *map=decode.page.wmap+decode.page.index;
++	host_writew(map,host_readw(map)+0x0101);
+ 	decode.code+=2;decode.page.index+=2;
+ 	return mem_readw(decode.code-2);
+ }
+@@ -243,45 +246,25 @@
+ 		return val;
+         /* Advance to the next page */
+ 	}
+-	*(Bit32u *)&decode.page.wmap[decode.page.index]+=0x01010101;
++	Bit8u *map=decode.page.wmap+decode.page.index;
++	host_writed(map,host_readd(map)+0x01010101);
+ 	decode.code+=4;decode.page.index+=4;
+ 	return mem_readd(decode.code-4);
+ }
+ 
+-#define START_WMMEM 64
+-
+-// adjust writemap mask to care for map holes due to special
+-// codefetch functions
+-static void INLINE decode_increase_wmapmask(Bitu size) {
+-	Bitu mapidx;
+-	CacheBlockDynRec* activecb=decode.active_block; 
+-	if (GCC_UNLIKELY(!activecb->cache.wmapmask)) {
+-		// no mask memory yet allocated, start with a small buffer
+-		activecb->cache.wmapmask=(Bit8u*)malloc(START_WMMEM);
+-		memset(activecb->cache.wmapmask,0,START_WMMEM);
+-		activecb->cache.maskstart=decode.page.index;	// start of buffer is current code position
+-		activecb->cache.masklen=START_WMMEM;
+-		mapidx=0;
+-	} else {
+-		mapidx=decode.page.index-activecb->cache.maskstart;
+-		if (GCC_UNLIKELY(mapidx+size>=activecb->cache.masklen)) {
+-			// mask buffer too small, increase
+-			Bitu newmasklen=activecb->cache.masklen*4;
+-			if (newmasklen<mapidx+size) newmasklen=((mapidx+size)&~3)*2;
+-			Bit8u* tempmem=(Bit8u*)malloc(newmasklen);
+-			memset(tempmem,0,newmasklen);
+-			memcpy(tempmem,activecb->cache.wmapmask,activecb->cache.masklen);
+-			free(activecb->cache.wmapmask);
+-			activecb->cache.wmapmask=tempmem;
+-			activecb->cache.masklen=newmasklen;
+-		}
+-	}
+-	// update mask entries
+-	switch (size) {
+-		case 1 : activecb->cache.wmapmask[mapidx]+=0x01; break;
+-		case 2 : (*(Bit16u*)&activecb->cache.wmapmask[mapidx])+=0x0101; break;
+-		case 4 : (*(Bit32u*)&activecb->cache.wmapmask[mapidx])+=0x01010101; break;
+-	}
++// A mask lets frequently changed immediates be read at run time.
++// Outside the mask, keep tracking writes and translate the value normally.
++static bool INLINE decode_increase_wmapmask(Bitu size) {
++	CacheBlockDynRec *block=decode.active_block;
++	if (!block->cache.wmapmask) {
++		block->cache.wmapmask=(Bit8u*)calloc(WMMEM,1);
++		if (!block->cache.wmapmask) return false;
++		block->cache.maskstart=decode.page.index;
++	}
++	Bitu offset=decode.page.index-block->cache.maskstart;
++	if (offset+size>WMMEM) return false;
++	memset(block->cache.wmapmask+offset,1,size);
++	return true;
+ }
+ 
+ // fetch a byte, val points to the code location if possible,
+@@ -299,9 +282,8 @@
+ 		}
+ 
+ 		HostPt tlb_addr=get_tlb_read(decode.code);
+-		if (tlb_addr) {
++		if (tlb_addr && decode_increase_wmapmask(1)) {
+ 			val=(Bitu)(tlb_addr+decode.code);
+-			decode_increase_wmapmask(1);
+ 			decode.code++;
+ 			decode.page.index++;
+ 			return true;
+@@ -326,9 +308,8 @@
+ 
+ 			HostPt tlb_addr=get_tlb_read(decode.code);
+ 			// see if position is directly accessible
+-			if (tlb_addr) {
++			if (tlb_addr && decode_increase_wmapmask(2)) {
+ 				val=(Bitu)(tlb_addr+decode.code);
+-				decode_increase_wmapmask(2);
+ 				decode.code+=2;
+ 				decode.page.index+=2;
+ 				return true;
+@@ -356,9 +337,8 @@
+ 
+ 			HostPt tlb_addr=get_tlb_read(decode.code);
+ 			// see if position is directly accessible
+-			if (tlb_addr) {
++			if (tlb_addr && decode_increase_wmapmask(4)) {
+ 				val=(Bitu)(tlb_addr+decode.code);
+-				decode_increase_wmapmask(4);
+ 				decode.code+=4;
+ 				decode.page.index+=4;
+ 				return true;
+diff -urN '--exclude=.patched' orig/src/cpu/core_dynrec/decoder.h dosbox-0.74-3/src/cpu/core_dynrec/decoder.h
+--- orig/src/cpu/core_dynrec/decoder.h	2019-05-03 01:01:16.000000000 +0800
++++ dosbox-0.74-3/src/cpu/core_dynrec/decoder.h	2026-12-13 22:07:22.323539500 +0800
+@@ -58,7 +58,8 @@
+ 	used_save_info_dynrec++;
+ 
+ 	decode.cycles=0;
+-	while (max_opcodes--) {
++	// Leave room for the deferred exception paths, even for repeated STI.
++	while (max_opcodes-- && cache.pos-decode.block->cache.start<CACHE_MAXSIZE/2) {
+ 		// Init prefixes
+ 		decode.big_addr=cpu.code.big;
+ 		decode.big_op=cpu.code.big;
+@@ -68,6 +69,7 @@
+ 		decode.cycles++;
+ 		decode.op_start=decode.code;
+ restart_prefix:
++		if (decode.code-decode.op_start>=15) goto illegalopcode;
+ 		Bitu opcode;
+ 		if (!decode.page.invmap) opcode=decode_fetchb();
+ 		else {
+diff -urN '--exclude=.patched' orig/src/cpu/core_dynrec/decoder_opcodes.h dosbox-0.74-3/src/cpu/core_dynrec/decoder_opcodes.h
+--- orig/src/cpu/core_dynrec/decoder_opcodes.h	2019-06-19 23:49:58.000000000 +0800
++++ dosbox-0.74-3/src/cpu/core_dynrec/decoder_opcodes.h	2026-12-13 22:07:22.337784300 +0800
+@@ -915,13 +915,13 @@
+ 			switch (decode.modrm.reg) {
+ 				case 0x02:	// LLDT
+ //					if (cpu.cpl) return CPU_PrepareException(EXCEPTION_GP,0);
+-					if (cpu.cpl) E_Exit("lldt cpl>0");
++					if (cpu.cpl) IllegalOptionDynrec("lldt cpl>0");
+ 					gen_call_function_R((void*)CPU_LLDT,FC_RETOP);
+ 					dyn_check_exception(FC_RETOP);
+ 					break;
+ 				case 0x03:	// LTR
+ //					if (cpu.cpl) return CPU_PrepareException(EXCEPTION_GP,0);
+-					if (cpu.cpl) E_Exit("ltr cpl>0");
++					if (cpu.cpl) IllegalOptionDynrec("ltr cpl>0");
+ 					gen_call_function_R((void*)CPU_LTR,FC_RETOP);
+ 					dyn_check_exception(FC_RETOP);
+ 					break;
+diff -urN '--exclude=.patched' orig/src/cpu/core_dynrec/dyn_fpu.h dosbox-0.74-3/src/cpu/core_dynrec/dyn_fpu.h
+--- orig/src/cpu/core_dynrec/dyn_fpu.h	2019-05-03 01:01:16.000000000 +0800
++++ dosbox-0.74-3/src/cpu/core_dynrec/dyn_fpu.h	2026-12-13 22:09:13.598290600 +0800
+@@ -383,7 +383,7 @@
+ //				LOG(LOG_FPU,LOG_ERROR)("80267 protected mode (un)set. Nothing done");
+ 				break;
+ 			default:
+-				E_Exit("ESC 3:ILLEGAL OPCODE group %d subfunction %d",decode.modrm.reg,decode.modrm.rm);
++				IllegalOptionDynrec("ESC 3");
+ 			}
+ 			break;
+ 		default:
+diff -urN '--exclude=.patched' orig/src/cpu/core_dynrec/risc_armv4le-common.h dosbox-0.74-3/src/cpu/core_dynrec/risc_armv4le-common.h
+--- orig/src/cpu/core_dynrec/risc_armv4le-common.h	2019-05-03 01:01:16.000000000 +0800
++++ dosbox-0.74-3/src/cpu/core_dynrec/risc_armv4le-common.h	2026-12-13 22:07:22.236839700 +0800
+@@ -89,7 +89,10 @@
+ 
+ 
+ static void cache_block_closing(Bit8u* block_start,Bitu block_size) {
+-#if (__ARM_EABI__)
++#if defined(__TINSPIRE__)
++	// Ndless has no Linux cacheflush syscall. Publish both code and literals.
++	clear_cache();
++#elif (__ARM_EABI__)
+ 	//flush cache - eabi
+ 	register unsigned long _beg __asm ("a1") = (unsigned long)(block_start);				// block start
+ 	register unsigned long _end __asm ("a2") = (unsigned long)(block_start+block_size);		// block end
+diff -urN '--exclude=.patched' orig/src/cpu/core_dynrec/risc_armv4le.h dosbox-0.74-3/src/cpu/core_dynrec/risc_armv4le.h
+--- orig/src/cpu/core_dynrec/risc_armv4le.h	2019-05-03 01:01:16.000000000 +0800
++++ dosbox-0.74-3/src/cpu/core_dynrec/risc_armv4le.h	2026-12-13 22:07:22.228766400 +0800
+@@ -23,9 +23,8 @@
+ 
+ #include "risc_armv4le-common.h"
+ 
+-// choose your destiny:
++#if defined(__TINSPIRE__)
++#include "risc_armv4le-o3.h"
++#else
+ #include "risc_armv4le-thumb-niw.h"
+-//#include "risc_armv4le-thumb-iw.h"
+-//#include "risc_armv4le-thumb.h"
+-//#include "risc_armv4le-s3.h"
+-//#include "risc_armv4le-o3.h"
++#endif
+diff -urN '--exclude=.patched' orig/src/cpu/core_dynrec.cpp dosbox-0.74-3/src/cpu/core_dynrec.cpp
+--- orig/src/cpu/core_dynrec.cpp	2019-05-03 01:01:16.000000000 +0800
++++ dosbox-0.74-3/src/cpu/core_dynrec.cpp	2026-12-13 22:09:51.473907100 +0800
+@@ -28,6 +28,10 @@
+ #include <string.h>
+ #include <stddef.h>
+ #include <stdlib.h>
++#include <new>
++#if defined(__TINSPIRE__)
++#include <os.h>
++#endif
+ 
+ #if defined (WIN32)
+ #include <windows.h>
+@@ -53,11 +57,19 @@
+ #include "lazyflags.h"
+ #include "pic.h"
+ 
++#if defined(__TINSPIRE__)
++#define CACHE_MAXSIZE	(16*1024)
++#define CACHE_TOTAL		(512*1024)
++#define CACHE_PAGES		(48)
++#define CACHE_BLOCKS	(4096)
++#define CACHE_ALIGN		(32)
++#else
+ #define CACHE_MAXSIZE	(4096*2)
+ #define CACHE_TOTAL		(1024*1024*8)
+ #define CACHE_PAGES		(512)
+ #define CACHE_BLOCKS	(128*1024)
+ #define CACHE_ALIGN		(16)
++#endif
+ #define DYN_HASH_SHIFT	(4)
+ #define DYN_PAGE_HASH	(4096>>DYN_HASH_SHIFT)
+ #define DYN_LINKS		(16)
+@@ -120,8 +132,12 @@
+ #define SMC_CURRENT_BLOCK	0xffff
+ 
+ 
++struct DynrecAbort {
++	const char * reason;
++};
++
+ static void IllegalOptionDynrec(const char* msg) {
+-	E_Exit("DynrecCore: illegal option in %s",msg);
++	throw DynrecAbort{msg};
+ }
+ 
+ static struct {
+@@ -171,6 +187,19 @@
+ 	return NULL;
+ }
+ 
++void CPU_Core_Dynrec_Cache_Close(void) {
++	cache_close();
++	decode.page.code=NULL;
++	used_save_info_dynrec=0;
++}
++
++static Bits DynrecFallback(const char * reason) {
++	LOG_MSG("DYNREC: %s; using normal core",reason);
++	CPU_Core_Dynrec_Cache_Close();
++	cpudecoder=&CPU_Core_Normal_Run;
++	return CPU_Core_Normal_Run();
++}
++
+ /*
+ 	The core tries to find the block that should be executed next.
+ 	If such a block is found, it is run, otherwise the instruction
+@@ -184,7 +213,11 @@
+ */
+ 
+ Bits CPU_Core_Dynrec_Run(void) {
+-	for (;;) {
++	// Allocate only after the guest and its devices have reserved their memory.
++	if (GCC_UNLIKELY(!cache_initialized && !cache_init()))
++		return DynrecFallback("cannot initialize code cache");
++
++	while (CPU_Cycles>0) {
+ 		// Determine the linear address of CS:EIP
+ 		PhysPt ip_point=SegPhys(cs)+reg_eip;
+ 		#if C_HEAVY_DEBUG
+@@ -208,14 +241,17 @@
+ 			// no block found, thus translate the instruction stream
+ 			// unless the instruction is known to be modified
+ 			if (!chandler->invalidation_map || (chandler->invalidation_map[ip_point&4095]<4)) {
+-				// translate up to 32 instructions
+-				block=CreateCacheBlock(chandler,ip_point,32);
++				try {
++					block=CreateCacheBlock(chandler,ip_point,16);
++				} catch (const DynrecAbort &err) {
++					return DynrecFallback(err.reason);
++				}
+ 			} else {
+ 				// let the normal core handle this instruction to avoid zero-sized blocks
+ 				Bitu old_cycles=CPU_Cycles;
+ 				CPU_Cycles=1;
+ 				Bits nc_retcode=CPU_Core_Normal_Run();
+-				if (!nc_retcode) {
++				if (!nc_retcode && cpudecoder==&CPU_Core_Dynrec_Run) {
+ 					CPU_Cycles=old_cycles-1;
+ 					continue;
+ 				}
+@@ -317,16 +353,4 @@
+ 	return ret;
+ }
+ 
+-void CPU_Core_Dynrec_Init(void) {
+-}
+-
+-void CPU_Core_Dynrec_Cache_Init(bool enable_cache) {
+-	// Initialize code cache and dynamic blocks
+-	cache_init(enable_cache);
+-}
+-
+-void CPU_Core_Dynrec_Cache_Close(void) {
+-	cache_close();
+-}
+-
+ #endif
+diff -urN '--exclude=.patched' orig/src/cpu/core_normal.cpp dosbox-0.74-3/src/cpu/core_normal.cpp
+--- orig/src/cpu/core_normal.cpp	2019-05-03 01:01:16.000000000 +0800
++++ dosbox-0.74-3/src/cpu/core_normal.cpp	2026-12-13 17:22:43.469535100 +0800
+@@ -77,7 +77,6 @@
+ #define DO_PREFIX_ADDR()								\
+ 	core.prefixes=(core.prefixes & ~PREFIX_ADDR) |		\
+ 	(cpu.code.big ^ PREFIX_ADDR);						\
+-	core.ea_table=&EATable[(core.prefixes&1) * 256];	\
+ 	goto restart_opcode;
+ 
+ #define DO_PREFIX_REP(_ZERO)				\
+@@ -96,7 +95,6 @@
+ 	SegNames base_val_ds;
+ 	bool rep_zero;
+ 	Bitu prefixes;
+-	GetEAHandler * ea_table;
+ } core;
+ 
+ #define GETIP		(core.cseip-SegBase(cs))
+@@ -108,7 +106,16 @@
+ #define BaseSS		core.base_ss
+ 
+ static INLINE Bit8u Fetchb() {
+-	Bit8u temp=LoadMb(core.cseip);
++	const PhysPt ip=core.cseip;
++	// Keep sparse banks and page handlers out of the opcode dispatch path.
++	if (GCC_LIKELY((ip >> 12) < TLB_SIZE)) {
++		HostPt page=get_tlb_read(ip);
++		if (GCC_LIKELY(page)) {
++			core.cseip=ip+1;
++			return host_readb(page+ip);
++		}
++	}
++	Bit8u temp=mem_readb(ip);
+ 	core.cseip+=1;
+ 	return temp;
+ }
+@@ -134,14 +141,14 @@
+ #include "core_normal/string.h"
+ 
+ 
+-#define EALookupTable (core.ea_table)
++// Resolve the address table only for operands that use memory.
++#define EALookupTable (EATable + TEST_PREFIX_ADDR * 256)
+ 
+ Bits CPU_Core_Normal_Run(void) {
+ 	while (CPU_Cycles-->0) {
+ 		LOADIP;
+ 		core.opcode_index=cpu.code.big*0x200;
+ 		core.prefixes=cpu.code.big;
+-		core.ea_table=&EATable[cpu.code.big*256];
+ 		BaseDS=SegBase(ds);
+ 		BaseSS=SegBase(ss);
+ 		core.base_val_ds=ds;
+diff -urN '--exclude=.patched' orig/src/cpu/cpu.cpp dosbox-0.74-3/src/cpu/cpu.cpp
+--- orig/src/cpu/cpu.cpp	2019-05-03 01:01:16.000000000 +0800
++++ dosbox-0.74-3/src/cpu/cpu.cpp	2026-12-13 22:09:51.458700400 +0800
+@@ -77,8 +77,6 @@
+ void CPU_Core_Dyn_X86_Cache_Close(void);
+ void CPU_Core_Dyn_X86_SetFPUMode(bool dh_fpu);
+ #elif (C_DYNREC)
+-void CPU_Core_Dynrec_Init(void);
+-void CPU_Core_Dynrec_Cache_Init(bool enable_cache);
+ void CPU_Core_Dynrec_Cache_Close(void);
+ #endif
+ 
+@@ -1577,7 +1575,6 @@
+ 				}
+ #elif (C_DYNREC)
+ 				if (CPU_AutoDetermineMode&CPU_AUTODETERMINE_CORE) {
+-					CPU_Core_Dynrec_Cache_Init(true);
+ 					cpudecoder=&CPU_Core_Dynrec_Run;
+ 				}
+ #endif
+@@ -2221,8 +2218,6 @@
+ 		CPU_Core_Full_Init();
+ #if (C_DYNAMIC_X86)
+ 		CPU_Core_Dyn_X86_Init();
+-#elif (C_DYNREC)
+-		CPU_Core_Dynrec_Init();
+ #endif
+ 		MAPPER_AddHandler(CPU_CycleDecrease,MK_f11,MMOD1,"cycledown","Dec Cycles");
+ 		MAPPER_AddHandler(CPU_CycleIncrease,MK_f12,MMOD1,"cycleup"  ,"Inc Cycles");
+@@ -2345,12 +2340,16 @@
+ 
+ #if (C_DYNAMIC_X86)
+ 		CPU_Core_Dyn_X86_Cache_Init((core == "dynamic") || (core == "dynamic_nodhfpu"));
+-#elif (C_DYNREC)
+-		CPU_Core_Dynrec_Cache_Init( core == "dynamic" );
+ #endif
+ 
+ 		CPU_ArchitectureType = CPU_ARCHTYPE_MIXED;
+ 		std::string cputype(section->Get_string("cputype"));
++#if (C_DYNREC)
++		if (core=="dynamic" && (cputype=="386_prefetch" || cputype=="486_prefetch")) {
++			LOG_MSG("DYNREC: using normal core for prefetch emulation");
++			core="normal";
++		}
++#endif
+ 		if (cputype == "auto") {
+ 			CPU_ArchitectureType = CPU_ARCHTYPE_MIXED;
+ 		} else if (cputype == "386") {
+diff -urN '--exclude=.patched' orig/src/dos/cdrom.cpp dosbox-0.74-3/src/dos/cdrom.cpp
+--- orig/src/dos/cdrom.cpp	2019-05-03 01:01:19.000000000 +0800
++++ dosbox-0.74-3/src/dos/cdrom.cpp	2026-12-13 15:50:21.150317100 +0800
+@@ -31,147 +31,7 @@
+ #include "support.h"
+ #include "cdrom.h"
+ 
+-CDROM_Interface_SDL::CDROM_Interface_SDL(void) {
+-	driveID		= 0;
+-	oldLeadOut	= 0;
+-	cd			= 0;
+-}
+-
+-CDROM_Interface_SDL::~CDROM_Interface_SDL(void) {
+-	StopAudio();
+-	SDL_CDClose(cd);
+-	cd		= 0;
+-}
+-
+-bool CDROM_Interface_SDL::SetDevice(char* path, int forceCD) { 
+-	char buffer[512];
+-	strcpy(buffer,path);
+-	upcase(buffer);
+-
+-	int num = SDL_CDNumDrives();
+-	if ((forceCD>=0) && (forceCD<num)) {
+-		driveID = forceCD;
+-	        cd = SDL_CDOpen(driveID);
+-	        SDL_CDStatus(cd);
+-	   	return true;
+-	};	
+-	
+-	const char* cdname = 0;
+-	for (int i=0; i<num; i++) {
+-		cdname = SDL_CDName(i);
+-		if (strcmp(buffer,cdname)==0) {
+-			cd = SDL_CDOpen(i);
+-			SDL_CDStatus(cd);
+-			driveID = i;
+-			return true;
+-		};
+-	};
+-	return false; 
+-}
+-
+-bool CDROM_Interface_SDL::GetAudioTracks(int& stTrack, int& end, TMSF& leadOut) {
+-
+-	if (CD_INDRIVE(SDL_CDStatus(cd))) {
+-		stTrack		= 1;
+-		end			= cd->numtracks;
+-		FRAMES_TO_MSF(cd->track[cd->numtracks].offset,&leadOut.min,&leadOut.sec,&leadOut.fr);
+-	}
+-	return CD_INDRIVE(SDL_CDStatus(cd));
+-}
+-
+-bool CDROM_Interface_SDL::GetAudioTrackInfo(int track, TMSF& start, unsigned char& attr) {
+-	if (CD_INDRIVE(SDL_CDStatus(cd))) {
+-		FRAMES_TO_MSF(cd->track[track-1].offset,&start.min,&start.sec,&start.fr);
+-		attr	= cd->track[track-1].type<<4;//sdl uses 0 for audio and 4 for data. instead of 0x00 and 0x40
+-	}
+-	return CD_INDRIVE(SDL_CDStatus(cd));	
+-}
+-
+-bool CDROM_Interface_SDL::GetAudioSub(unsigned char& attr, unsigned char& track, unsigned char& index, TMSF& relPos, TMSF& absPos) {
+-	if (CD_INDRIVE(SDL_CDStatus(cd))) {
+-		track	= cd->cur_track;
+-		index	= cd->cur_track;
+-		attr	= cd->track[track].type<<4;
+-		FRAMES_TO_MSF(cd->cur_frame,&relPos.min,&relPos.sec,&relPos.fr);
+-		FRAMES_TO_MSF(cd->cur_frame+cd->track[track].offset,&absPos.min,&absPos.sec,&absPos.fr);
+-	}
+-	return CD_INDRIVE(SDL_CDStatus(cd));		
+-}
+-
+-bool CDROM_Interface_SDL::GetAudioStatus(bool& playing, bool& pause){
+-	if (CD_INDRIVE(SDL_CDStatus(cd))) {
+-		playing = (cd->status==CD_PLAYING);
+-		pause	= (cd->status==CD_PAUSED);
+-	}
+-	return CD_INDRIVE(SDL_CDStatus(cd));
+-}
+-	
+-bool CDROM_Interface_SDL::GetMediaTrayStatus(bool& mediaPresent, bool& mediaChanged, bool& trayOpen) {
+-	SDL_CDStatus(cd);
+-	mediaPresent = (cd->status!=CD_TRAYEMPTY) && (cd->status!=CD_ERROR);
+-	mediaChanged = (oldLeadOut!=cd->track[cd->numtracks].offset);
+-	trayOpen	 = !mediaPresent;
+-	oldLeadOut	 = cd->track[cd->numtracks].offset;
+-	if (mediaChanged) SDL_CDStatus(cd);
+-	return true;
+-}
+-
+-bool CDROM_Interface_SDL::PlayAudioSector(unsigned long start,unsigned long len) { 
+-	// Has to be there, otherwise wrong cd status report (dunno why, sdl bug ?)
+-	SDL_CDClose(cd);
+-	cd = SDL_CDOpen(driveID);
+-	bool success = (SDL_CDPlay(cd,start+150,len)==0);
+-	return success;
+-}
+-
+-bool CDROM_Interface_SDL::PauseAudio(bool resume) { 
+-	bool success;
+-	if (resume) success = (SDL_CDResume(cd)==0);
+-	else		success = (SDL_CDPause (cd)==0);
+-	return success;
+-}
+-
+-bool CDROM_Interface_SDL::StopAudio(void) {
+-	// Has to be there, otherwise wrong cd status report (dunno why, sdl bug ?)
+-	SDL_CDClose(cd);
+-	cd = SDL_CDOpen(driveID);
+-	bool success = (SDL_CDStop(cd)==0);
+-	return success;
+-}
+-
+-bool CDROM_Interface_SDL::LoadUnloadMedia(bool unload) {
+-	bool success = (SDL_CDEject(cd)==0);
+-	return success;
+-}
+-
+-int CDROM_GetMountType(char* path, int forceCD) {
+-// 0 - physical CDROM
+-// 1 - Iso file
+-// 2 - subdirectory
+-	// 1. Smells like a real cdrom 
+-	// if ((strlen(path)<=3) && (path[2]=='\\') && (strchr(path,'\\')==strrchr(path,'\\')) && 	(GetDriveType(path)==DRIVE_CDROM)) return 0;
+-
+-	const char* cdName;
+-	char buffer[512];
+-	strcpy(buffer,path);
+-#if defined (WIN32) || defined(OS2)
+-	upcase(buffer);
+-#endif
+-
+-	int num = SDL_CDNumDrives();
+-	// If cd drive is forced then check if its in range and return 0
+-	if ((forceCD>=0) && (forceCD<num)) {
+-		LOG(LOG_ALL,LOG_ERROR)("CDROM: Using drive %d",forceCD);
+-		return 0;
+-	}
+-
+-	// compare names
+-	for (int i=0; i<num; i++) {
+-		cdName = SDL_CDName(i);
+-		if (strcmp(buffer,cdName)==0) return 0;
+-	};
+-	
+-	// Detect ISO
++int CDROM_GetMountType(char* path, int) {
+ 	struct stat file_stat;
+ 	if ((stat(path, &file_stat) == 0) && (file_stat.st_mode & S_IFREG)) return 1; 
+ 	return 2;
+diff -urN '--exclude=.patched' orig/src/dos/cdrom.h dosbox-0.74-3/src/dos/cdrom.h
+--- orig/src/dos/cdrom.h	2019-05-03 01:01:19.000000000 +0800
++++ dosbox-0.74-3/src/dos/cdrom.h	2026-12-13 15:50:21.157466700 +0800
+@@ -153,7 +153,7 @@
+ 	};
+ 	
+ public:
+-	CDROM_Interface_Image		(Bit8u subUnit);
++	CDROM_Interface_Image		(Bit8u drive);
+ 	virtual ~CDROM_Interface_Image	(void);
+ 	void	InitNewMedia		(void);
+ 	bool	SetDevice		(char* path, int forceCD);
+@@ -181,7 +181,6 @@
+ static  struct imagePlayer {
+ 		CDROM_Interface_Image *cd;
+ 		MixerChannel   *channel;
+-		SDL_mutex 	*mutex;
+ 		Bit8u   buffer[8192];
+ 		int     bufLen;
+ 		int     currFrame;	
+@@ -205,7 +204,7 @@
+ 	std::vector<Track>	tracks;
+ typedef	std::vector<Track>::iterator	track_it;
+ 	std::string	mcn;
+-	Bit8u	subUnit;
++	Bit8u	drive;
+ };
+ 
+ #if defined (WIN32)	/* Win 32 */
+diff -urN '--exclude=.patched' orig/src/dos/cdrom_image.cpp dosbox-0.74-3/src/dos/cdrom_image.cpp
+--- orig/src/dos/cdrom_image.cpp	2019-06-22 23:32:01.000000000 +0800
++++ dosbox-0.74-3/src/dos/cdrom_image.cpp	2026-12-13 15:50:21.172043600 +0800
+@@ -32,8 +32,9 @@
+ #include "drives.h"
+ #include "support.h"
+ #include "setup.h"
++#include "nbox.h"
+ 
+-#if !defined(WIN32)
++#if !defined(WIN32) && !defined(_TINSPIRE)
+ #include <libgen.h>
+ #else
+ #include <string.h>
+@@ -132,15 +133,13 @@
+ int CDROM_Interface_Image::refCount = 0;
+ CDROM_Interface_Image* CDROM_Interface_Image::images[26] = {};
+ CDROM_Interface_Image::imagePlayer CDROM_Interface_Image::player = {
+-	NULL, NULL, NULL, {0}, 0, 0, 0, false, false };
++	NULL, NULL, {0}, 0, 0, 0, false, false };
+ 
+ 	
+-CDROM_Interface_Image::CDROM_Interface_Image(Bit8u subUnit)
+-                      :subUnit(subUnit)
++CDROM_Interface_Image::CDROM_Interface_Image(Bit8u drive)
++                      :drive(drive)
+ {
+-	images[subUnit] = this;
+ 	if (refCount == 0) {
+-		player.mutex = SDL_CreateMutex();
+ 		if (!player.channel) {
+ 			player.channel = MIXER_AddChannel(&CDAudioCallBack, 44100, "CDAUDIO");
+ 		}
+@@ -151,11 +150,11 @@
+ 
+ CDROM_Interface_Image::~CDROM_Interface_Image()
+ {
++	if (images[drive] == this) images[drive] = NULL;
+ 	refCount--;
+ 	if (player.cd == this) player.cd = NULL;
+ 	ClearTracks();
+ 	if (refCount == 0) {
+-		SDL_DestroyMutex(player.mutex);
+ 		player.channel->Enable(false);
+ 	}
+ }
+@@ -166,15 +165,10 @@
+ 
+ bool CDROM_Interface_Image::SetDevice(char* path, int forceCD)
+ {
+-	if (LoadCueSheet(path)) return true;
+-	if (LoadIsoFile(path)) return true;
+-	
+-	// print error message on dosbox console
+-	char buf[MAX_LINE_LENGTH];
+-	snprintf(buf, MAX_LINE_LENGTH, "Could not load image file: %s\n", path);
+-	Bit16u size = (Bit16u)strlen(buf);
+-	DOS_WriteFile(STDOUT, (Bit8u*)buf, &size);
+-	return false;
++	if (!LoadCueSheet(path) && !LoadIsoFile(path)) return false;
++	// MSCDEX subunits move when a CD is inserted before the first drive.
++	images[drive] = this;
++	return true;
+ }
+ 
+ bool CDROM_Interface_Image::GetUPC(unsigned char& attr, char* upc)
+@@ -230,7 +224,6 @@
+ bool CDROM_Interface_Image::PlayAudioSector(unsigned long start,unsigned long len)
+ {
+ 	// We might want to do some more checks. E.g valid start and length
+-	SDL_mutexP(player.mutex);
+ 	player.cd = this;
+ 	player.currFrame = start;
+ 	player.targetFrame = start + len;
+@@ -243,7 +236,6 @@
+ 		//Real drives either fail or succeed as well
+ 	} else player.isPlaying = true;
+ 	player.isPaused = false;
+-	SDL_mutexV(player.mutex);
+ 	return true;
+ }
+ 
+@@ -309,7 +301,9 @@
+ 	if (tracks[track].sectorSize == RAW_SECTOR_SIZE && !tracks[track].mode2 && !raw) seek += 16;
+ 	if (tracks[track].mode2 && !raw) seek += 24;
+ 
+-	return tracks[track].file->read(buffer, seek, length);
++	if (!tracks[track].file->read(buffer, seek, length)) return false;
++	DiskActivity(false);
++	return true;
+ }
+ 
+ void CDROM_Interface_Image::CDAudioCallBack(Bitu len)
+@@ -321,7 +315,6 @@
+ 		return;
+ 	}
+ 	
+-	SDL_mutexP(player.mutex);
+ 	while (player.bufLen < (Bits)len) {
+ 		bool success;
+ 		if (player.targetFrame > player.currFrame)
+@@ -337,7 +330,6 @@
+ 			player.isPlaying = false;
+ 		}
+ 	}
+-	SDL_mutexV(player.mutex);
+ #if defined(WORDS_BIGENDIAN)
+ 	player.channel->AddSamples_s16_nonnative(len/4,(Bit16s *)player.buffer);
+ #else
+@@ -376,7 +368,10 @@
+ 	} else if (CanReadPVD(track.file, RAW_SECTOR_SIZE, true)) {
+ 		track.sectorSize = RAW_SECTOR_SIZE;
+ 		track.mode2 = true;		
+-	} else return false;
++	} else {
++		delete track.file;
++		return false;
++	}
+ 	
+ 	track.length = track.file->getLength() / track.sectorSize;
+ 	tracks.push_back(track);
+@@ -398,12 +393,12 @@
+ 	int seek = 16 * sectorSize;	// first vd is located at sector 16
+ 	if (sectorSize == RAW_SECTOR_SIZE && !mode2) seek += 16;
+ 	if (mode2) seek += 24;
+-	file->read(pvd, seek, COOKED_SECTOR_SIZE);
++	if (!file->read(pvd, seek, COOKED_SECTOR_SIZE)) return false;
+ 	// pvd[0] = descriptor type, pvd[1..5] = standard identifier, pvd[6] = iso version
+ 	return (pvd[0] == 1 && !strncmp((char*)(&pvd[1]), "CD001", 5) && pvd[6] == 1);
+ }
+ 
+-#if defined(WIN32)
++#if defined(WIN32) || defined(_TINSPIRE)
+ static string dirname(char * file) {
+ 	char * sep = strrchr(file, '\\');
+ 	if (sep == NULL)
+diff -urN '--exclude=.patched' orig/src/dos/dos_mscdex.cpp dosbox-0.74-3/src/dos/dos_mscdex.cpp
+--- orig/src/dos/dos_mscdex.cpp	2019-06-22 23:32:01.000000000 +0800
++++ dosbox-0.74-3/src/dos/dos_mscdex.cpp	2026-12-13 15:50:21.181113300 +0800
+@@ -30,6 +30,7 @@
+ #include "cpu.h"
+ 
+ #include "cdrom.h"
++#include <memory>
+ 
+ #define MSCDEX_LOG LOG(LOG_MISC,LOG_ERROR)
+ //#define MSCDEX_LOG
+@@ -151,7 +152,7 @@
+ 		Bit32u	audioEnd;		// EndLoc for resume
+ 		bool	locked;			// drive locked ?
+ 		bool	lastResult;		// last operation success ?
+-		Bit32u	volumeSize;		// for media change
++		bool	changed;
+ 	} TDriveInfo;
+ 
+ 	Bit16u				defaultBufSeg;
+@@ -225,15 +226,14 @@
+ 		memset(&dinfo[idx],0,sizeof(TDriveInfo));
+ 	}
+ 	numDrives--;
+-
++	DOS_DeviceHeader devHeader(PhysMake(rootDriverHeaderSeg,0));
++	devHeader.SetNumSubUnits(numDrives);
+ 	if (GetNumDrives() == 0) {
+-		DOS_DeviceHeader devHeader(PhysMake(rootDriverHeaderSeg,0));
+ 		Bit16u off = sizeof(DOS_DeviceHeader::sDeviceHeader);
+ 		devHeader.SetStrategy(off+4);		// point to the RETF (To deactivate MSCDEX)
+ 		devHeader.SetInterrupt(off+4);		// point to the RETF (To deactivate MSCDEX)
+ 		devHeader.SetDriveLetter(0);
+ 	} else if (idx==0) {
+-		DOS_DeviceHeader devHeader(PhysMake(rootDriverHeaderSeg,0));
+ 		devHeader.SetDriveLetter(GetFirstDrive()+1);
+ 	}
+ 	return 1;
+@@ -250,56 +250,14 @@
+ 	}
+ 	// Set return type to ok
+ 	int result = 0;
+-	// Get Mounttype and init needed cdrom interface
++	std::unique_ptr<CDROM_Interface> device;
+ 	switch (CDROM_GetMountType(physicalPath,forceCD)) {
+-	case 0x00: {	
+-		LOG(LOG_MISC,LOG_NORMAL)("MSCDEX: Mounting physical cdrom: %s"	,physicalPath);
+-#if defined (WIN32)
+-		// Check OS
+-		OSVERSIONINFO osi;
+-		osi.dwOSVersionInfoSize = sizeof(osi);
+-		GetVersionEx(&osi);
+-		if ((osi.dwPlatformId==VER_PLATFORM_WIN32_NT) && (osi.dwMajorVersion>4)) {
+-			// only WIN NT/200/XP
+-			if (useCdromInterface==CDROM_USE_IOCTL_DIO) {
+-				cdrom[numDrives] = new CDROM_Interface_Ioctl(CDROM_Interface_Ioctl::CDIOCTL_CDA_DIO);
+-				LOG(LOG_MISC,LOG_NORMAL)("MSCDEX: IOCTL Interface.");
+-				break;
+-			}
+-			if (useCdromInterface==CDROM_USE_IOCTL_DX) {
+-				cdrom[numDrives] = new CDROM_Interface_Ioctl(CDROM_Interface_Ioctl::CDIOCTL_CDA_DX);
+-				LOG(LOG_MISC,LOG_NORMAL)("MSCDEX: IOCTL Interface (digital audio extraction).");
+-				break;
+-			}
+-			if (useCdromInterface==CDROM_USE_IOCTL_MCI) {
+-				cdrom[numDrives] = new CDROM_Interface_Ioctl(CDROM_Interface_Ioctl::CDIOCTL_CDA_MCI);
+-				LOG(LOG_MISC,LOG_NORMAL)("MSCDEX: IOCTL Interface (media control interface).");
+-				break;
+-			}
+-		}
+-		if (useCdromInterface==CDROM_USE_ASPI) {
+-			// all Wins - ASPI
+-			cdrom[numDrives] = new CDROM_Interface_Aspi();
+-			LOG(LOG_MISC,LOG_NORMAL)("MSCDEX: ASPI Interface.");
+-			break;
+-		}
+-#endif
+-#if defined (LINUX) || defined(OS2)
+-		// Always use IOCTL in Linux or OS/2
+-		cdrom[numDrives] = new CDROM_Interface_Ioctl();
+-		LOG(LOG_MISC,LOG_NORMAL)("MSCDEX: IOCTL Interface.");
+-#else
+-		// Default case windows and other oses
+-		cdrom[numDrives] = new CDROM_Interface_SDL();
+-		LOG(LOG_MISC,LOG_NORMAL)("MSCDEX: SDL Interface.");
+-#endif
+-		} break;
+ 	case 0x01:	// iso cdrom interface	
+ 		LOG(LOG_MISC,LOG_NORMAL)("MSCDEX: Mounting iso file as cdrom: %s", physicalPath);
+-		cdrom[numDrives] = new CDROM_Interface_Image((Bit8u)numDrives);
++		device.reset(new CDROM_Interface_Image((Bit8u)_drive));
+ 		break;
+ 	case 0x02:	// fake cdrom interface (directories)
+-		cdrom[numDrives] = new CDROM_Interface_Fake;
++		device.reset(new CDROM_Interface_Fake);
+ 		LOG(LOG_MISC,LOG_NORMAL)("MSCDEX: Mounting directory as cdrom: %s",physicalPath);
+ 		LOG(LOG_MISC,LOG_NORMAL)("MSCDEX: You wont have full MSCDEX support !");
+ 		result = 5;
+@@ -308,10 +266,8 @@
+ 		return 6;
+ 	};
+ 
+-	if (!cdrom[numDrives]->SetDevice(physicalPath,forceCD)) {
+-//		delete cdrom[numDrives] ; mount seems to delete it
+-		return 3;
+-	}
++	if (!device->SetDevice(physicalPath,forceCD)) return 3;
++	cdrom[numDrives] = device.release();
+ 
+ 
+ 	if (rootDriverHeaderSeg==0) {
+@@ -371,15 +327,18 @@
+ 	subUnit = (Bit8u)numDrives;
+ 	// Set drive
+ 	DOS_DeviceHeader devHeader(PhysMake(rootDriverHeaderSeg,0));
+-	devHeader.SetNumSubUnits(devHeader.GetNumSubUnits()+1);
++	devHeader.SetNumSubUnits(numDrives+1);
+ 
+-	if (dinfo[0].drive-1==_drive) {
++	if (numDrives && dinfo[0].drive-1==_drive) {
++		subUnit = 0;
++		devHeader.SetDriveLetter(_drive+1);
+ 		CDROM_Interface *_cdrom = cdrom[numDrives];
+ 		for (Bit16u i=GetNumDrives(); i>0; i--) {
+ 			dinfo[i] = dinfo[i-1];
+ 			cdrom[i] = cdrom[i-1];
+ 		}
+ 		cdrom[0] = _cdrom;
++		memset(&dinfo[0],0,sizeof(TDriveInfo));
+ 		dinfo[0].drive		= (Bit8u)_drive;
+ 		dinfo[0].physDrive	= (Bit8u)toupper(physicalPath[0]);
+ 	} else {
+@@ -402,6 +361,7 @@
+ 		delete cdrom[subUnit];
+ 	}
+ 	cdrom[subUnit] = newCdrom;
++	dinfo[subUnit].changed = true;
+ }
+ 
+ PhysPt CMscdex::GetDefaultBuffer(void) {
+@@ -806,11 +766,8 @@
+ bool CMscdex::GetMediaStatus(Bit8u subUnit, Bit8u& status)
+ {
+ 	if (subUnit>=numDrives) return false;
+-/*	bool media,changed,open,result;
+-	result = GetMediaStatus(subUnit,media,changed,open);
+-	status = changed ? 0xFF : 0x01;
+-	return result; */
+-	status = getSwapRequest() ? 0xFF : 0x01;
++	status = (getSwapRequest() || dinfo[subUnit].changed) ? 0xFF : 0x01;
++	dinfo[subUnit].changed = false;
+ 	return true;
+ }
+ 
+diff -urN '--exclude=.patched' orig/src/dos/dos_programs.cpp dosbox-0.74-3/src/dos/dos_programs.cpp
+--- orig/src/dos/dos_programs.cpp	2019-06-26 01:59:52.000000000 +0800
++++ dosbox-0.74-3/src/dos/dos_programs.cpp	2026-12-13 21:31:40.716694800 +0800
+@@ -49,42 +49,28 @@
+ #endif
+ 
+ void MSCDEX_SetCDInterface(int intNr, int forceCD);
++int MSCDEX_RemoveDrive(char driveLetter);
+ static Bitu ZDRIVE_NUM = 25;
+ 
+ static const char* UnmountHelper(char umount) {
+-	int i_drive;
+-	if (umount < '0' || umount > 3+'0')
+-		i_drive = toupper(umount) - 'A';
+-	else
+-		i_drive = umount - '0';
+-
+-	if (i_drive >= DOS_DRIVES || i_drive < 0)
+-		return MSG_Get("PROGRAM_MOUNT_UMOUNT_NOT_MOUNTED");
+-
+-	if (i_drive < MAX_DISK_IMAGES && Drives[i_drive] == NULL && imageDiskList[i_drive] == NULL)
+-		return MSG_Get("PROGRAM_MOUNT_UMOUNT_NOT_MOUNTED");
+-
+-	if (i_drive >= MAX_DISK_IMAGES && Drives[i_drive] == NULL)
+-		return MSG_Get("PROGRAM_MOUNT_UMOUNT_NOT_MOUNTED");
+-
+-	if (Drives[i_drive]) {
+-		switch (DriveManager::UnmountDrive(i_drive)) {
++	if (umount >= '0' && umount < '0' + MAX_DISK_IMAGES) {
++		imageDisk *&image = imageDiskList[umount - '0'];
++		if (!image) return MSG_Get("PROGRAM_MOUNT_UMOUNT_NOT_MOUNTED");
++		if (DriveManager::ImageInUse(image)) return MSG_Get("PROGRAM_MOUNT_BUSY");
++		delete image;
++		image = NULL;
++		updateDPT();
++	} else {
++		int drive = toupper(umount) - 'A';
++		if (drive < 0 || drive >= DOS_DRIVES || !Drives[drive])
++			return MSG_Get("PROGRAM_MOUNT_UMOUNT_NOT_MOUNTED");
++		if (DriveManager::InUse(drive)) return MSG_Get("PROGRAM_MOUNT_BUSY");
++		switch (DriveManager::UnmountDrive(drive)) {
+ 			case 1: return MSG_Get("PROGRAM_MOUNT_UMOUNT_NO_VIRTUAL");
+ 			case 2: return MSG_Get("MSCDEX_ERROR_MULTIPLE_CDROMS");
+ 		}
+-		Drives[i_drive] = 0;
+-//		mem_writeb(Real2Phys(dos.tables.mediaid)+i_drive*2,0); //0_74_3 0_74 series doesn't do this.
+-		if (i_drive == DOS_GetDefaultDrive()) {
+-			DOS_SetDrive(ZDRIVE_NUM);
+-		}
+-
++		if (drive == DOS_GetDefaultDrive()) DOS_SetDrive(ZDRIVE_NUM);
+ 	}
+-
+-	if (i_drive < MAX_DISK_IMAGES && imageDiskList[i_drive]) {
+-		delete imageDiskList[i_drive];
+-		imageDiskList[i_drive] = NULL;
+-	}
+-
+ 	return MSG_Get("PROGRAM_MOUNT_UMOUNT_SUCCESS");
+ }
+ 
+@@ -191,11 +177,7 @@
+ 		}
+ 		/* Show list of cdroms */
+ 		if (cmd->FindExist("-cd",false)) {
+-			int num = SDL_CDNumDrives();
+-   			WriteOut(MSG_Get("PROGRAM_MOUNT_CDROMS_FOUND"),num);
+-			for (int i=0; i<num; i++) {
+-				WriteOut("%2d. %s\n",i,SDL_CDName(i));
+-			};
++			WriteOut(MSG_Get("PROGRAM_MOUNT_CDROMS_FOUND"),0);
+ 			return;
+ 		}
+ 
+@@ -393,9 +375,7 @@
+ 			return;
+ 		}
+ 		if (!newdrive) E_Exit("DOS:Can't create drive");
+-		Drives[drive-'A']=newdrive;
+-		/* Set the correct media byte in the table */
+-		mem_writeb(Real2Phys(dos.tables.mediaid)+(drive-'A')*2,newdrive->GetMediaByte());
++		DriveManager::MountDrive(drive-'A', newdrive, newdrive->GetMediaByte());
+ 		WriteOut(MSG_Get("PROGRAM_MOUNT_STATUS_2"),drive,newdrive->GetInfo());
+ 		/* check if volume label is given and don't allow it to updated in the future */
+ 		if (cmd->FindString("-label",label,true)) newdrive->dirCache.SetLabel(label.c_str(),iscdrom,false);
+@@ -496,6 +476,30 @@
+ extern Bit32u floppytype;
+ 
+ 
++// BOOT and IMGMOUNT also accept host paths before any DOS drive is mounted.
++static void ResolveImageName(std::string &path) {
++	struct stat info;
++	if (path.find(':') != std::string::npos || !stat(path.c_str(),&info)) return;
++	const size_t start = path.rfind('/') + 1;
++	const std::string directory = path.substr(0,start);
++	const std::string name = path.substr(start);
++	const std::string wrapped = name + ".tns";
++	dir_information *dir = open_directory(start ? directory.c_str() : ".");
++	if (!dir) return;
++	char entry[CROSS_LEN];
++	bool is_dir;
++	for (bool more = read_directory_first(dir,entry,is_dir); more;
++	     more = read_directory_next(dir,entry,is_dir)) {
++		if (is_dir) continue;
++		if (!strcasecmp(entry,name.c_str())) {
++			path = directory + entry;
++			break;
++		}
++		if (!strcasecmp(entry,wrapped.c_str())) path = directory + entry;
++	}
++	close_directory(dir);
++}
++
+ class BOOT : public Program {
+ private:
+    
+@@ -552,6 +556,7 @@
+ 		//File not found on mounted filesystem. Try regular filesystem
+ 		std::string filename_s(filename);
+ 		Cross::ResolveHomedir(filename_s);
++		ResolveImageName(filename_s);
+ 		tmpfile = fopen_wrap(filename_s.c_str(),"rb+");
+ 		if(!tmpfile) {
+ 			if( (tmpfile = fopen_wrap(filename_s.c_str(),"rb")) ) {
+@@ -843,6 +848,7 @@
+ 			void RemoveEMSPageFrame(void);
+ 			RemoveEMSPageFrame();
+ 			WriteOut(MSG_Get("PROGRAM_BOOT_BOOT"), drive);
++			DriveManager::booted = true;
+ 			for(i=0;i<512;i++) real_writeb(0, 0x7c00 + i, bootarea.rawdata[i]);
+ 
+ 			/* revector some dos-allocated interrupts */
+@@ -1015,43 +1021,14 @@
+ 
+ class INTRO : public Program {
+ public:
+-	void DisplayMount(void) {
+-		/* Basic mounting has a version for each operating system.
+-		 * This is done this way so both messages appear in the language file*/
+-		WriteOut(MSG_Get("PROGRAM_INTRO_MOUNT_START"));
+-#if (WIN32)
+-		WriteOut(MSG_Get("PROGRAM_INTRO_MOUNT_WINDOWS"));
+-#else			
+-		WriteOut(MSG_Get("PROGRAM_INTRO_MOUNT_OTHER"));
+-#endif
+-		WriteOut(MSG_Get("PROGRAM_INTRO_MOUNT_END"));
+-	}
+-
+ 	void Run(void) {
+ 		/* Only run if called from the first shell (Xcom TFTD runs any intro file in the path) */
+ 		if(DOS_PSP(dos.psp()).GetParent() != DOS_PSP(DOS_PSP(dos.psp()).GetParent()).GetParent()) return;
+-		if(cmd->FindExist("cdrom",false)) {
+-			WriteOut(MSG_Get("PROGRAM_INTRO_CDROM"));
+-			return;
+-		}
+-		if(cmd->FindExist("mount",false)) {
+-			WriteOut("\033[2J");//Clear screen before printing
+-			DisplayMount();
+-			return;
+-		}
+-		if(cmd->FindExist("special",false)) {
+-			WriteOut(MSG_Get("PROGRAM_INTRO_SPECIAL"));
+-			return;
+-		}
+-		/* Default action is to show all pages */
+-		WriteOut(MSG_Get("PROGRAM_INTRO"));
+-		Bit8u c;Bit16u n=1;
+-		DOS_ReadFile (STDIN,&c,&n);
+-		DisplayMount();
+-		DOS_ReadFile (STDIN,&c,&n);
+-		WriteOut(MSG_Get("PROGRAM_INTRO_CDROM"));
+-		DOS_ReadFile (STDIN,&c,&n);
+-		WriteOut(MSG_Get("PROGRAM_INTRO_SPECIAL"));
++		const char *page="PROGRAM_INTRO";
++		if (cmd->FindExist("cdrom",false)) page="PROGRAM_INTRO_CDROM";
++		else if (cmd->FindExist("mount",false)) page="PROGRAM_INTRO_MOUNT";
++		else if (cmd->FindExist("special",false)) page="PROGRAM_INTRO_SPECIAL";
++		WriteOut("\033[2J%s",MSG_Get(page));
+ 	}
+ };
+ 
+@@ -1086,13 +1063,13 @@
+ 
+ 		std::string type="hdd";
+ 		std::string fstype="fat";
++		bool read_only = false;
+ 		cmd->FindString("-t",type,true);
+ 		cmd->FindString("-fs",fstype,true);
+ 		if(type == "cdrom") type = "iso"; //Tiny hack for people who like to type -t cdrom
+ 		Bit8u mediaid;
+ 		if (type=="floppy" || type=="hdd" || type=="iso") {
+-			Bit16u sizes[4];
+-			bool imgsizedetect=false;
++			Bit16u sizes[4] = {};
+ 			
+ 			std::string str_size;
+ 			mediaid=0xF8;
+@@ -1105,9 +1082,7 @@
+ 				fstype = "iso";
+ 			} 
+ 			cmd->FindString("-size",str_size,true);
+-			if ((type=="hdd") && (str_size.size()==0)) {
+-				imgsizedetect=true;
+-			} else {
++			if (!str_size.empty()) {
+ 				char number[21] = { 0 };const char * scan = str_size.c_str();
+ 				Bitu index = 0;Bitu count = 0;
+ 				/* Parse the str_size string */
+@@ -1157,6 +1132,7 @@
+ 			while(cmd->FindCommand((unsigned int)(paths.size() + 2), temp_line) && temp_line.size()) {
+ 				
+ 				struct stat test;
++				ResolveImageName(temp_line);
+ 				if (stat(temp_line.c_str(),&test)) {
+ 					//See if it works if the ~ are written out
+ 					std::string homedir(temp_line);
+@@ -1181,6 +1157,7 @@
+ 							return;
+ 						}
+ 						ldp->GetSystemFilename(tmp, fullname);
++						read_only = ldp->readOnly;
+ 						temp_line = tmp;
+ 
+ 						if (stat(temp_line.c_str(),&test)) {
+@@ -1207,48 +1184,41 @@
+ 			}
+ 
+ 			if(fstype=="fat") {
+-				if (imgsizedetect) {
+-					FILE * diskfile = fopen_wrap(temp_line.c_str(), "rb+");
+-					if(!diskfile) {
+-						WriteOut(MSG_Get("PROGRAM_IMGMOUNT_INVALID_IMAGE"));
+-						return;
+-					}
+-					fseek(diskfile, 0L, SEEK_END);
+-					Bit32u fcsize = (Bit32u)(ftell(diskfile) / 512L);
+-					Bit8u buf[512];
+-					fseek(diskfile, 0L, SEEK_SET);
+-					if (fread(buf,sizeof(Bit8u),512,diskfile)<512) {
+-						fclose(diskfile);
+-						WriteOut(MSG_Get("PROGRAM_IMGMOUNT_INVALID_IMAGE"));
+-						return;
+-					}
+-					fclose(diskfile);
+-					if ((buf[510]!=0x55) || (buf[511]!=0xaa)) {
+-						WriteOut(MSG_Get("PROGRAM_IMGMOUNT_INVALID_GEOMETRY"));
+-						return;
+-					}
+-					Bitu sectors=(Bitu)(fcsize/(16*63));
+-					if (sectors*16*63!=fcsize) {
+-						WriteOut(MSG_Get("PROGRAM_IMGMOUNT_INVALID_GEOMETRY"));
+-						return;
+-					}
+-					sizes[0]=512;	sizes[1]=63;	sizes[2]=16;	sizes[3]=sectors;
+-					LOG_MSG("autosized image file: %d:%d:%d:%d",sizes[0],sizes[1],sizes[2],sizes[3]);
+-				}
+-
+-				newdrive=new fatDrive(temp_line.c_str(),sizes[0],sizes[1],sizes[2],sizes[3],0);
++				newdrive=new fatDrive(temp_line.c_str(),sizes[0],sizes[1],sizes[2],sizes[3],read_only);
+ 				if(!(dynamic_cast<fatDrive*>(newdrive))->created_successfully) {
+ 					delete newdrive;
+ 					newdrive = 0;
+ 				}
+ 			} else if (fstype=="iso") {
+ 			} else {
+-				FILE *newDisk = fopen_wrap(temp_line.c_str(), "rb+");
++				if (imageDiskList[drive-'0'] && DriveManager::ImageInUse(imageDiskList[drive-'0'])) {
++					WriteOut(MSG_Get("PROGRAM_MOUNT_BUSY"),drive);
++					return;
++				}
++				FILE *newDisk = fopen_wrap(temp_line.c_str(), read_only ? "rb" : "rb+");
++				if (!newDisk) {
++					WriteOut(MSG_Get("PROGRAM_IMGMOUNT_INVALID_IMAGE"));
++					return;
++				}
+ 				fseek(newDisk,0L, SEEK_END);
+ 				imagesize = (ftell(newDisk) / 1024);
+ 
+ 				newImage = new imageDisk(newDisk, (Bit8u *)temp_line.c_str(), imagesize, (imagesize > 2880));
+-				if(imagesize>2880) newImage->Set_Geometry(sizes[2],sizes[3],sizes[1],sizes[0]);
++				newImage->readOnly = read_only;
++				if (imagesize > 2880) {
++					if (!sizes[0] && imagesize % (16 * 63 / 2) == 0) {
++						sizes[0] = 512;
++						sizes[1] = 63;
++						sizes[2] = 16;
++						sizes[3] = imagesize / (16 * 63 / 2);
++					}
++					if (sizes[0] != 512 || !sizes[1] || !sizes[2] || !sizes[3]) {
++						delete newImage;
++						WriteOut(MSG_Get("PROGRAM_IMGMOUNT_INVALID_GEOMETRY"));
++						return;
++					}
++					newImage->Set_Geometry(sizes[2],sizes[3],sizes[1],sizes[0]);
++				}
+ 			}
+ 		} else {
+ 			WriteOut(MSG_Get("PROGRAM_IMGMOUNT_TYPE_UNSUPPORTED"),type.c_str());
+@@ -1262,25 +1232,8 @@
+ 				return;
+ 			}
+ 			if (!newdrive) {WriteOut(MSG_Get("PROGRAM_IMGMOUNT_CANT_CREATE"));return;}
+-			Drives[drive-'A']=newdrive;
+-			// Set the correct media byte in the table 
+-			mem_writeb(Real2Phys(dos.tables.mediaid)+(drive-'A')*2,mediaid);
++			DriveManager::MountDrive(drive-'A',newdrive,mediaid);
+ 			WriteOut(MSG_Get("PROGRAM_MOUNT_STATUS_2"),drive,temp_line.c_str());
+-			if(((fatDrive *)newdrive)->loadedDisk->hardDrive) {
+-				if(imageDiskList[2] == NULL) {
+-					imageDiskList[2] = ((fatDrive *)newdrive)->loadedDisk;
+-					updateDPT();
+-					return;
+-				}
+-				if(imageDiskList[3] == NULL) {
+-					imageDiskList[3] = ((fatDrive *)newdrive)->loadedDisk;
+-					updateDPT();
+-					return;
+-				}
+-			}
+-			if(!((fatDrive *)newdrive)->loadedDisk->hardDrive) {
+-				imageDiskList[0] = ((fatDrive *)newdrive)->loadedDisk;
+-			}
+ 		} else if (fstype=="iso") {
+ 			if (Drives[drive-'A']) {
+ 				WriteOut(MSG_Get("PROGRAM_IMGMOUNT_ALREADY_MOUNTED"));
+@@ -1307,6 +1260,7 @@
+ 				}
+ 				// error: clean up and leave
+ 				if (error) {
++					if (i) MSCDEX_RemoveDrive(drive);
+ 					for(ct = 0; ct < isoDisks.size(); ct++) {
+ 						delete isoDisks[ct];
+ 					}
+@@ -1438,6 +1392,7 @@
+ 		"This makes the directory %s act as the C: drive inside DOSBox.\n"
+ 		"The directory has to exist.\n");
+ 	MSG_Add("PROGRAM_MOUNT_UMOUNT_NOT_MOUNTED","Drive %c isn't mounted.\n");
++	MSG_Add("PROGRAM_MOUNT_BUSY","Drive %c is in use.\n");
+ 	MSG_Add("PROGRAM_MOUNT_UMOUNT_SUCCESS","Drive %c has successfully been removed.\n");
+ 	MSG_Add("PROGRAM_MOUNT_UMOUNT_NO_VIRTUAL","Virtual Drives can not be unMOUNTed.\n");
+ 	MSG_Add("PROGRAM_MOUNT_WARNING_WIN","\033[31;1mMounting c:\\ is NOT recommended. Please mount a (sub)directory next time.\033[0m\n");
+@@ -1465,100 +1420,69 @@
+ 	MSG_Add("PROGRAM_RESCAN_SUCCESS","Drive cache cleared.\n");
+ 
+ 	MSG_Add("PROGRAM_INTRO",
+-		"\033[2J\033[32;1mWelcome to DOSBox\033[0m, an x86 emulator with sound and graphics.\n"
+-		"DOSBox creates a shell for you which looks like old plain DOS.\n"
+-		"\n"
+-		"For information about basic mount type \033[34;1mintro mount\033[0m\n"
+-		"For information about CD-ROM support type \033[34;1mintro cdrom\033[0m\n"
+-		"For information about special keys type \033[34;1mintro special\033[0m\n"
+-		"For more information about DOSBox, go to \033[34;1mhttp://www.dosbox.com/wiki\033[0m\n"
+-		"\n"
+-		"\033[31;1mDOSBox will stop/exit without a warning if an error occured!\033[0m\n"
+-		"\n"
+-		"\n"
+-		);
+-	MSG_Add("PROGRAM_INTRO_MOUNT_START",
+-		"\033[32;1mHere are some commands to get you started:\033[0m\n"
+-		"Before you can use the files located on your own filesystem,\n"
+-		"You have to mount the directory containing the files.\n"
+-		"\n"
+-		);
+-	MSG_Add("PROGRAM_INTRO_MOUNT_WINDOWS",
+-		"\033[44;1m\xC9\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD"
+-		"\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD"
+-		"\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xBB\n"
+-		"\xBA \033[32mmount c c:\\dosprogs\\\033[37m will create a C drive with c:\\dosprogs as contents.\xBA\n"
+-		"\xBA                                                                         \xBA\n"
+-		"\xBA \033[32mc:\\dosprogs\\\033[37m is an example. Replace it with your own games directory.  \033[37m \xBA\n"
+-		"\xC8\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD"
+-		"\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD"
+-		"\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xBC\033[0m\n"
+-		);
+-	MSG_Add("PROGRAM_INTRO_MOUNT_OTHER",
+-		"\033[44;1m\xC9\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD"
+-		"\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD"
+-		"\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xBB\n"
+-		"\xBA \033[32mmount c ~/dosprogs\033[37m will create a C drive with ~/dosprogs as contents.\xBA\n"
+-		"\xBA                                                                      \xBA\n"
+-		"\xBA \033[32m~/dosprogs\033[37m is an example. Replace it with your own games directory.\033[37m  \xBA\n"
+-		"\xC8\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD"
+-		"\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD"
+-		"\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xBC\033[0m\n"
+-		);
+-	MSG_Add("PROGRAM_INTRO_MOUNT_END",
+-		"When the mount has successfully completed you can type \033[34;1mc:\033[0m to go to your freshly\n"
+-		"mounted C-drive. Typing \033[34;1mdir\033[0m there will show its contents."
+-		" \033[34;1mcd\033[0m will allow you to\n"
+-		"enter a directory (recognised by the \033[33;1m[]\033[0m in a directory listing).\n"
+-		"You can run programs/files which end with \033[31m.exe .bat\033[0m and \033[31m.com\033[0m.\n"
+-		);
++		"\033[1;32mnBOX  |  Quick start\033[0m\n\n"
++		"\033[1;33mDoc+Z\033[0m  Zoom in or return to full view\n"
++		"Hold Doc and press pad arrows to pan.\n"
++		"Pad edges: arrows. Slide: mouse.\n\n"
++		"Center or EE: left click. Pi: right.\n"
++		"Hold EE and slide to drag.\n"
++		"Doc+Menu: settings, disks & keyboard\n"
++		"Doc+H: HUD    Doc+K: special keys\n\n"
++		"\033[1;32mRun a game from the nBOX folder\033[0m\n"
++		"  MOUNT C .   Mount this folder once\n"
++		"  C:          Switch to drive C\n"
++		"  DIR /P      List files by page\n"
++		"  GAME        Run GAME.EXE.tns\n\n"
++		"\033[1;33mINTRO MOUNT\033[0m    Folders and disks\n"
++		"\033[1;33mINTRO CDROM\033[0m    CD images\n"
++		"\033[1;33mINTRO SPECIAL\033[0m  Calculator keys\n\n"
++		"Save, quit the game, then type EXIT.\n");
++	MSG_Add("PROGRAM_INTRO_MOUNT",
++		"\033[1;32mnBOX  |  Folders and disks\033[0m\n\n"
++		"Keep files beside nBOX.tns. Use copies:\n"
++		"DOS can write to folders and images.\n\n"
++		"\033[1;33mFolder\033[0m  GAME.EXE.tns becomes GAME.EXE\n"
++		"  MOUNT C .\n"
++		"  C:\n"
++		"  DIR /W\n\n"
++		"\033[1;33mFloppy\033[0m  DISK.IMG.tns\n"
++		"  IMGMOUNT A DISK.IMG -t floppy\n"
++		"  A:\n\n"
++		"\033[1;33mHard disk\033[0m  Use a free drive letter.\n"
++		"  IMGMOUNT C WIN31.IMG -t hdd\n"
++		"  C:\n\n"
++		"To release a drive, switch to Z: first.\n"
++		"  IMGMOUNT -u A   Unmount image A\n"
++		"  MOUNT -u C      Unmount folder C\n");
+ 	MSG_Add("PROGRAM_INTRO_CDROM",
+-		"\033[2J\033[32;1mHow to mount a Real/Virtual CD-ROM Drive in DOSBox:\033[0m\n"
+-		"DOSBox provides CD-ROM emulation on several levels.\n"
+-		"\n"
+-		"The \033[33mbasic\033[0m level works on all CD-ROM drives and normal directories.\n"
+-		"It installs MSCDEX and marks the files read-only.\n"
+-		"Usually this is enough for most games:\n"
+-		"\033[34;1mmount d \033[0;31mD:\\\033[34;1m -t cdrom\033[0m   or   \033[34;1mmount d C:\\example -t cdrom\033[0m\n"
+-		"If it doesn't work you might have to tell DOSBox the label of the CD-ROM:\n"
+-		"\033[34;1mmount d C:\\example -t cdrom -label CDLABEL\033[0m\n"
+-		"\n"
+-		"The \033[33mnext\033[0m level adds some low-level support.\n"
+-		"Therefore only works on CD-ROM drives:\n"
+-		"\033[34;1mmount d \033[0;31mD:\\\033[34;1m -t cdrom -usecd \033[33m0\033[0m\n"
+-		"\n"
+-		"The \033[33mlast\033[0m level of support depends on your Operating System:\n"
+-		"For \033[1mWindows 2000\033[0m, \033[1mWindows XP\033[0m and \033[1mLinux\033[0m:\n"
+-		"\033[34;1mmount d \033[0;31mD:\\\033[34;1m -t cdrom -usecd \033[33m0 \033[34m-ioctl\033[0m\n"
+-		"For \033[1mWindows 9x\033[0m with a ASPI layer installed:\n"
+-		"\033[34;1mmount d \033[0;31mD:\\\033[34;1m -t cdrom -usecd \033[33m0 \033[34m-aspi\033[0m\n"
+-		"\n"
+-		"Replace \033[0;31mD:\\\033[0m with the location of your CD-ROM.\n"
+-		"Replace the \033[33;1m0\033[0m in \033[34;1m-usecd \033[33m0\033[0m with the number reported for your CD-ROM if you type:\n"
+-		"\033[34;1mmount -cd\033[0m\n"
+-		);
++		"\033[1;32mnBOX  |  CD images\033[0m\n\n"
++		"Put GAME.ISO.tns beside nBOX.tns.\n"
++		"Use a free drive letter, such as D:\n\n"
++		"  IMGMOUNT D GAME.ISO -t iso\n"
++		"  D:\n"
++		"  DIR /P\n\n"
++		"To unmount the CD image:\n"
++		"  Z:\n"
++		"  IMGMOUNT -u D\n");
+ 	MSG_Add("PROGRAM_INTRO_SPECIAL",
+-		"\033[2J\033[32;1mSpecial keys:\033[0m\n"
+-		"These are the default keybindings.\n"
+-		"They can be changed in the \033[33mkeymapper\033[0m.\n"
+-		"\n"
+-		"\033[33;1mALT-ENTER\033[0m   : Go full screen and back.\n"
+-		"\033[33;1mALT-PAUSE\033[0m   : Pause DOSBox.\n"
+-		"\033[33;1mCTRL-F1\033[0m     : Start the \033[33mkeymapper\033[0m.\n"
+-		"\033[33;1mCTRL-F4\033[0m     : Update directory cache for all drives! Swap mounted disk-image.\n"
+-		"\033[33;1mCTRL-ALT-F5\033[0m : Start/Stop creating a movie of the screen.\n"
+-		"\033[33;1mCTRL-F5\033[0m     : Save a screenshot.\n"
+-		"\033[33;1mCTRL-F6\033[0m     : Start/Stop recording sound output to a wave file.\n"
+-		"\033[33;1mCTRL-ALT-F7\033[0m : Start/Stop recording of OPL commands.\n"
+-		"\033[33;1mCTRL-ALT-F8\033[0m : Start/Stop the recording of raw MIDI commands.\n"
+-		"\033[33;1mCTRL-F7\033[0m     : Decrease frameskip.\n"
+-		"\033[33;1mCTRL-F8\033[0m     : Increase frameskip.\n"
+-		"\033[33;1mCTRL-F9\033[0m     : Kill DOSBox.\n"
+-		"\033[33;1mCTRL-F10\033[0m    : Capture/Release the mouse.\n"
+-		"\033[33;1mCTRL-F11\033[0m    : Slow down emulation (Decrease DOSBox Cycles).\n"
+-		"\033[33;1mCTRL-F12\033[0m    : Speed up emulation (Increase DOSBox Cycles).\n"
+-		"\033[33;1mALT-F12\033[0m     : Unlock speed (turbo button/fast forward).\n"
+-		);
++		"\033[1;32mnBOX  |  Calculator keys\033[0m\n\n"
++		"\033[1;33mDoc+Z\033[0m       Zoom / full view\n"
++		"Doc+arrows  Pan; hold to keep moving\n"
++		"Pad / EE    Left click; hold to drag\n"
++		"Pi          Right click\n"
++		"Doc+*       Faster mouse\n"
++		"Doc+/       Slower mouse\n"
++		"Doc+=       Reset mouse speed\n\n"
++		"Doc+1..9    F1..F9\n"
++		"Doc+0/-/+   F10/F11/F12\n"
++		"Pad edges   Arrow keys (without Doc)\n"
++		"Menu        Alt\n"
++		"Del         Backspace; Doc+Del: Delete\n"
++		"Trig        Colon (:)\n"
++		"Template    Backslash (\\)\n\n"
++		"Ctrl+Doc+-  Slow down CPU\n"
++		"Ctrl+Doc++  Speed up CPU\n"
++		"Ctrl+Esc    Force quit (loses changes)\n");
+ 	MSG_Add("PROGRAM_BOOT_NOT_EXIST","Bootdisk file does not exist.  Failing.\n");
+ 	MSG_Add("PROGRAM_BOOT_NOT_OPEN","Cannot open bootdisk file.  Failing.\n");
+ 	MSG_Add("PROGRAM_BOOT_WRITE_PROTECTED","Image file is read-only! Might create problems.\n");
+diff -urN '--exclude=.patched' orig/src/dos/drive_cache.cpp dosbox-0.74-3/src/dos/drive_cache.cpp
+--- orig/src/dos/drive_cache.cpp	2019-05-03 01:01:19.000000000 +0800
++++ dosbox-0.74-3/src/dos/drive_cache.cpp	2026-12-13 15:50:21.208145400 +0800
+@@ -485,6 +485,10 @@
+ 	// Remove Spaces
+ 	strcpy(tmpName,info->orgname);
+ 	upcase(tmpName);
++	// Keep the physical name for lookups; only the DOS alias loses the wrapper.
++	const size_t length = strlen(tmpName);
++	if (!info->isDir && length > 4 && !strcmp(tmpName+length-4,".TNS"))
++		tmpName[length-4] = 0;
+ 	createShort = RemoveSpaces(tmpName);
+ 
+ 	// Get Length of filename
+diff -urN '--exclude=.patched' orig/src/dos/drive_fat.cpp dosbox-0.74-3/src/dos/drive_fat.cpp
+--- orig/src/dos/drive_fat.cpp	2019-06-26 01:58:12.000000000 +0800
++++ dosbox-0.74-3/src/dos/drive_fat.cpp	2026-12-13 15:50:21.222832700 +0800
+@@ -28,6 +28,8 @@
+ #include "support.h"
+ #include "cross.h"
+ #include "bios.h"
++#include "nbox.h"
++#include <memory>
+ 
+ #define IMGTYPE_FLOPPY 0
+ #define IMGTYPE_ISO    1
+@@ -37,8 +39,6 @@
+ #define FAT16		   1
+ #define FAT32		   2
+ 
+-Bit8u fatSectBuffer[1024];
+-Bit32u curFatSect;
+ 
+ class fatFile : public DOS_File {
+ public:
+@@ -130,6 +130,7 @@
+ 
+ 	sizedec = *size;
+ 	sizecount = 0;
++	if (sizedec && loadedSector) DiskActivity(false);
+ 	while(sizedec != 0) {
+ 		if(seekpos >= filelength) {
+ 			*size = sizecount;
+@@ -158,9 +159,7 @@
+ }
+ 
+ bool fatFile::Write(Bit8u * data, Bit16u *size) {
+-	/* TODO: Check for read-only bit */
+-
+-	if ((this->flags & 0xf) == OPEN_READ) {	// check if file opened in read-only mode
++	if ((this->flags & 0xf) == OPEN_READ) {
+ 		DOS_SetError(DOSERR_ACCESS_DENIED);
+ 		return false;
+ 	}
+@@ -230,6 +229,7 @@
+ 	tmpentry.entrysize = filelength;
+ 	tmpentry.loFirstClust = (Bit16u)firstCluster;
+ 	myDrive->directoryChange(dirCluster, &tmpentry, dirIndex);
++	if (sizecount) DiskActivity(true);
+ 
+ 	*size =sizecount;
+ 	return true;
+@@ -268,14 +268,14 @@
+ }
+ 
+ bool fatFile::Close() {
+-	/* Flush buffer */
+-	if (loadedSector) myDrive->loadedDisk->Write_AbsoluteSector(currentSector, sectorBuffer);
+-
+-	return false;
++	if (loadedSector && (flags & 0xf) != OPEN_READ)
++		myDrive->loadedDisk->Write_AbsoluteSector(currentSector, sectorBuffer);
++	if (refCtr == 1) open = false;
++	return true;
+ }
+ 
+ Bit16u fatFile::GetInformation(void) {
+-	return 0;
++	return myDrive->readOnly ? 0x40 : 0;
+ }
+ 
+ bool fatFile::UpdateDateTimeFromHost(void) {
+@@ -316,7 +316,7 @@
+ 
+ 	switch(fattype) {
+ 		case FAT12:
+-			clustValue = *((Bit16u *)&fatSectBuffer[fatentoff]);
++			clustValue = host_readw(fatSectBuffer + fatentoff);
+ 			if(clustNum & 0x1) {
+ 				clustValue >>= 4;
+ 			} else {
+@@ -324,10 +324,10 @@
+ 			}
+ 			break;
+ 		case FAT16:
+-			clustValue = *((Bit16u *)&fatSectBuffer[fatentoff]);
++			clustValue = host_readw(fatSectBuffer + fatentoff);
+ 			break;
+ 		case FAT32:
+-			clustValue = *((Bit32u *)&fatSectBuffer[fatentoff]);
++			clustValue = host_readd(fatSectBuffer + fatentoff);
+ 			break;
+ 	}
+ 
+@@ -363,7 +363,7 @@
+ 
+ 	switch(fattype) {
+ 		case FAT12: {
+-			Bit16u tmpValue = *((Bit16u *)&fatSectBuffer[fatentoff]);
++			Bit16u tmpValue = host_readw(fatSectBuffer + fatentoff);
+ 			if(clustNum & 0x1) {
+ 				clustValue &= 0xfff;
+ 				clustValue <<= 4;
+@@ -375,14 +375,14 @@
+ 				tmpValue &= 0xf000;
+ 				tmpValue |= (Bit16u)clustValue;
+ 			}
+-			*((Bit16u *)&fatSectBuffer[fatentoff]) = tmpValue;
++			host_writew(fatSectBuffer + fatentoff, tmpValue);
+ 			break;
+ 			}
+ 		case FAT16:
+-			*((Bit16u *)&fatSectBuffer[fatentoff]) = (Bit16u)clustValue;
++			host_writew(fatSectBuffer + fatentoff, (Bit16u)clustValue);
+ 			break;
+ 		case FAT32:
+-			*((Bit32u *)&fatSectBuffer[fatentoff]) = clustValue;
++			host_writed(fatSectBuffer + fatentoff, clustValue);
+ 			break;
+ 	}
+ 	for(int fc=0;fc<bootbuffer.fatcopies;fc++) {
+@@ -627,99 +627,89 @@
+ 	return true;
+ }
+ 
+-fatDrive::fatDrive(const char *sysFilename, Bit32u bytesector, Bit32u cylsector, Bit32u headscyl, Bit32u cylinders, Bit32u startSector) {
+-	created_successfully = true;
+-	FILE *diskfile;
+-	Bit32u filesize;
+-	struct partTable mbrData;
+-	
+-	if(imgDTASeg == 0) {
+-		imgDTASeg = DOS_GetMemory(2);
+-		imgDTAPtr = RealMake(imgDTASeg, 0);
+-		imgDTA    = new DOS_DTA(imgDTAPtr);
+-	}
+-
+-	diskfile = fopen_wrap(sysFilename, "rb+");
+-	if(!diskfile) {created_successfully = false;return;}
+-	fseek(diskfile, 0L, SEEK_END);
+-	filesize = (Bit32u)ftell(diskfile) / 1024L;
+-
+-	/* Load disk image */
+-	loadedDisk = new imageDisk(diskfile, (Bit8u *)sysFilename, filesize, (filesize > 2880));
+-	if(!loadedDisk) {
+-		created_successfully = false;
+-		return;
+-	}
+-
+-	if(filesize > 2880) {
+-		/* Set user specified harddrive parameters */
+-		loadedDisk->Set_Geometry(headscyl, cylinders,cylsector, bytesector);
+-
+-		loadedDisk->Read_Sector(0,0,1,&mbrData);
+-
+-		if(mbrData.magic1!= 0x55 ||	mbrData.magic2!= 0xaa) LOG_MSG("Possibly invalid partition table in disk image.");
+-
+-		startSector = 63;
+-		int m;
+-		for(m=0;m<4;m++) {
+-			/* Pick the first available partition */
+-			if(mbrData.pentry[m].partSize != 0x00) {
+-				LOG_MSG("Using partition %d on drive; skipping %d sectors", m, mbrData.pentry[m].absSectStart);
+-				startSector = mbrData.pentry[m].absSectStart;
++fatDrive::fatDrive(const char *sysFilename, Bit32u bytesector, Bit32u cylsector, Bit32u headscyl, Bit32u cylinders, bool read_only)
++	: loadedDisk(NULL), created_successfully(false) {
++	readOnly = read_only;
++	std::unique_ptr<FILE, decltype(&fclose)> diskfile(fopen_wrap(sysFilename, readOnly ? "rb" : "rb+"), fclose);
++	if (!diskfile || fseek(diskfile.get(), 0L, SEEK_END)) return;
++	long size = ftell(diskfile.get());
++	if (size < 512) return;
++
++	Bit32u filesize = size / 1024;
++	Bit32u sectors = size / 512;
++	loadedDisk = new imageDisk(diskfile.get(), (Bit8u *)sysFilename, filesize, filesize > 2880);
++	diskfile.release();
++	loadedDisk->readOnly = readOnly;
++	partSectOff = 0;
++	if (loadedDisk->Read_AbsoluteSector(0, &bootbuffer)) return;
++	if (loadedDisk->hardDrive) {
++		if (bytesector && bytesector != 512) return;
++		if (bootbuffer.bytespersector != 512 || !bootbuffer.reservedsectors || !bootbuffer.fatcopies) {
++			partTable mbr;
++			memcpy(&mbr, &bootbuffer, sizeof(mbr));
++			if (mbr.magic1 != 0x55 || mbr.magic2 != 0xaa) return;
++			for (int i = 0; i < 4; i++) {
++				if (mbr.pentry[i].partSize) {
++					partSectOff = mbr.pentry[i].absSectStart;
++					break;
++				}
++			}
++			if (!partSectOff || partSectOff >= sectors ||
++			    loadedDisk->Read_AbsoluteSector(partSectOff, &bootbuffer)) return;
++		}
++		if (!bytesector) {
++			headscyl = bootbuffer.headcount;
++			cylsector = bootbuffer.sectorspertrack;
++			if (!headscyl || headscyl > 255 || !cylsector || cylsector > 63) {
++				headscyl = 16;
++				cylsector = 63;
++			}
++			cylinders = sectors / (headscyl * cylsector);
++		}
++		if (!headscyl || !cylsector || !cylinders) return;
++		loadedDisk->Set_Geometry(headscyl, cylinders, cylsector, 512);
++	} else if (!loadedDisk->active) return;
++
++	if (bootbuffer.bytespersector != 512 || !bootbuffer.sectorspercluster ||
++	    (bootbuffer.sectorspercluster & (bootbuffer.sectorspercluster - 1)) ||
++	    !bootbuffer.reservedsectors || !bootbuffer.fatcopies || !bootbuffer.sectorsperfat ||
++	    !bootbuffer.rootdirentries) return;
++
++	Bit32u total = bootbuffer.totalsectorcount ? bootbuffer.totalsectorcount : bootbuffer.totalsecdword;
++	firstRootDirSect = partSectOff + bootbuffer.reservedsectors + bootbuffer.fatcopies * bootbuffer.sectorsperfat;
++	firstDataSector = firstRootDirSect + (bootbuffer.rootdirentries + 15) / 16;
++	if (total > sectors - partSectOff || partSectOff + total <= firstDataSector) return;
++	CountOfClusters = (partSectOff + total - firstDataSector) / bootbuffer.sectorspercluster;
++	if (!CountOfClusters || CountOfClusters >= 65525) return;
++	fattype = CountOfClusters < 4085 ? FAT12 : FAT16;
++	if ((CountOfClusters + 2) * (fattype == FAT12 ? 12 : 16) > bootbuffer.sectorsperfat * 4096u) return;
++
++	// Multi-disk installers identify floppies by the volume entry, not the filename.
++	for (Bit32u i = firstRootDirSect; i < firstDataSector; i++) {
++		direntry entries[16];
++		if (loadedDisk->Read_AbsoluteSector(i, entries)) return;
++		bool done = false;
++		for (const direntry &entry : entries) {
++			if (!entry.entryname[0]) { done = true; break; }
++			if (entry.entryname[0] != 0xe5 && entry.attrib == DOS_ATTR_VOLUME) {
++				char label[12] = {};
++				memcpy(label, entry.entryname, 11);
++				dirCache.SetLabel(rtrim(label), false, false);
++				done = true;
+ 				break;
+ 			}
+ 		}
+-
+-		if(m==4) LOG_MSG("No good partiton found in image.");
+-
+-		partSectOff = startSector;
+-	} else {
+-		/* Floppy disks don't have partitions */
+-		partSectOff = 0;
+-	}
+-
+-	loadedDisk->Read_AbsoluteSector(0+partSectOff,&bootbuffer);
+-	if ((bootbuffer.magic1 != 0x55) || (bootbuffer.magic2 != 0xaa)) {
+-		/* Not a FAT filesystem */
+-		LOG_MSG("Loaded image has no valid magicnumbers at the end!");
+-	}
+-
+-	if(!bootbuffer.sectorsperfat) {
+-		/* FAT32 not implemented yet */
+-		created_successfully = false;
+-		return;
+-	}
+-
+-
+-	/* Determine FAT format, 12, 16 or 32 */
+-
+-	/* Get size of root dir in sectors */
+-	/* TODO: Get 32-bit total sector count if needed */
+-	Bit32u RootDirSectors = ((bootbuffer.rootdirentries * 32) + (bootbuffer.bytespersector - 1)) / bootbuffer.bytespersector;
+-	Bit32u DataSectors;
+-	if(bootbuffer.totalsectorcount != 0) {
+-		DataSectors = bootbuffer.totalsectorcount - (bootbuffer.reservedsectors + (bootbuffer.fatcopies * bootbuffer.sectorsperfat) + RootDirSectors);
+-	} else {
+-		DataSectors = bootbuffer.totalsecdword - (bootbuffer.reservedsectors + (bootbuffer.fatcopies * bootbuffer.sectorsperfat) + RootDirSectors);
+-
++		if (done) break;
+ 	}
+-	CountOfClusters = DataSectors / bootbuffer.sectorspercluster;
+-
+-	firstDataSector = (bootbuffer.reservedsectors + (bootbuffer.fatcopies * bootbuffer.sectorsperfat) + RootDirSectors) + partSectOff;
+-	firstRootDirSect = bootbuffer.reservedsectors + (bootbuffer.fatcopies * bootbuffer.sectorsperfat) + partSectOff;
+-
+-	if(CountOfClusters < 4085) {
+-		/* Volume is FAT12 */
+-		LOG_MSG("Mounted FAT volume is FAT12 with %d clusters", CountOfClusters);
+-		fattype = FAT12;
+-	} else if (CountOfClusters < 65525) {
+-		LOG_MSG("Mounted FAT volume is FAT16 with %d clusters", CountOfClusters);
+-		fattype = FAT16;
+-	} else {
+-		LOG_MSG("Mounted FAT volume is FAT32 with %d clusters", CountOfClusters);
+-		fattype = FAT32;
++	if (!imgDTASeg) {
++		// A DTA is 43 bytes; two paragraphs would overwrite the next DOS table.
++		imgDTASeg = DOS_GetMemory(4);
++		imgDTAPtr = RealMake(imgDTASeg, 0);
++		static DOS_DTA dta(imgDTAPtr);
++		imgDTA = &dta;
+ 	}
+-
++	snprintf(info, sizeof(info), "FAT %s", sysFilename);
++	created_successfully = true;
+ 	/* There is no cluster 0, this means we are in the root directory */
+ 	cwdDirCluster = 0;
+ 
+@@ -727,6 +717,17 @@
+ 	curFatSect = 0xffffffff;
+ }
+ 
++fatDrive::~fatDrive() {
++	if (!loadedDisk) return;
++	for (int i = 0; i < MAX_DISK_IMAGES; i++) {
++		if (imageDiskList[i] == loadedDisk) {
++			imageDiskList[i] = NULL;
++			updateDPT();
++		}
++	}
++	delete loadedDisk;
++}
++
+ bool fatDrive::AllocationInfo(Bit16u *_bytes_sector, Bit8u *_sectors_cluster, Bit16u *_total_clusters, Bit16u *_free_clusters) {
+ 	Bit32u hs, cy, sect,sectsize;
+ 	Bit32u countFree = 0;
+@@ -761,7 +762,7 @@
+ }
+ 
+ bool fatDrive::isRemote(void) {	return false; }
+-bool fatDrive::isRemovable(void) { return false; }
++bool fatDrive::isRemovable(void) { return !loadedDisk->hardDrive; }
+ 
+ Bits fatDrive::UnMount(void) {
+ 	delete this;
+@@ -771,6 +772,7 @@
+ Bit8u fatDrive::GetMediaByte(void) { return loadedDisk->GetBiosType(); }
+ 
+ bool fatDrive::FileCreate(DOS_File **file, char *name, Bit16u attributes) {
++	if (WriteProtected()) return false;
+ 	direntry fileEntry;
+ 	Bit32u dirClust, subEntry;
+ 	char dirName[DOS_NAMELENGTH_ASCII];
+@@ -800,7 +802,6 @@
+ 	}
+ 
+ 	/* Empty file created, now lets open it */
+-	/* TODO: check for read-only flag and requested write access */
+ 	*file = new fatFile(name, fileEntry.loFirstClust, fileEntry.entrysize, this);
+ 	(*file)->flags=OPEN_READWRITE;
+ 	((fatFile *)(*file))->dirCluster = dirClust;
+@@ -821,10 +822,10 @@
+ }
+ 
+ bool fatDrive::FileOpen(DOS_File **file, char *name, Bit32u flags) {
++	if ((flags & 0xf) != OPEN_READ && WriteProtected()) return false;
+ 	direntry fileEntry;
+ 	Bit32u dirClust, subEntry;
+ 	if(!getFileDirEntry(name, &fileEntry, &dirClust, &subEntry)) return false;
+-	/* TODO: check for read-only flag and requested write access */
+ 	*file = new fatFile(name, fileEntry.loFirstClust, fileEntry.entrysize, this);
+ 	(*file)->flags = flags;
+ 	((fatFile *)(*file))->dirCluster = dirClust;
+@@ -841,6 +842,7 @@
+ }
+ 
+ bool fatDrive::FileUnlink(char * name) {
++	if (WriteProtected()) return false;
+ 	direntry fileEntry;
+ 	Bit32u dirClust, subEntry;
+ 
+@@ -954,7 +956,9 @@
+ 	if(~attrs & sectbuf[entryoffset].attrib & (DOS_ATTR_DIRECTORY | DOS_ATTR_HIDDEN | DOS_ATTR_SYSTEM) )  goto nextfile;
+ 	if(!WildFileCmp(find_name,srch_pattern)) goto nextfile;
+ 
+-	dta.SetResult(find_name, sectbuf[entryoffset].entrysize, sectbuf[entryoffset].crtDate, sectbuf[entryoffset].crtTime, sectbuf[entryoffset].attrib);
++	Bit8u attr = sectbuf[entryoffset].attrib;
++	if (readOnly && !(attr & DOS_ATTR_DIRECTORY)) attr |= DOS_ATTR_READ_ONLY;
++	dta.SetResult(find_name, sectbuf[entryoffset].entrysize, sectbuf[entryoffset].crtDate, sectbuf[entryoffset].crtTime, attr);
+ 	memcpy(foundEntry, &sectbuf[entryoffset], sizeof(direntry));
+ 
+ 	return true;
+@@ -991,7 +995,7 @@
+ 			fileidx++;
+ 		}
+ 		return false;
+-	} else *attr=fileEntry.attrib;
++	} else *attr=fileEntry.attrib | (readOnly ? DOS_ATTR_READ_ONLY : 0);
+ 	return true;
+ }
+ 
+@@ -1121,6 +1125,7 @@
+ }
+ 
+ bool fatDrive::MakeDir(char *dir) {
++	if (WriteProtected()) return false;
+ 	Bit32u dummyClust, dirClust;
+ 	direntry tmpentry;
+ 	char dirName[DOS_NAMELENGTH_ASCII];
+@@ -1173,6 +1178,7 @@
+ }
+ 
+ bool fatDrive::RemoveDir(char *dir) {
++	if (WriteProtected()) return false;
+ 	Bit32u dummyClust, dirClust;
+ 	direntry tmpentry;
+ 	char dirName[DOS_NAMELENGTH_ASCII];
+@@ -1226,6 +1232,7 @@
+ }
+ 
+ bool fatDrive::Rename(char * oldname, char * newname) {
++	if (WriteProtected()) return false;
+ 	direntry fileEntry1;
+ 	Bit32u dirClust1, subEntry1;
+ 	if(!getFileDirEntry(oldname, &fileEntry1, &dirClust1, &subEntry1)) return false;
+diff -urN '--exclude=.patched' orig/src/dos/drive_iso.cpp dosbox-0.74-3/src/dos/drive_iso.cpp
+--- orig/src/dos/drive_iso.cpp	2019-06-25 23:09:08.000000000 +0800
++++ dosbox-0.74-3/src/dos/drive_iso.cpp	2026-12-13 22:15:27.561682200 +0800
+@@ -25,6 +25,8 @@
+ #include "dos_system.h"
+ #include "support.h"
+ #include "drives.h"
++#include "nbox.h"
++#include <memory>
+ 
+ using namespace std;
+ 
+@@ -68,6 +70,7 @@
+ 	int sector = filePos / ISO_FRAMESIZE;
+ 	Bit16u sectorPos = (Bit16u)(filePos % ISO_FRAMESIZE);
+ 	
++	if (sector == cachedSector && *size) DiskActivity(false);
+ 	if (sector != cachedSector) {
+ 		if (drive->readSector(buffer, sector)) cachedSector = sector;
+ 		else { *size = 0; cachedSector = -1; }
+@@ -135,14 +138,13 @@
+ int   MSCDEX_AddDrive(char driveLetter, const char* physicalPath, Bit8u& subUnit);
+ void  MSCDEX_ReplaceDrive(CDROM_Interface* cdrom, Bit8u subUnit);
+ bool  MSCDEX_HasDrive(char driveLetter);
+-bool  MSCDEX_GetVolumeName(Bit8u subUnit, char* name);
+ Bit8u MSCDEX_GetSubUnit(char driveLetter);
+ 
+ isoDrive::isoDrive(char driveLetter, const char *fileName, Bit8u mediaid, int &error)
+          :dataCD(false),
+-          mediaid(0),
++          mediaid(mediaid),
+           subUnit(0),
+-          driveLetter('\0')
++          driveLetter(driveLetter)
+  {
+ 	this->fileName[0]  = '\0';
+ 	this->discLabel[0] = '\0';
+@@ -154,26 +156,10 @@
+ 	safe_strncpy(this->fileName, fileName, CROSS_LEN);
+ 	error = UpdateMscdex(driveLetter, fileName, subUnit);
+ 
+-	if (!error) {
+-		if (loadImage()) {
+-			strcpy(info, "isoDrive ");
+-			strcat(info, fileName);
+-			this->driveLetter = driveLetter;
+-			this->mediaid = mediaid;
+-			char buffer[32] = { 0 };
+-			if (!MSCDEX_GetVolumeName(subUnit, buffer)) strcpy(buffer, "");
+-			Set_Label(buffer,discLabel,true);
+-
+-		} else if (CDROM_Interface_Image::images[subUnit]->HasDataTrack() == false) { //Audio only cdrom
+-			strcpy(info, "isoDrive ");
+-			strcat(info, fileName);
+-			this->driveLetter = driveLetter;
+-			this->mediaid = mediaid;
+-			char buffer[32] = { 0 };
+-			strcpy(buffer, "Audio_CD");
+-			Set_Label(buffer,discLabel,true);
+-		} else error = 6; //Corrupt image
+-	}
++	if (error) return;
++	readOnly = true;
++	snprintf(info, sizeof(info), "isoDrive %s", fileName);
++	if (!dataCD) Set_Label("Audio_CD", discLabel, true);
+ }
+ 
+ isoDrive::~isoDrive() { }
+@@ -181,19 +167,26 @@
+ int isoDrive::UpdateMscdex(char driveLetter, const char* path, Bit8u& subUnit) {
+ 	if (MSCDEX_HasDrive(driveLetter)) {
+ 		subUnit = MSCDEX_GetSubUnit(driveLetter);
+-		CDROM_Interface_Image* oldCdrom = CDROM_Interface_Image::images[subUnit];
+-		CDROM_Interface* cdrom = new CDROM_Interface_Image(subUnit);
++		CDROM_Interface_Image *oldCdrom = CDROM_Interface_Image::images[driveLetter-'A'];
++		unique_ptr<CDROM_Interface_Image> cdrom(new CDROM_Interface_Image(driveLetter-'A'));
+ 		char pathCopy[CROSS_LEN];
+ 		safe_strncpy(pathCopy, path, CROSS_LEN);
+-		if (!cdrom->SetDevice(pathCopy, 0)) {
+-			CDROM_Interface_Image::images[subUnit] = oldCdrom;
+-			delete cdrom;
+-			return 3;
++		bool opened = cdrom->SetDevice(pathCopy, 0);
++		if (!opened || (!loadImage() && cdrom->HasDataTrack())) {
++			CDROM_Interface_Image::images[driveLetter-'A'] = oldCdrom;
++			return opened ? 6 : 3;
+ 		}
+-		MSCDEX_ReplaceDrive(cdrom, subUnit);
++		MSCDEX_ReplaceDrive(cdrom.release(), subUnit);
+ 		return 0;
+ 	} else {
+-		return MSCDEX_AddDrive(driveLetter, path, subUnit);
++		int error = MSCDEX_AddDrive(driveLetter, path, subUnit);
++		if (error == 5) MSCDEX_RemoveDrive(driveLetter);
++		if (error) return error;
++		if (!loadImage() && CDROM_Interface_Image::images[driveLetter-'A']->HasDataTrack()) {
++			MSCDEX_RemoveDrive(driveLetter);
++			return 6;
++		}
++		return 0;
+ 	}
+ }
+ 
+@@ -289,6 +282,10 @@
+ 	dta.GetSearchParams(attr, pattern);
+ 	
+ 	int dirIterator = dta.GetDirID();
++	if (dirIterator >= MAX_OPENDIRS || !dirIterators[dirIterator].valid) {
++		DOS_SetError(DOSERR_NO_MORE_FILES);
++		return false;
++	}
+ 	bool isRoot = dirIterators[dirIterator].root;
+ 	
+ 	isoDirEntry de;
+@@ -458,7 +455,7 @@
+ 	
+ 	// check if the entry is valid and contains the correct sector
+ 	if (!he.valid || he.sector != sector) {
+-		if (!CDROM_Interface_Image::images[subUnit]->ReadSector(he.data, false, sector)) {
++		if (!readSector(he.data, sector)) {
+ 			return false;
+ 		}
+ 		he.valid = true;
+@@ -470,7 +467,7 @@
+ }
+ 
+ inline bool isoDrive :: readSector(Bit8u *buffer, Bit32u sector) {
+-	return CDROM_Interface_Image::images[subUnit]->ReadSector(buffer, false, sector);
++	return CDROM_Interface_Image::images[driveLetter-'A']->ReadSector(buffer, false, sector);
+ }
+ 
+ int isoDrive :: readDirEntry(isoDirEntry *de, Bit8u *data) {	
+@@ -516,9 +513,13 @@
+ bool isoDrive :: loadImage() {
+ 	isoPVD pvd;
+ 	dataCD = false;
+-	readSector((Bit8u*)(&pvd), ISO_FIRST_VD);
++	if (!readSector((Bit8u*)(&pvd), ISO_FIRST_VD)) return false;
+ 	if (pvd.type != 1 || strncmp((char*)pvd.standardIdent, "CD001", 5) || pvd.version != 1) return false;
+-	if (readDirEntry(&this->rootEntry, pvd.rootEntry)>0) {
++	if (pvd.rootEntry[0] == sizeof(pvd.rootEntry) &&
++	    readDirEntry(&this->rootEntry, pvd.rootEntry)>0 && IS_DIR(rootEntry.fileFlags)) {
++		char label[33] = {};
++		memcpy(label, pvd.volumeIdent, 32);
++		Set_Label(rtrim(label), discLabel, true);
+ 		dataCD = true;
+ 		return true;
+ 	}
+diff -urN '--exclude=.patched' orig/src/dos/drive_local.cpp dosbox-0.74-3/src/dos/drive_local.cpp
+--- orig/src/dos/drive_local.cpp	2019-06-26 15:37:14.000000000 +0800
++++ dosbox-0.74-3/src/dos/drive_local.cpp	2026-12-13 15:50:21.222832700 +0800
+@@ -30,10 +30,11 @@
+ #include "support.h"
+ #include "cross.h"
+ #include "inout.h"
++#include "nbox.h"
+ 
+ class localFile : public DOS_File {
+ public:
+-	localFile(const char* name, FILE * handle);
++	localFile(localDrive& drive, const char* name, FILE * handle);
+ 	bool Read(Bit8u * data,Bit16u * size);
+ 	bool Write(Bit8u * data,Bit16u * size);
+ 	bool Seek(Bit32u * pos,Bit32u type);
+@@ -42,44 +43,47 @@
+ 	bool UpdateDateTimeFromHost(void);   
+ 	void FlagReadOnlyMedium(void);
+ private:
++	localDrive& host;
+ 	FILE * fhandle;
+ 	bool read_only_medium;
+ 	enum { NONE,READ,WRITE } last_action;
+ };
+ 
+ 
++static bool NewDocumentName(char *path) {
++	if (strlen(path)+4 >= CROSS_LEN) return false;
++	strcat(path,".tns");
++	struct stat existing;
++	return stat(path,&existing) != 0;
++}
++
+ bool localDrive::FileCreate(DOS_File * * file,char * name,Bit16u /*attributes*/) {
+-//TODO Maybe care for attributes but not likely
++	if (WriteProtected()) return false;
+ 	char newname[CROSS_LEN];
+ 	strcpy(newname,basedir);
+ 	strcat(newname,name);
+ 	CROSS_FILENAME(newname);
+-	char* temp_name = dirCache.GetExpandName(newname); //Can only be used in till a new drive_cache action is preformed */
+-	/* Test if file exists (so we need to truncate it). don't add to dirCache then */
+-	bool existing_file = false;
+-	
+-	FILE * test = fopen_wrap(temp_name,"rb+");
+-	if(test) {
+-		fclose(test);
+-		existing_file=true;
+-
+-	}
+-	
++	char *temp_name = dirCache.GetExpandName(newname);
++	struct stat existing;
++	const bool create = stat(temp_name,&existing) != 0;
++	if (create && !NewDocumentName(temp_name)) return false;
+ 	FILE * hand = fopen_wrap(temp_name,"wb+");
+ 	if (!hand){
+ 		LOG_MSG("Warning: file creation failed: %s",newname);
+ 		return false;
+ 	}
+    
+-	if(!existing_file) dirCache.AddEntry(newname, true);
++	DiskActivity(true);
++	if (create) dirCache.CacheOut(newname);
+ 	/* Make the 16 bit device information */
+-	*file=new localFile(name,hand);
++	*file=new localFile(*this,name,hand);
+ 	(*file)->flags=OPEN_READWRITE;
+ 
+ 	return true;
+ }
+ 
+ bool localDrive::FileOpen(DOS_File * * file,char * name,Bit32u flags) {
++	if ((flags & 0xf) != OPEN_READ && WriteProtected()) return false;
+ 	const char* type;
+ 	switch (flags&0xf) {
+ 	case OPEN_READ:type="rb"; break;
+@@ -108,13 +112,15 @@
+ 		return false;
+ 	}
+ 
+-	*file=new localFile(name,hand);
++	*file=new localFile(*this,name,hand);
+ 	(*file)->flags=flags;  //for the inheritance flag and maybe check for others.
++	if (readOnly) static_cast<localFile *>(*file)->FlagReadOnlyMedium();
+ //	(*file)->SetFileName(newname);
+ 	return true;
+ }
+ 
+ FILE * localDrive::GetSystemFilePtr(char const * const name, char const * const type) {
++	if (readOnly && strpbrk(type, "wa+")) return NULL;
+ 
+ 	char newname[CROSS_LEN];
+ 	strcpy(newname,basedir);
+@@ -135,6 +141,7 @@
+ }
+ 
+ bool localDrive::FileUnlink(char * name) {
++	if (WriteProtected()) return false;
+ 	char newname[CROSS_LEN];
+ 	strcpy(newname,basedir);
+ 	strcat(newname,name);
+@@ -193,7 +200,7 @@
+ 		DOS_SetError(DOSERR_PATH_NOT_FOUND);
+ 		return false;
+ 	}
+-	strcpy(srchInfo[id].srch_dir,tempDir);
++	srchDir[id] = tempDir;
+ 	dta.SetDirID(id);
+ 	
+ 	Bit8u sAttr;
+@@ -248,7 +255,7 @@
+ 	}
+ 	if(!WildFileCmp(dir_ent,srch_pattern)) goto again;
+ 
+-	strcpy(full_name,srchInfo[id].srch_dir);
++	strcpy(full_name,srchDir[id].c_str());
+ 	strcat(full_name,dir_ent);
+ 	
+ 	//GetExpandName might indirectly destroy dir_ent (by caching in a new directory 
+@@ -260,7 +267,7 @@
+ 	}	
+ 
+ 	if(stat_block.st_mode & S_IFDIR) find_attr=DOS_ATTR_DIRECTORY;
+-	else find_attr=DOS_ATTR_ARCHIVE;
++	else find_attr=DOS_ATTR_ARCHIVE | (readOnly ? DOS_ATTR_READ_ONLY : 0);
+  	if (~srch_attr & find_attr & (DOS_ATTR_DIRECTORY | DOS_ATTR_HIDDEN | DOS_ATTR_SYSTEM)) goto again;
+ 	
+ 	/*file is okay, setup everything to be copied in DTA Block */
+@@ -273,7 +280,7 @@
+ 
+ 	find_size=(Bit32u) stat_block.st_size;
+ 	struct tm *time;
+-	if((time=localtime(&stat_block.st_mtime))!=0){
++	if((time=localtime(&stat_block.st_mtim.tv_sec))!=0){
+ 		find_date=DOS_PackDate((Bit16u)(time->tm_year+1900),(Bit16u)(time->tm_mon+1),(Bit16u)time->tm_mday);
+ 		find_time=DOS_PackTime((Bit16u)time->tm_hour,(Bit16u)time->tm_min,(Bit16u)time->tm_sec);
+ 	} else {
+@@ -295,6 +302,7 @@
+ 	if (stat(newname,&status)==0) {
+ 		*attr=DOS_ATTR_ARCHIVE;
+ 		if(status.st_mode & S_IFDIR) *attr|=DOS_ATTR_DIRECTORY;
++		else if (readOnly) *attr|=DOS_ATTR_READ_ONLY;
+ 		return true;
+ 	}
+ 	*attr=0;
+@@ -302,6 +310,7 @@
+ }
+ 
+ bool localDrive::MakeDir(char * dir) {
++	if (WriteProtected()) return false;
+ 	char newdir[CROSS_LEN];
+ 	strcpy(newdir,basedir);
+ 	strcat(newdir,dir);
+@@ -317,6 +326,7 @@
+ }
+ 
+ bool localDrive::RemoveDir(char * dir) {
++	if (WriteProtected()) return false;
+ 	char newdir[CROSS_LEN];
+ 	strcpy(newdir,basedir);
+ 	strcat(newdir,dir);
+@@ -345,6 +355,7 @@
+ }
+ 
+ bool localDrive::Rename(char * oldname,char * newname) {
++	if (WriteProtected()) return false;
+ 	char newold[CROSS_LEN];
+ 	strcpy(newold,basedir);
+ 	strcat(newold,oldname);
+@@ -355,8 +366,12 @@
+ 	strcpy(newnew,basedir);
+ 	strcat(newnew,newname);
+ 	CROSS_FILENAME(newnew);
+-	int temp=rename(newold,dirCache.GetExpandName(newnew));
+-	if (temp==0) dirCache.CacheOut(newnew);
++	char *destination = dirCache.GetExpandName(newnew);
++	struct stat source;
++	if (stat(newold,&source) != 0) return false;
++	if (!S_ISDIR(source.st_mode) && !NewDocumentName(destination)) return false;
++	int temp=rename(newold,destination);
++	if (temp==0) dirCache.EmptyCache();
+ 	return (temp==0);
+ 
+ }
+@@ -393,7 +408,7 @@
+ 	if(stat(newname,&temp_stat)!=0) return false;
+ 	/* Convert the stat to a FileStat */
+ 	struct tm *time;
+-	if((time=localtime(&temp_stat.st_mtime))!=0) {
++	if((time=localtime(&temp_stat.st_mtim.tv_sec))!=0) {
+ 		stat_block->time=DOS_PackTime((Bit16u)time->tm_hour,(Bit16u)time->tm_min,(Bit16u)time->tm_sec);
+ 		stat_block->date=DOS_PackDate((Bit16u)(time->tm_year+1900),(Bit16u)(time->tm_mon+1),(Bit16u)time->tm_mday);
+ 	} else {
+@@ -423,7 +438,7 @@
+ 
+ localDrive::localDrive(const char * startdir,Bit16u _bytes_sector,Bit8u _sectors_cluster,Bit16u _total_clusters,Bit16u _free_clusters,Bit8u _mediaid) {
+ 	strcpy(basedir,startdir);
+-	sprintf(info,"local directory %s",startdir);
++	snprintf(info,sizeof(info),"local directory %s",startdir);
+ 	allocation.bytes_sector=_bytes_sector;
+ 	allocation.sectors_cluster=_sectors_cluster;
+ 	allocation.total_clusters=_total_clusters;
+@@ -443,6 +458,7 @@
+ 	if (last_action==WRITE) fseek(fhandle,ftell(fhandle),SEEK_SET);
+ 	last_action=READ;
+ 	*size=(Bit16u)fread(data,1,*size,fhandle);
++	if (*size) DiskActivity(false);
+ 	/* Fake harddrive motion. Inspector Gadget with soundblaster compatible */
+ 	/* Same for Igor */
+ 	/* hardrive motion => unmask irq 2. Only do it when it's masked as unmasking is realitively heavy to emulate */
+@@ -459,11 +475,14 @@
+ 	if (last_action==READ) fseek(fhandle,ftell(fhandle),SEEK_SET);
+ 	last_action=WRITE;
+ 	if(*size==0){  
+-        return (!ftruncate(fileno(fhandle),ftell(fhandle)));
++		// Ndless newlib has no ftruncate for host files.
++		DOS_SetError(DOSERR_ACCESS_DENIED);
++		return false;
+     }
+     else 
+     {
+ 		*size=(Bit16u)fwrite(data,1,*size,fhandle);
++		if (*size) DiskActivity(true);
+ 		return true;
+     }
+ }
+@@ -510,10 +529,9 @@
+ }
+ 	
+ 
+-localFile::localFile(const char* _name, FILE * handle) {
++localFile::localFile(localDrive& drive, const char* _name, FILE * handle) : host(drive) {
+ 	fhandle=handle;
+ 	open=true;
+-	UpdateDateTimeFromHost();
+ 
+ 	attr=DOS_ATTR_ARCHIVE;
+ 	last_action=NONE;
+@@ -521,6 +539,7 @@
+ 
+ 	name=0;
+ 	SetName(_name);
++	UpdateDateTimeFromHost();
+ }
+ 
+ void localFile::FlagReadOnlyMedium(void) {
+@@ -530,9 +549,10 @@
+ bool localFile::UpdateDateTimeFromHost(void) {
+ 	if(!open) return false;
+ 	struct stat temp_stat;
+-	fstat(fileno(fhandle),&temp_stat);
++	char path[CROSS_LEN];
++	if (!host.GetSystemFilename(path,name) || stat(path,&temp_stat) != 0) return false;
+ 	struct tm * ltime;
+-	if((ltime=localtime(&temp_stat.st_mtime))!=0) {
++	if((ltime=localtime(&temp_stat.st_mtim.tv_sec))!=0) {
+ 		time=DOS_PackTime((Bit16u)ltime->tm_hour,(Bit16u)ltime->tm_min,(Bit16u)ltime->tm_sec);
+ 		date=DOS_PackDate((Bit16u)(ltime->tm_year+1900),(Bit16u)(ltime->tm_mon+1),(Bit16u)ltime->tm_mday);
+ 	} else {
+@@ -549,6 +569,7 @@
+ int  MSCDEX_RemoveDrive(char driveLetter);
+ int  MSCDEX_AddDrive(char driveLetter, const char* physicalPath, Bit8u& subUnit);
+ bool MSCDEX_HasMediaChanged(Bit8u subUnit);
++Bit8u MSCDEX_GetSubUnit(char driveLetter);
+ bool MSCDEX_GetVolumeName(Bit8u subUnit, char* name);
+ 
+ 
+@@ -557,7 +578,7 @@
+ 		    subUnit(0),
+ 		    driveLetter('\0')
+ {
+-	// Init mscdex
++	readOnly = true;
+ 	error = MSCDEX_AddDrive(driveLetter,startdir,subUnit);
+ 	strcpy(info, "CDRom ");
+ 	strcat(info, startdir);
+@@ -574,9 +595,7 @@
+ 		DOS_SetError(DOSERR_ACCESS_DENIED);
+ 		return false;
+ 	}
+-	bool retcode = localDrive::FileOpen(file,name,flags);
+-	if(retcode) (dynamic_cast<localFile*>(*file))->FlagReadOnlyMedium();
+-	return retcode;
++	return localDrive::FileOpen(file,name,flags);
+ }
+ 
+ bool cdromDrive::FileCreate(DOS_File * * /*file*/,char * /*name*/,Bit16u /*attributes*/) {
+@@ -612,6 +631,7 @@
+ 
+ bool cdromDrive::FindFirst(char * _dir,DOS_DTA & dta,bool /*fcb_findfirst*/) {
+ 	// If media has changed, reInit drivecache.
++	subUnit = MSCDEX_GetSubUnit(driveLetter);
+ 	if (MSCDEX_HasMediaChanged(subUnit)) {
+ 		dirCache.EmptyCache();
+ 		// Get Volume Label
+@@ -623,6 +643,7 @@
+ 
+ void cdromDrive::SetDir(const char* path) {
+ 	// If media has changed, reInit drivecache.
++	subUnit = MSCDEX_GetSubUnit(driveLetter);
+ 	if (MSCDEX_HasMediaChanged(subUnit)) {
+ 		dirCache.EmptyCache();
+ 		// Get Volume Label
+diff -urN '--exclude=.patched' orig/src/dos/drives.cpp dosbox-0.74-3/src/dos/drives.cpp
+--- orig/src/dos/drives.cpp	2019-05-03 01:01:19.000000000 +0800
++++ dosbox-0.74-3/src/dos/drives.cpp	2026-12-13 22:12:40.728162100 +0800
+@@ -118,7 +118,13 @@
+ 	return info;
+ }
+ 
++bool DOS_Drive::WriteProtected() const {
++	if (readOnly) DOS_SetError(DOSERR_ACCESS_DENIED);
++	return readOnly;
++}
++
+ // static members variables
++bool DriveManager::booted;
+ int DriveManager::currentDrive;
+ DriveManager::DriveInfo DriveManager::driveInfos[26];
+ 
+@@ -173,7 +179,7 @@
+ void DriveManager::CycleAllDisks(void) {
+ 	for (int idrive=0; idrive<DOS_DRIVES; idrive++) {
+ 		int numDisks = (int)driveInfos[idrive].disks.size();
+-		if (numDisks > 1) {
++		if (numDisks > 1 && !InUse(idrive)) {
+ 			// cycle disk
+ 			int currentDisk = driveInfos[idrive].currentDisk;
+ 			DOS_Drive* oldDisk = driveInfos[idrive].disks[currentDisk];
+@@ -190,6 +196,64 @@
+ 	}
+ }
+ 
++bool DriveManager::ImageInUse(imageDisk *image) {
++	for (int i = 0; i < DOS_DRIVES; i++) {
++		fatDrive *fat = dynamic_cast<fatDrive *>(Drives[i]);
++		if (fat && fat->loadedDisk == image) return true;
++	}
++	for (int i = 0; i < MAX_SWAPPABLE_DISKS; i++)
++		if (diskSwap[i] == image) return true;
++	return false;
++}
++
++bool DriveManager::InUse(int drive) {
++	for (int i = 0; i < DOS_FILES; i++) {
++		if (Files[i] && Files[i]->GetDrive() == drive) return true;
++	}
++	if (first_shell) {
++		for (BatchFile *batch = static_cast<DOS_Shell *>(first_shell)->bf; batch; batch = batch->prev) {
++			if (batch->filename.size() >= 2 && toupper(batch->filename[0]) == 'A' + drive) return true;
++		}
++	}
++	return false;
++}
++
++int DriveManager::MountDrive(int drive, DOS_Drive *disk, Bit8u mediaid) {
++	if (Drives[drive]) {
++		if (dynamic_cast<isoDrive *>(disk) && Drives[drive]->isRemote()) {
++			// The new disc already owns this MSCDEX slot. Do not remove it.
++			DriveInfo& info = driveInfos[drive];
++			if (info.disks.empty()) delete Drives[drive];
++			else {
++				for (DOS_Drive *cd : info.disks) delete cd;
++				info.disks.clear();
++			}
++		} else {
++			int error = UnmountDrive(drive);
++			if (error) return error;
++		}
++	}
++	Drives[drive] = disk;
++	mem_writeb(Real2Phys(dos.tables.mediaid) + drive * 2, mediaid);
++	fatDrive *fat = dynamic_cast<fatDrive *>(disk);
++	if (fat) {
++		imageDisk *image = fat->loadedDisk;
++		if (image->hardDrive) {
++			for (int i = 2; i < MAX_DISK_IMAGES; i++) {
++				if (!imageDiskList[i]) {
++					imageDiskList[i] = image;
++					break;
++				}
++			}
++		} else if (drive < 2 && !imageDiskList[drive]) {
++			imageDiskList[drive] = image;
++			image->changed = true;
++		}
++		updateDPT();
++	}
++	return 0;
++}
++
+ int DriveManager::UnmountDrive(int drive) {
+ 	int result = 0;
+ 	// unmanaged drive
+@@ -209,10 +273,15 @@
+ 		}
+ 	}
+ 	
++	if (!result) {
++		Drives[drive] = NULL;
++		mem_writeb(Real2Phys(dos.tables.mediaid) + drive * 2, 0);
++	}
+ 	return result;
+ }
+ 
+ void DriveManager::Init(Section* /* sec */) {
++	booted = false;
+ 	
+ 	// setup driveInfos structure
+ 	currentDrive = 0;
+diff -urN '--exclude=.patched' orig/src/dos/drives.h dosbox-0.74-3/src/dos/drives.h
+--- orig/src/dos/drives.h	2019-05-03 01:01:19.000000000 +0800
++++ dosbox-0.74-3/src/dos/drives.h	2026-12-13 22:12:40.693314300 +0800
+@@ -34,7 +34,11 @@
+ public:
+ 	static void AppendDisk(int drive, DOS_Drive* disk);
+ 	static void InitializeDrive(int drive);
++	static int MountDrive(int drive, DOS_Drive *disk, Bit8u mediaid);
+ 	static int UnmountDrive(int drive);
++	static bool InUse(int drive);
++	static bool ImageInUse(imageDisk *image);
++	static bool booted;
+ //	static void CycleDrive(bool pressed);
+ //	static void CycleDisk(bool pressed);
+ 	static void CycleAllDisks(void);
+@@ -74,9 +78,7 @@
+ private:
+ 	char basedir[CROSS_LEN];
+ 	friend void DOS_Shell::CMD_SUBST(char* args); 	
+-	struct {
+-		char srch_dir[CROSS_LEN];
+-	} srchInfo[MAX_OPENDIRS];
++	std::string srchDir[MAX_OPENDIRS];
+ 
+ 	struct {
+ 		Bit16u bytes_sector;
+@@ -146,7 +148,9 @@
+ 
+ class fatDrive : public DOS_Drive {
+ public:
+-	fatDrive(const char * sysFilename, Bit32u bytesector, Bit32u cylsector, Bit32u headscyl, Bit32u cylinders, Bit32u startSector);
++	fatDrive(const char * sysFilename, Bit32u bytesector, Bit32u cylsector, Bit32u headscyl, Bit32u cylinders, bool read_only);
++	~fatDrive();
++	virtual void EmptyCache(void) { curFatSect = 0xffffffff; }
+ 	virtual bool FileOpen(DOS_File * * file,char * name,Bit32u flags);
+ 	virtual bool FileCreate(DOS_File * * file,char * name,Bit16u attributes);
+ 	virtual bool FileUnlink(char * name);
+@@ -187,18 +191,8 @@
+ 	void zeroOutCluster(Bit32u clustNumber);
+ 	bool getEntryName(char *fullname, char *entname);
+ 	friend void DOS_Shell::CMD_SUBST(char* args); 	
+-	struct {
+-		char srch_dir[CROSS_LEN];
+-	} srchInfo[MAX_OPENDIRS];
+-
+-	struct {
+-		Bit16u bytes_sector;
+-		Bit8u sectors_cluster;
+-		Bit16u total_clusters;
+-		Bit16u free_clusters;
+-		Bit8u mediaid;
+-	} allocation;
+-	
++	Bit8u fatSectBuffer[1024];
++	Bit32u curFatSect;
+ 	bootstrap bootbuffer;
+ 	Bit8u fattype;
+ 	Bit32u CountOfClusters;
+diff -urN '--exclude=.patched' orig/src/dosbox.cpp dosbox-0.74-3/src/dosbox.cpp
+--- orig/src/dosbox.cpp	2019-05-03 01:01:15.000000000 +0800
++++ dosbox-0.74-3/src/dosbox.cpp	2026-12-13 15:50:21.243450600 +0800
+@@ -24,5 +24,5 @@
+ #include <string.h>
+ #include <unistd.h>
+-#include "dosbox.h"
++#include "nbox.h"
+ #include "debug.h"
+ #include "cpu.h"
+@@ -126,6 +126,12 @@
+ bool ticksLocked;
+ void increaseticks();
+ 
++void NBOX_ResumeClock() {
++	ticksLast = GetTicks();
++	ticksRemain = ticksAdded = 0;
++	CPU_Reset_AutoAdjust();
++}
++
+ static Bitu Normal_Loop(void) {
+ 	Bits ret;
+ 	while (1) {
+@@ -427,5 +433,5 @@
+ 	secprop->AddInitFunction(&HARDWARE_Init);//done
+ 	Pint = secprop->Add_int("memsize", Property::Changeable::WhenIdle,16);
+-	Pint->SetMinMax(1,63);
++	Pint->SetMinMax(minMemoryMiB,maxMemoryMiB);
+ 	Pint->Set_help(
+ 		"Amount of memory DOSBox has in megabytes.\n"
+@@ -441,4 +447,4 @@
+ 	secprop=control->AddSection_prop("render",&RENDER_Init,true);
+ 	Pint = secprop->Add_int("frameskip",Property::Changeable::Always,0);
+-	Pint->SetMinMax(0,10);
++	Pint->SetMinMax(0,maxFrameskip);
+ 	Pint->Set_help("How many frames DOSBox skips before drawing one.");
+@@ -475,10 +481,11 @@
+ 		"dynamic",
+ #endif
+ 		"normal", "simple",0 };
+-	Pstring = secprop->Add_string("core",Property::Changeable::WhenIdle,"auto");
++	Pstring = secprop->Add_string("core",Property::Changeable::WhenIdle,"normal");
+ 	Pstring->Set_values(cores);
+-	Pstring->Set_help("CPU Core used in emulation. auto will switch to dynamic if available and\n"
+-	                  "appropriate.");
++	Pstring->Set_help("CPU core: normal (default), simple, dynamic (ARM recompiler), or auto.\n"
++	                  "Auto switches to dynamic in protected mode. If the code cache cannot\n"
++	                  "be allocated, emulation continues with the normal core.");
+ 
+ 	const char* cputype_values[] = { "auto", "386", "386_slow", "486_slow", "pentium_slow", "386_prefetch", 0};
+ 	Pstring = secprop->Add_string("cputype",Property::Changeable::Always,"auto");
+@@ -603,33 +610,6 @@
+ 	Pint->Set_help("Sample rate of OPL music emulation. Use 49716 for highest quality (set the mixer rate accordingly).");
+ 
+ 
+-	secprop=control->AddSection_prop("gus",&GUS_Init,true); //done
+-	Pbool = secprop->Add_bool("gus",Property::Changeable::WhenIdle,false); 	
+-	Pbool->Set_help("Enable the Gravis Ultrasound emulation.");
+-
+-	Pint = secprop->Add_int("gusrate",Property::Changeable::WhenIdle,44100);
+-	Pint->Set_values(rates);
+-	Pint->Set_help("Sample rate of Ultrasound emulation.");
+-
+-	Phex = secprop->Add_hex("gusbase",Property::Changeable::WhenIdle,0x240);
+-	Phex->Set_values(iosgus);
+-	Phex->Set_help("The IO base address of the Gravis Ultrasound.");
+-
+-	Pint = secprop->Add_int("gusirq",Property::Changeable::WhenIdle,5);
+-	Pint->Set_values(irqsgus);
+-	Pint->Set_help("The IRQ number of the Gravis Ultrasound.");
+-
+-	Pint = secprop->Add_int("gusdma",Property::Changeable::WhenIdle,3);
+-	Pint->Set_values(dmasgus);
+-	Pint->Set_help("The DMA channel of the Gravis Ultrasound.");
+-
+-	Pstring = secprop->Add_string("ultradir",Property::Changeable::WhenIdle,"C:\\ULTRASND");
+-	Pstring->Set_help(
+-		"Path to Ultrasound directory. In this directory\n"
+-		"there should be a MIDI directory that contains\n"
+-		"the patch files for GUS playback. Patch sets used\n"
+-		"with Timidity should work fine.");
+-
+ 	secprop = control->AddSection_prop("speaker",&PCSPEAKER_Init,true);//done
+ 	Pbool = secprop->Add_bool("pcspeaker",Property::Changeable::WhenIdle,true);
+ 	Pbool->Set_help("Enable PC-Speaker emulation.");
+diff -urN '--exclude=.patched' orig/src/gui/midi.cpp dosbox-0.74-3/src/gui/midi.cpp
+--- orig/src/gui/midi.cpp	2019-05-03 01:01:14.000000000 +0800
++++ dosbox-0.74-3/src/gui/midi.cpp	2026-12-13 15:50:21.255901800 +0800
+@@ -86,7 +86,7 @@
+ 
+ #include "midi_win32.h"
+ 
+-#else
++#elif !defined(_TINSPIRE)
+ 
+ #include "midi_oss.h"
+ 
+diff -urN '--exclude=.patched' orig/src/hardware/joystick.cpp dosbox-0.74-3/src/hardware/joystick.cpp
+--- orig/src/hardware/joystick.cpp	2019-05-03 01:01:18.000000000 +0800
++++ dosbox-0.74-3/src/hardware/joystick.cpp	2026-12-13 15:50:21.257910100 +0800
+@@ -49,7 +49,6 @@
+ static bool swap34 = false;
+ bool button_wrapping_enabled = true;
+ 
+-extern bool autofire; //sdl_mapper.cpp
+ 
+ static Bitu read_p201(Bitu port,Bitu iolen) {
+ 	/* Reset Joystick to 0 after TIMEOUT ms */
+@@ -210,7 +209,6 @@
+ 			ReadHandler.Install(0x201,read_p201,IO_MB);
+ 			WriteHandler.Install(0x201,write_p201,IO_MB);
+ 		}
+-		autofire = section->Get_bool("autofire");
+ 		swap34 = section->Get_bool("swap34");
+ 		button_wrapping_enabled = section->Get_bool("buttonwrap");
+ 		stick[0].enabled = false;
+diff -urN '--exclude=.patched' orig/src/hardware/keyboard.cpp dosbox-0.74-3/src/hardware/keyboard.cpp
+--- orig/src/hardware/keyboard.cpp	2019-05-03 01:01:17.000000000 +0800
++++ dosbox-0.74-3/src/hardware/keyboard.cpp	2026-12-13 22:06:50.544188100 +0800
+@@ -340,7 +340,10 @@
+ 		KEYBOARD_AddBuffer(69|(pressed?0:0x80));
+ 		return;
+ 	case KBD_printscreen:
+-		/* Not handled yet. But usuable in mapper for special events */
++		KEYBOARD_AddBuffer(0xe0);
++		KEYBOARD_AddBuffer(pressed ? 0x2a : 0xb7);
++		KEYBOARD_AddBuffer(0xe0);
++		KEYBOARD_AddBuffer(pressed ? 0x37 : 0xaa);
+ 		return;
+ 	default:
+ 		E_Exit("Unsupported key press");
+diff -urN '--exclude=.patched' orig/src/hardware/memory.cpp dosbox-0.74-3/src/hardware/memory.cpp
+--- orig/src/hardware/memory.cpp	2019-05-03 01:01:18.000000000 +0800
++++ dosbox-0.74-3/src/hardware/memory.cpp	2026-12-13 22:13:59.543897300 +0800
+@@ -19,6 +19,7 @@
+ /* $Id: memory.cpp,v 1.56 2009-05-27 09:15:41 qbix79 Exp $ */
+ 
+ #include "dosbox.h"
++#include <new>
+ #include "mem.h"
+ #include "inout.h"
+ #include "setup.h"
+@@ -560,8 +561,8 @@
+ 			LOG_MSG("Memory sizes above %d MB are NOT recommended.",SAFE_MEMORY - 1);
+ 			LOG_MSG("Stick with the default values unless you are absolutely certain.");
+ 		}
+-		MemBase = new Bit8u[memsize*1024*1024];
+-		if (!MemBase) E_Exit("Can't allocate main memory of %d MB",memsize);
++		MemBase = new (std::nothrow) Bit8u[memsize*1024*1024];
++		if (!MemBase) E_Exit("Cannot allocate %u MiB. Hold Esc at launch and lower RAM in Doc+Menu.",memsize);
+ 		/* Clear the memory, as new doesn't always give zeroed memory
+ 		 * (Visual C debug mode). We want zeroed memory though. */
+ 		memset((void*)MemBase,0,memsize*1024*1024);
+diff -urN '--exclude=.patched' orig/src/hardware/sblaster.cpp dosbox-0.74-3/src/hardware/sblaster.cpp
+--- orig/src/hardware/sblaster.cpp	2019-05-03 01:01:18.000000000 +0800
++++ dosbox-0.74-3/src/hardware/sblaster.cpp	2026-12-13 15:50:21.271949000 +0800
+@@ -1418,10 +1418,6 @@
+ 	}
+ }
+ 
+-static void adlib_gusforward(Bitu /*port*/,Bitu val,Bitu /*iolen*/) {
+-	adlib_commandreg=(Bit8u)(val&0xff);
+-}
+-
+ bool SB_Get_Address(Bitu& sbaddr, Bitu& sbirq, Bitu& sbdma) {
+ 	sbaddr=0;
+ 	sbirq =0;
+@@ -1538,10 +1534,8 @@
+ 	
+ 		switch (oplmode) {
+ 		case OPL_none:
+-			WriteHandler[0].Install(0x388,adlib_gusforward,IO_MB);
+ 			break;
+ 		case OPL_cms:
+-			WriteHandler[0].Install(0x388,adlib_gusforward,IO_MB);
+ 			CMS_Init(section);
+ 			break;
+ 		case OPL_opl2:
+diff -urN '--exclude=.patched' orig/src/ints/bios_disk.cpp dosbox-0.74-3/src/ints/bios_disk.cpp
+--- orig/src/ints/bios_disk.cpp	2019-06-25 16:13:13.000000000 +0800
++++ dosbox-0.74-3/src/ints/bios_disk.cpp	2026-12-13 15:50:21.271949000 +0800
+@@ -26,6 +26,7 @@
+ #include "dos_inc.h" /* for Drives[] */
+ #include "../dos/drives.h"
+ #include "mapper.h"
++#include "nbox.h"
+ 
+ 
+ 
+@@ -61,6 +62,12 @@
+ Bits swapPosition;
+ 
+ void updateDPT(void) {
++	Bit16u equipment = mem_readw(BIOS_CONFIGURATION) & ~0x00c1;
++	if (imageDiskList[0] || imageDiskList[1]) equipment |= 1;
++	if (imageDiskList[1]) equipment |= 0x40;
++	mem_writew(BIOS_CONFIGURATION, equipment);
++	CMOS_SetRegister(0x14, (Bit8u)equipment);
++	if (DriveManager::booted) return;
+ 	Bit32u tmpheads, tmpcyl, tmpsect, tmpsize;
+ 	if(imageDiskList[2] != NULL) {
+ 		PhysPt dp0physaddr=CALLBACK_PhysPointer(diskparm0);
+@@ -76,6 +83,8 @@
+ 		phys_writeb(dp0physaddr+0xb,0);
+ 		phys_writew(dp0physaddr+0xc,(Bit16u)tmpcyl);
+ 		phys_writeb(dp0physaddr+0xe,(Bit8u)tmpsect);
++	} else {
++		for (int i = 0; i < 16; i++) phys_writeb(CALLBACK_PhysPointer(diskparm0) + i, 0);
+ 	}
+ 	if(imageDiskList[3] != NULL) {
+ 		PhysPt dp1physaddr=CALLBACK_PhysPointer(diskparm1);
+@@ -83,6 +92,8 @@
+ 		phys_writew(dp1physaddr,(Bit16u)tmpcyl);
+ 		phys_writeb(dp1physaddr+0x2,(Bit8u)tmpheads);
+ 		phys_writeb(dp1physaddr+0xe,(Bit8u)tmpsect);
++	} else {
++		for (int i = 0; i < 16; i++) phys_writeb(CALLBACK_PhysPointer(diskparm1) + i, 0);
+ 	}
+ }
+ 
+@@ -113,6 +124,7 @@
+ 		swapPos++;
+ 		if(swapPos>=MAX_SWAPPABLE_DISKS) swapPos=0;
+ 	}
++	updateDPT();
+ }
+ 
+ bool getSwapRequest(void) {
+@@ -124,14 +136,13 @@
+ void swapInNextDisk(bool pressed) {
+ 	if (!pressed)
+ 		return;
+-	DriveManager::CycleAllDisks();
+-	/* Hack/feature: rescan all disks as well */
+-	LOG_MSG("Diskcaching reset for normal mounted drives.");
+-	for(Bitu i=0;i<DOS_DRIVES;i++) {
+-		if (Drives[i]) Drives[i]->EmptyCache();
++	if (!DriveManager::booted) {
++		DriveManager::CycleAllDisks();
++		for(Bitu i=0;i<DOS_DRIVES;i++) {
++			if (Drives[i]) Drives[i]->EmptyCache();
++		}
+ 	}
+-	swapPosition++;
+-	if(diskSwap[swapPosition] == NULL) swapPosition = 0;
++	if (++swapPosition >= MAX_SWAPPABLE_DISKS || !diskSwap[swapPosition]) swapPosition = 0;
+ 	swapInDisks();
+ 	swapping_requested = true;
+ }
+@@ -150,8 +161,9 @@
+ 
+ 	bytenum = sectnum * sector_size;
+ 
+-	fseek(diskimg,bytenum,SEEK_SET);
+-	fread(data, 1, sector_size, diskimg);
++	if (fseek(diskimg,bytenum,SEEK_SET) || fread(data,1,sector_size,diskimg) != sector_size)
++		return 0x04;
++	DiskActivity(false);
+ 
+ 	return 0x00;
+ }
+@@ -167,14 +179,11 @@
+ 
+ 
+ Bit8u imageDisk::Write_AbsoluteSector(Bit32u sectnum, void *data) {
+-	Bit32u bytenum;
+-
+-	bytenum = sectnum * sector_size;
+-
+-	//LOG_MSG("Writing sectors to %ld at bytenum %d", sectnum, bytenum);
+-
+-	fseek(diskimg,bytenum,SEEK_SET);
++	if (readOnly) return 0x03;
++	Bit32u bytenum = sectnum * sector_size;
++	if (fseek(diskimg,bytenum,SEEK_SET)) return 0x05;
+ 	size_t ret=fwrite(data, sector_size, 1, diskimg);
++	if (ret) DiskActivity(true);
+ 
+ 	return ((ret>0)?0x00:0x05);
+ 
+@@ -198,13 +207,11 @@
+ 	hardDrive = isHardDisk;
+ 	if(!isHardDisk) {
+ 		Bit8u i=0;
+-		bool founddisk = false;
+ 		while (DiskGeometryList[i].ksize!=0x0) {
+ 			if ((DiskGeometryList[i].ksize==imgSizeK) ||
+ 				(DiskGeometryList[i].ksize+1==imgSizeK)) {
+ 				if (DiskGeometryList[i].ksize!=imgSizeK)
+ 					LOG_MSG("ImageLoader: image file with additional data, might not load!");
+-				founddisk = true;
+ 				active = true;
+ 				floppytype = i;
+ 				heads = DiskGeometryList[i].headscyl;
+@@ -214,20 +221,6 @@
+ 			}
+ 			i++;
+ 		}
+-		if(!founddisk) {
+-			active = false;
+-		} else {
+-			Bit16u equipment=mem_readw(BIOS_CONFIGURATION);
+-			if(equipment&1) {
+-				Bitu numofdisks = (equipment>>6)&3;
+-				numofdisks++;
+-				if(numofdisks > 1) numofdisks=1;//max 2 floppies at the moment
+-				equipment&=~0x00C0;
+-				equipment|=(numofdisks<<6);
+-			} else equipment|=1;
+-			mem_writew(BIOS_CONFIGURATION,equipment);
+-			CMOS_SetRegister(0x14, (Bit8u)(equipment&0xff));
+-		}
+ 	}
+ }
+ 
+@@ -404,7 +397,8 @@
+ 
+ 			last_status = imageDiskList[drivenum]->Write_Sector((Bit32u)reg_dh, (Bit32u)(reg_ch | ((reg_cl & 0xc0) << 2)), (Bit32u)((reg_cl & 63) + i), &sectbuf[0]);
+ 			if(last_status != 0x00) {
+-            CALLBACK_SCF(true);
++				reg_ah = last_status;
++				CALLBACK_SCF(true);
+ 				return CBRET_NONE;
+ 			}
+         }
+@@ -476,6 +470,15 @@
+ 		reg_ah = 0x00;
+ 		CALLBACK_SCF(false);
+ 		break;
++	case 0x16: /* Floppy change line */
++		if (drivenum >= 2 || !imageDiskList[drivenum]) last_status = 0x80;
++		else {
++			last_status = imageDiskList[drivenum]->changed ? 0x06 : 0;
++			imageDiskList[drivenum]->changed = false;
++		}
++		reg_ah = last_status;
++		CALLBACK_SCF(last_status != 0);
++		break;
+ 	case 0x17: /* Set disk type for format */
+ 		/* Pirates! needs this to load */
+ 		killRead = true;
+diff -urN '--exclude=.patched' orig/src/ints/bios_keyboard.cpp dosbox-0.74-3/src/ints/bios_keyboard.cpp
+--- orig/src/ints/bios_keyboard.cpp	2019-05-03 01:01:15.000000000 +0800
++++ dosbox-0.74-3/src/ints/bios_keyboard.cpp	2026-12-13 22:07:49.578705000 +0800
+@@ -247,6 +247,10 @@
+ #else
+ 	flags2&=~(0x40+0x20);//remove numlock/capslock pressed (hack for sdl only reporting states)
+ #endif
++	/* Print Screen's E0-prefixed bytes are not Shift or keypad '*'. */
++	const bool printscreen=(flags3&0x02) &&
++		((scancode&0x7f)==0x2a || (scancode&0x7f)==0x37);
++	if (printscreen) goto irq1_end;
+ 	if (DOS_LayoutKey(scancode,flags1,flags2,flags3)) return CBRET_NONE;
+ //LOG_MSG("key input %d %d %d %d",scancode,flags1,flags2,flags3);
+ 	switch (scancode) {
+@@ -451,6 +455,7 @@
+ 	mem_writeb(BIOS_KEYBOARD_FLAGS2,flags2);
+ 	mem_writeb(BIOS_KEYBOARD_FLAGS3,flags3);
+ 	mem_writeb(BIOS_KEYBOARD_LEDS,leds);
++	if (printscreen && scancode==0x37) CALLBACK_RunRealInt(0x05);
+ /*	IO_Write(0x20,0x20); moved out of handler to be virtualizable */
+ #if 0
+ /* Signal the keyboard for next code */
+diff -urN '--exclude=.patched' orig/src/ints/int10.cpp dosbox-0.74-3/src/ints/int10.cpp
+--- orig/src/ints/int10.cpp	2019-05-03 01:01:15.000000000 +0800
++++ dosbox-0.74-3/src/ints/int10.cpp	2026-12-13 15:50:21.293142600 +0800
+@@ -709,7 +709,7 @@
+ 	// Set the basic screen we have
+ 	real_writeb(BIOSMEM_SEG,BIOSMEM_SWITCHES,0xF9);
+ 	// Set the basic modeset options
+-	real_writeb(BIOSMEM_SEG,BIOSMEM_MODESET_CTL,0x51);
++	real_writeb(BIOSMEM_SEG,BIOSMEM_MODESET_CTL,0xc1); // 200 scan lines, 8x8 ROM font
+ 	// Set the  default MSR
+ 	real_writeb(BIOSMEM_SEG,BIOSMEM_CURRENT_MSR,0x09);
+ }
+@@ -756,5 +756,5 @@
+ 	INT10_Seg40Init();
+ 	INT10_SetupVESA();
+ 	INT10_SetupRomMemoryChecksum();//SetupVesa modifies the rom as well.
+-	INT10_SetVideoMode(0x3);
++	INT10_SetVideoMode(0x1);
+ }
+diff -urN '--exclude=.patched' orig/src/ints/mouse.cpp dosbox-0.74-3/src/ints/mouse.cpp
+--- orig/src/ints/mouse.cpp	2019-05-03 01:01:15.000000000 +0800
++++ dosbox-0.74-3/src/ints/mouse.cpp	2026-12-13 15:50:21.294156200 +0800
+@@ -25,3 +25,3 @@
+-#include "dosbox.h"
++#include "nbox.h"
+ #include "callback.h"
+ #include "mem.h"
+@@ -136,7 +136,6 @@
+ 		return false;
+ 	}
+ 	useps2callback = use;
+-	Mouse_AutoLock(useps2callback);
+ 	PIC_SetIRQMask(MOUSE_IRQ,!useps2callback);
+ 	return true;
+ }
+@@ -144,13 +143,11 @@
+ void Mouse_ChangePS2Callback(Bit16u pseg, Bit16u pofs) {
+ 	if ((pseg==0) && (pofs==0)) {
+ 		ps2callbackinit = false;
+-		Mouse_AutoLock(false);
+ 	} else {
+ 		ps2callbackinit = true;
+ 		ps2cbseg = pseg;
+ 		ps2cbofs = pofs;
+ 	}
+-	Mouse_AutoLock(ps2callbackinit);
+ }
+ 
+ void DoPS2Callback(Bit16u data, Bit16s mouseX, Bit16s mouseY) {
+@@ -485,6 +482,22 @@
+ 		if (mouse.y > mouse.max_y) mouse.y = mouse.max_y;
+ 		if (mouse.y < mouse.min_y) mouse.y = mouse.min_y;
+ 	}
++	if (useps2callback) {
++		// The guest consumes relative motion. Keep edge clamping out of the PS/2 stream.
++		static float viewX, viewY;
++		static Bit16s maxX = -1, maxY = -1;
++		if (maxX != mouse.max_x || maxY != mouse.max_y) {
++			maxX = mouse.max_x;
++			maxY = mouse.max_y;
++			viewX = maxX / 2;
++			viewY = maxY / 2;
++		}
++		viewX = fminf(maxX, fmaxf(0, viewX + dx));
++		viewY = fminf(maxY, fmaxf(0, viewY + dy));
++		VideoFollowMouse((int)viewX, (int)viewY, maxX, maxY);
++	} else {
++		VideoFollowMouse((int)mouse.x, (int)mouse.y, mouse.max_x, mouse.max_y);
++	}
+ 	Mouse_AddEvent(MOUSE_HAS_MOVED);
+ 	DrawCursor();
+ }
+@@ -686,11 +699,9 @@
+ 		reg_ax=0xffff;
+ 		reg_bx=MOUSE_BUTTONS;
+ 		Mouse_Reset();
+-		Mouse_AutoLock(true);
+ 		break;
+ 	case 0x01:	/* Show Mouse */
+ 		if(mouse.hidden) mouse.hidden--;
+-		Mouse_AutoLock(true);
+ 		DrawCursor();
+ 		break;
+ 	case 0x02:	/* Hide Mouse */
+@@ -802,7 +813,6 @@
+ 		mouse.sub_mask=reg_cx;
+ 		mouse.sub_seg=SegValue(es);
+ 		mouse.sub_ofs=reg_dx;
+-		Mouse_AutoLock(true); //Some games don't seem to reset the mouse before using
+ 		break;
+ 	case 0x0f:	/* Define mickey/pixel rate */
+ 		Mouse_SetMickeyPixelRate(reg_cx,reg_dx);
+diff -urN '--exclude=.patched' orig/src/misc/setup.cpp dosbox-0.74-3/src/misc/setup.cpp
+--- orig/src/misc/setup.cpp	2019-05-03 01:01:19.000000000 +0800
++++ dosbox-0.74-3/src/misc/setup.cpp	2026-12-13 15:52:54.209853300 +0800
+@@ -678,8 +678,8 @@
+ 		(*tel)->PrintData(outfile);
+ 		fprintf(outfile,"\n");		/* Always an empty line between sections */
+ 	}
+-	fclose(outfile);
+-	return true;
++	const bool written = !ferror(outfile);
++	return fclose(outfile) == 0 && written;
+ }
+    
+ 
+@@ -821,7 +821,7 @@
+ 		}
+ 	}
+ 	current_config_dir.clear();//So internal changes don't use the path information
+-	return true;
++	return !in.bad();
+ }
+ 
+ void Config::ParseEnv(char ** envp) {
+diff -urN '--exclude=.patched' orig/src/shell/shell_cmds.cpp dosbox-0.74-3/src/shell/shell_cmds.cpp
+--- orig/src/shell/shell_cmds.cpp	2019-05-03 01:01:19.000000000 +0800
++++ dosbox-0.74-3/src/shell/shell_cmds.cpp	2026-12-13 15:50:21.305268000 +0800
+@@ -167,7 +167,7 @@
+ 
+ void DOS_Shell::CMD_CLS(char * args) {
+ 	HELP("CLS");
+-	reg_ax=0x0003;
++	reg_ax=0x0001;
+ 	CALLBACK_RunRealInt(0x10);
+ }
+ 
+@@ -419,7 +419,7 @@
+ 	Bit32u byte_count,file_count,dir_count;
+ 	Bitu w_count=0;
+ 	Bitu p_count=0;
+-	Bitu w_size = optW?5:1;
++	Bitu w_size = optW?2:1;
+ 	byte_count=file_count=dir_count=0;
+ 
+ 	char buffer[CROSS_LEN];
+@@ -503,7 +503,7 @@
+ 						for (size_t i=14-namelen;i>0;i--) WriteOut(" ");
+ 					}
+ 				} else {
+-					WriteOut("%-8s %-3s   %-16s %02d-%02d-%04d %2d:%02d\n",name,ext,"<DIR>",day,month,year,hour,minute);
++					WriteOut("%-8s %-3s %8s %02d-%02d-%04d %2d:%02d\n",name,ext,"<DIR>",day,month,year,hour,minute);
+ 				}
+ 				dir_count++;
+ 			} else {
+@@ -511,13 +511,13 @@
+ 					WriteOut("%-16s",name);
+ 				} else {
+ 					FormatNumber(size,numformat);
+-					WriteOut("%-8s %-3s   %16s %02d-%02d-%04d %2d:%02d\n",name,ext,numformat,day,month,year,hour,minute);
++					WriteOut("%-8s %-3s %8s %02d-%02d-%04d %2d:%02d\n",name,ext,numformat,day,month,year,hour,minute);
+ 				}
+ 				file_count++;
+ 				byte_count+=size;
+ 			}
+ 			if (optW) {
+-				w_count++;
++				if (++w_count%w_size == 0) WriteOut("\n");
+ 			}
+ 		}
+ 		if (optP && !(++p_count%(22*w_size))) {
+@@ -525,7 +525,7 @@
+ 		}
+ 	} while ( (ret=DOS_FindNext()) );
+ 	if (optW) {
+-		if (w_count%5)	WriteOut("\n");
++		if (w_count%w_size) WriteOut("\n");
+ 	}
+ 	if (!optB) {
+ 		/* Show the summary of results */
+diff -urN '--exclude=.patched' orig/src/shell/shell.cpp dosbox-0.74-3/src/shell/shell.cpp
+--- orig/src/shell/shell.cpp	2019-05-03 01:01:19.000000000 +0800
++++ dosbox-0.74-3/src/shell/shell.cpp	2026-12-13 21:31:40.713671100 +0800
+@@ -297,13 +297,7 @@
+ 		return;
+ 	}
+ 	/* Start a normal shell and check for a first command init */
+-	WriteOut(MSG_Get("SHELL_STARTUP_BEGIN"),VERSION);
+-#if C_DEBUG
+-	WriteOut(MSG_Get("SHELL_STARTUP_DEBUG"));
+-#endif
+-	if (machine == MCH_CGA) WriteOut(MSG_Get("SHELL_STARTUP_CGA"));
+-	if (machine == MCH_HERC) WriteOut(MSG_Get("SHELL_STARTUP_HERC"));
+-	WriteOut(MSG_Get("SHELL_STARTUP_END"));
++	WriteOut(MSG_Get("SHELL_STARTUP"),VERSION);
+ 
+ 	if (cmd->FindString("/INIT",line,true)) {
+ 		strcpy(input_line,line.c_str());
+@@ -480,7 +474,7 @@
+ 	MSG_Add("SHELL_CMD_FILE_EXISTS","File %s already exists.\n");
+ 	MSG_Add("SHELL_CMD_DIR_INTRO","Directory of %s.\n");
+ 	MSG_Add("SHELL_CMD_DIR_BYTES_USED","%5d File(s) %17s Bytes.\n");
+-	MSG_Add("SHELL_CMD_DIR_BYTES_FREE","%5d Dir(s)  %17s Bytes free.\n");
++	MSG_Add("SHELL_CMD_DIR_BYTES_FREE","%5d Dir(s)  %17s B free.\n");
+ 	MSG_Add("SHELL_EXECUTE_DRIVE_NOT_FOUND","Drive %c does not exist!\nYou must \033[31mmount\033[0m it first. Type \033[1;33mintro\033[0m or \033[1;33mintro mount\033[0m for more information.\n");
+ 	MSG_Add("SHELL_EXECUTE_ILLEGAL_COMMAND","Illegal command: %s.\n");
+ 	MSG_Add("SHELL_CMD_PAUSE","Press any key to continue.\n");
+@@ -490,39 +484,30 @@
+ 	MSG_Add("SHELL_CMD_SUBST_NO_REMOVE","Removing drive not supported. Doing nothing.\n");
+ 	MSG_Add("SHELL_CMD_SUBST_FAILURE","SUBST failed. You either made an error in your commandline or the target drive is already used.\nIt's only possible to use SUBST on Local drives");
+ 
+-	MSG_Add("SHELL_STARTUP_BEGIN",
+-		"\033[44;1m\xC9\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD"
+-		"\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD"
+-		"\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xBB\n"
+-		"\xBA \033[32mWelcome to DOSBox v%-8s\033[37m                                        \xBA\n"
+-		"\xBA                                                                    \xBA\n"
+-//		"\xBA DOSBox runs real and protected mode games.                         \xBA\n"
+-		"\xBA For a short introduction for new users type: \033[33mINTRO\033[37m                 \xBA\n"
+-		"\xBA For supported shell commands type: \033[33mHELP\033[37m                            \xBA\n"
+-		"\xBA                                                                    \xBA\n"
+-		"\xBA To adjust the emulated CPU speed, use \033[31mctrl-F11\033[37m and \033[31mctrl-F12\033[37m.       \xBA\n"
+-		"\xBA To activate the keymapper \033[31mctrl-F1\033[37m.                                 \xBA\n"
+-		"\xBA For more information read the \033[36mREADME\033[37m file in the DOSBox directory. \xBA\n"
+-		"\xBA                                                                    \xBA\n"
+-	);
+-	MSG_Add("SHELL_STARTUP_CGA","\xBA DOSBox supports Composite CGA mode.                                \xBA\n"
+-	        "\xBA Use \033[31m(alt-)F11\033[37m to change the colours when in this mode.             \xBA\n"
+-	        "\xBA                                                                    \xBA\n"
+-	);
+-	MSG_Add("SHELL_STARTUP_HERC","\xBA Use \033[31mF11\033[37m to cycle through white, amber, and green monochrome color. \xBA\n"
+-	        "\xBA                                                                    \xBA\n"
+-	);
+-	MSG_Add("SHELL_STARTUP_DEBUG",
+-	        "\xBA Press \033[31malt-Pause\033[37m to enter the debugger or start the exe with \033[33mDEBUG\033[37m. \xBA\n"
+-	        "\xBA                                                                    \xBA\n"
+-	);
+-	MSG_Add("SHELL_STARTUP_END",
+-	        "\xBA \033[32mHAVE FUN!\033[37m                                                          \xBA\n"
+-	        "\xBA \033[32mThe DOSBox Team \033[33mhttp://www.dosbox.com\033[37m                              \xBA\n"
+-	        "\xC8\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD"
+-	        "\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD"
+-	        "\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xBC\033[0m\n"
+-	        //"\n" //Breaks the startup message if you type a mount and a drive change.
++	// Each complete 40-column row wraps automatically.
++	MSG_Add("SHELL_STARTUP",
++		"\033[44;1m\xC9\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD"
++		"\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xBB"
++		"\xBA \033[32mWelcome to nBOX!\033[37m  DOSBox v%-6s     \xBA"
++		"\xBA                                      \xBA"
++		"\xBA \033[33mINTRO\033[37m: nBOX guide   \033[33mHELP\033[37m: commands   \xBA"
++		"\xBA \033[33mDoc+Z\033[37m: zoom   Doc+pad arrows: pan    \xBA"
++		"\xBA                                      \xBA"
++		"\xBA To mount this folder: \033[33mMOUNT C .\033[37m      \xBA"
++		"\xBA To switch drives type: \033[33mC:\033[37m            \xBA"
++		"\xBA CPU speed: \033[31mCtrl+Doc\033[37m and - or +       \xBA"
++		"\xBA Use \033[31mDoc\033[37m + 1..9, 0, -, + for F1-F12.  \xBA"
++		"\xBA Center or EE: left click. Pi: right. \xBA"
++		"\xBA Trig: colon. Template: backslash.    \xBA"
++		"\xBA Pad: arrows. Hold Doc for shortcuts. \xBA"
++		"\xBA Use copies: disks are writable.      \xBA"
++		"\xBA Save before \033[33mEXIT\033[37m. \033[31mCtrl-Esc\033[37m quits.    \xBA"
++		"\xBA                                      \xBA"
++		"\xBA Doc+Menu:setup Doc+H:HUD Doc+K:keys  \xBA"
++		"\xBA \033[32mThe DOSBox Team\033[37m  \033[33mwww.dosbox.com\033[37m      \xBA"
++		"\xBA \033[36mhttps://github.com/Ziyang-Bai/nBox\033[37m   \xBA"
++		"\xC8\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD"
++		"\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xBC\033[0m\n"
+ 	);
+ 	MSG_Add("SHELL_CMD_CHDIR_HELP","Displays/changes the current directory.\n");
+ 	MSG_Add("SHELL_CMD_CHDIR_HELP_LONG","CHDIR [drive:][path]\n"

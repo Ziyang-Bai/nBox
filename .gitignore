@@ -1,0 +1,7 @@
+/build/
+*.tns
+*.elf
+*.img
+*.iso
+*.snapshot
+__pycache__/

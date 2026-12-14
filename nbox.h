@@ -1,0 +1,45 @@
+#pragma once
+
+#include "dosbox.h"
+#include <map>
+#include <string>
+
+extern const char configPath[];
+constexpr int minSensitivity = 1, maxSensitivity = 1000;
+constexpr int maxMargin = 12, maxFrameskip = 10;
+constexpr int minMemoryMiB = 1, maxMemoryMiB = 63;
+enum { HudOff, HudCompact, HudDetailed, HudCount };
+enum { FollowManual, FollowMouse, FollowText, FollowBoth, FollowCount };
+
+void InputInit(Section *section);
+void AdjustSensitivity(int step);
+void VideoInit();
+void VideoQuit();
+void NBOX_ResumeClock();
+
+enum PanelAction { P_UP = 1, P_DOWN, P_LEFT, P_RIGHT, P_OK, P_BACK, P_TAB, P_DEL };
+void PanelTitle(const char *title);
+void PanelLine(int row, const char *text, bool selected = false);
+void PanelShow(const char *footer);
+int PanelKey();
+void PanelMessage(const char *message);
+void DrivesMenu();
+void KeysMenu(bool special);
+void KeysTick(Bit32u now);
+bool SaveSettings(const std::map<std::string, std::string> &values, std::string &error);
+
+void SettingsMenu();
+void VideoToggleZoom();
+bool VideoPan(int dx, int dy);
+void VideoSpeed(int percent);
+void VideoTick(Bit32u now);
+void VideoResume();
+void VideoFollowMouse(int x, int y, int maxX, int maxY);
+void DiskActivity(bool write);
+void CycleHUD();
+void VideoVisor(bool held);
+extern int sensitivity, defaultSensitivity;
+extern int hudMode, followMode;
+extern int margin;
+bool VideoZoomed();
+void PanelBegin();

@@ -1,0 +1,99 @@
+name: Build and Release
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != format('refs/heads/{0}', github.event.repository.default_branch) }}
+
+jobs:
+  nspire:
+    name: TI-Nspire CX / CX II
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v6
+      - uses: Ziyang-Bai/setup-ndless@v1
+        with:
+          ndless-ref: 37d61aa22762171ffc9b0abf2565f13d09aec70f
+      - name: Build and test
+        run: make -j"$(nproc)" nBOX.tns test-settings
+      - name: Package program and corresponding source
+        run: |
+          mkdir -p packages source/nBox/build
+          cp nBOX.tns COPYING packages/
+          git archive --prefix=nBox/ HEAD | tar -x -C source
+          cp build/dosbox.tar.gz source/nBox/build/
+          tar -czf packages/nBOX-source.tar.gz -C source nBox
+      - uses: actions/upload-artifact@v7
+        with:
+          name: nBOX
+          path: packages
+          if-no-files-found: error
+          retention-days: 14
+
+  nightly:
+    needs: nspire
+    if: >-
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: nBOX
+          path: packages
+      - name: Update nightly release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          latest="$(gh api "repos/$GH_REPO/commits/$DEFAULT_BRANCH" --jq .sha)"
+          if [[ "$latest" != "$GITHUB_SHA" ]]; then
+            echo "Skipping nightly for superseded commit $GITHUB_SHA"
+            exit 0
+          fi
+
+          release_id="$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" \
+            --jq '.[] | select(.tag_name == "nightly") | .id')"
+          if [[ -z "$release_id" ]]; then
+            gh release create nightly --draft --target "$GITHUB_SHA" --prerelease \
+              --latest=false --title Nightly
+          fi
+
+          files=(packages/nBOX.tns packages/nBOX-source.tar.gz packages/COPYING)
+          gh release upload nightly "${files[@]}" --clobber
+
+          tag="$(gh api "repos/$GH_REPO/git/matching-refs/tags/nightly" \
+            --jq '.[] | select(.ref == "refs/tags/nightly") | .object.sha')"
+          if [[ -n "$tag" ]]; then
+            gh api --method PATCH "repos/$GH_REPO/git/refs/tags/nightly" \
+              -f "sha=$GITHUB_SHA" -F force=true
+          else
+            gh api --method POST "repos/$GH_REPO/git/refs" \
+              -f ref=refs/tags/nightly -f "sha=$GITHUB_SHA"
+          fi
+
+          {
+            echo "Unstable nBOX build from $GH_REPO@$GITHUB_SHA."
+            echo
+            echo "Transfer nBOX.tns to a calculator running Ndless. The source archive includes DOSBox 0.74-3."
+            echo
+            for file in "${files[@]}"; do
+              name="${file##*/}"
+              printf -- '- [%s](https://github.com/%s/releases/download/nightly/%s)\n' \
+                "$name" "$GH_REPO" "$name"
+            done
+            echo
+            echo "Build instructions: https://github.com/$GH_REPO/tree/$GITHUB_SHA#build"
+          } | gh release edit nightly --draft=false --prerelease --latest=false --title Nightly --notes-file -

@@ -1,0 +1,87 @@
+"""Run from the project root: python3 tests/regression.py FIREBIRD_SRC NDLESS_DIR"""
+import argparse
+import configparser
+import gzip
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+
+
+def prepare(work, source, media):
+    for name in ('core', 'headless'):
+        shutil.copytree(source / name, work / name, ignore=shutil.ignore_patterns('*.o'))
+    shutil.copy(source / 'keymap.h', work)
+    headless = work / 'headless'
+    (headless / 'main.cpp').rename(headless / 'headless_main.cpp')
+    shutil.copy(Path(__file__).with_name('firebird.cpp'), headless / 'main.cpp')
+    subprocess.run(['make', '-s', '-j4'], cwd=headless, check=True)
+
+    # Firebird restores both paths from emu_snapshot.header before opening flash.
+    with gzip.open(media / 'installed.snapshot', 'rb') as src, gzip.open(work / 'start.snapshot', 'wb', 1) as dst:
+        dst.write(src.read(8))
+        for name in ('boot1.bin', 'flash.bin'):
+            path = src.read(512).split(b'\0')[0].replace(b'\\', b'/')
+            if path.split(b'/')[-1] != name.encode():
+                raise ValueError('Unexpected Firebird snapshot header')
+            dst.write(name.encode().ljust(512, b'\0'))
+        shutil.copyfileobj(src, dst)
+    shutil.copy(media / 'boot1.bin', work)
+
+
+def run(work, media, speed, keys, **expected):
+    shutil.copy(media / 'flash.bin', work)
+    for name in ('frames', 'saved.conf'):
+        (work / name).unlink(missing_ok=True)
+    startup = '[autoexec]\r\n@echo off\r\necho KEEP\r\n'
+    text = f'# local\r\n[sdl]\r\nsensitivity={speed}\r\n[cpu]\r\ncycles=fixed 2500\r\n' + startup
+    (work / 'input.conf').write_bytes(text.encode())
+    # Open the last USB upload; after Ctrl+Esc wait for OS USB service to resume.
+    subprocess.run(['headless/firebird-headless', '--boot1', 'boot1.bin', '--flash', 'flash.bin',
+                    '--snapshot', 'start.snapshot'], cwd=work, timeout=90, check=True,
+                   input=('.E...' + keys + 'Qq....G').encode(), stdout=subprocess.DEVNULL)
+    data = (work / 'saved.conf').read_bytes().decode()
+    assert data.startswith('# local\r\n') and data.endswith(startup), data
+    config = configparser.ConfigParser(allow_no_value=True)
+    config.read_string(data)
+    for key, value in expected.items():
+        section, prop = key.split('_')
+        assert config[section][prop] == str(value), data
+
+
+def test(work, media):
+    # D/d hold/release Doc. Arrows move the pad; E confirms and X goes back.
+    menu = 'DMd'
+    save = 'EXX'
+    # Increase via Doc, then through Display & mouse. Wrap HUD and follow backwards.
+    run(work, media, 990, 'D+d' + menu + 'vE<vvv<v<v>Xvvvv' + save,
+        sdl_sensitivity=1000, sdl_hud=2, sdl_follow=3, sdl_margin=3, cpu_cycles='fixed 2500')
+    run(work, media, 10, 'D-d' + menu + 'E>vv>vv<Xvvvvv' + save,
+        sdl_sensitivity=1, cpu_cycles='auto', cpu_core='dynamic', dosbox_machine='hercules')
+    run(work, media, 100, 'D+=d' + menu + 'E<Xvvvvv' + save,
+        sdl_sensitivity=100, cpu_cycles='max')
+    # Change the side margin while zoomed. The left source column stays anchored.
+    run(work, media, 100, 'DZd..#' + menu + 'Ev>XvEvvvv>>>>>>>>v<Xvvvv' + save + '..#',
+        cpu_cycles='fixed 2600', sdl_sensitivity=75, sdl_margin=12)
+    frames = (work / 'frames').read_bytes()
+    assert len(frames) == 2 * 320 * 240 * 2
+    before, after = frames[:153600], frames[153600:]
+    assert before != after and any(after)
+    for y in range(240):
+        row = y * 640
+        assert before[row+8:row+600] == after[row+24:row+616], y
+        assert not any(after[row:row+24] + after[row+616:row+640]), y
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('firebird', type=Path)
+    parser.add_argument('media', type=Path)
+    parser.add_argument('binary', nargs='?', type=Path, default=Path('nBOX.tns'))
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory() as directory:
+        work = Path(directory)
+        prepare(work, args.firebird, args.media)
+        shutil.copy(args.binary, work / 'nBOX.tns')
+        test(work, args.media)
+    print('nBOX settings and zoom passed')

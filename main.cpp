@@ -1,0 +1,112 @@
+#include "nbox.h"
+#include "control.h"
+#include <SDL.h>
+#include <os.h>
+#include <errno.h>
+#include <sys/stat.h>
+#include <new>
+#include <stdarg.h>
+
+bool startup_state_numlock = false;
+bool startup_state_capslock = false;
+
+void GFX_ShowMsg(const char *format, ...)
+{
+    va_list args;
+    va_start(args, format);
+    vfprintf(stderr, format, args);
+    va_end(args);
+    fputc('\n', stderr);
+}
+
+static void run_dosbox(const char *name)
+{
+    CommandLine command(name, "");
+    Config config(&command);
+    control = &config;
+    Section_prop *sdl = config.AddSection_prop("sdl", InputInit, true);
+    Prop_int *speed = sdl->Add_int("sensitivity", Property::Changeable::Always, 100);
+    speed->SetMinMax(minSensitivity, maxSensitivity);
+    speed->Set_help("Mouse speed in percent. Doc+multiply/divide adjusts it, Doc+= resets it.");
+    Prop_int *hud = sdl->Add_int("hud", Property::Changeable::Always, 0);
+    hud->SetMinMax(HudOff, HudCount - 1);
+    hud->Set_help("Doc+H: 0 off, 1 compact, 2 detailed.");
+    Prop_int *follow = sdl->Add_int("follow", Property::Changeable::Always, 0);
+    follow->SetMinMax(FollowManual, FollowCount - 1);
+    follow->Set_help("Zoom follow: 0 manual, 1 mouse, 2 text cursor, 3 both.");
+    Prop_int *edge = sdl->Add_int("margin", Property::Changeable::Always, 4);
+    edge->SetMinMax(0, maxMargin);
+    edge->Set_help("Horizontal safe area on each side, in LCD pixels.");
+    DOSBOX_Init();
+    config.GetSection("dosbox")->HandleInputline("machine=vgaonly");
+    config.GetSection("dosbox")->HandleInputline("memsize=2");
+    config.GetSection("cpu")->HandleInputline("core=normal");
+    config.GetSection("cpu")->HandleInputline("cycles=fixed 1000");
+    config.GetSection("render")->HandleInputline("scaler=none");
+    config.GetSection("mixer")->HandleInputline("nosound=true");
+    config.GetSection("midi")->HandleInputline("mpu401=none");
+    config.GetSection("midi")->HandleInputline("mididevice=none");
+    config.GetSection("sblaster")->HandleInputline("sbtype=none");
+    config.GetSection("sblaster")->HandleInputline("oplmode=none");
+    config.GetSection("speaker")->HandleInputline("pcspeaker=false");
+    config.GetSection("speaker")->HandleInputline("disney=false");
+    config.GetSection("joystick")->HandleInputline("joysticktype=none");
+    config.GetSection("dos")->HandleInputline("keyboardlayout=none");
+
+    struct stat info;
+    if (stat(configPath, &info) == 0) {
+        PanelTitle("nBOX");
+        PanelShow("Esc: start with default settings");
+        const Uint32 start = SDL_GetTicks();
+        while (!isKeyPressed(KEY_NSPIRE_ESC) && SDL_GetTicks() - start < 500)
+            msleep(10);
+        if (isKeyPressed(KEY_NSPIRE_ESC)) {
+            LOG_MSG("Safe start: using nBOX defaults");
+            wait_no_key_pressed();
+        } else if (S_ISDIR(info.st_mode) || !config.ParseConfigFile(configPath)) {
+            E_Exit("Cannot read %s", configPath);
+        }
+    } else {
+        if (errno != ENOENT)
+            E_Exit("Cannot access %s", configPath);
+        if (!config.PrintConfig(configPath)) {
+            remove(configPath);
+            E_Exit("Cannot create %s", configPath);
+        }
+    }
+    config.Init();
+    config.StartUp();
+}
+
+int main(int argc, char **argv)
+{
+    if (!argc || enable_relative_paths(argv)) {
+        show_msgbox("nBOX", "Cannot open program directory");
+        return 1;
+    }
+    // SDL_GetTicks only needs the clock; SDL_INIT_TIMER also creates a thread.
+    if (SDL_Init(0) < 0) {
+        show_msgbox("nBOX", SDL_GetError());
+        return 1;
+    }
+    const char *error = nullptr;
+    try {
+        VideoInit();
+        run_dosbox(argv[0]);
+    } catch (int code) {
+        if (code) error = "DOS requested a restart";
+    } catch (const char *message) {
+        error = message;
+    } catch (const std::bad_alloc &) {
+        error = "Not enough free memory. Hold Esc when opening nBOX to use defaults.";
+    }
+    // The document browser can reopen the selected file on a held Enter.
+    wait_no_key_pressed();
+    VideoQuit();
+    SDL_Quit();
+    if (error) {
+        show_msgbox("nBOX", error);
+        wait_no_key_pressed();
+    }
+    return error ? 1 : 0;
+}
