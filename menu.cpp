@@ -90,8 +90,8 @@ void AdjustSensitivity(int step)
 static void setting(int row, int cursor, const char *name, const string &value)
 {
     char line[38];
-    snprintf(line, sizeof line, " %-17s %s", name, value.c_str());
-    PanelLine(1 + row * 2, line, row == cursor);
+    snprintf(line, sizeof line, "%-13s[%s]", name, value.c_str());
+    PanelLine(row, line, row == cursor);
 }
 
 template<int count>
@@ -162,7 +162,7 @@ static void performance()
     int row = 0, fixed = CPU_CycleMax;
     int mode = option("cpu.cycles").find("auto") == 0 ? 1 : CPU_CycleAutoAdjust ? 2 : 0;
     for (;;) {
-        PanelTitle("CPU & memory");
+        PanelTitle("CPU & Memory", 28, 9);
         setting(0, row, "Cycle mode", modes[mode]);
         setting(1, row, "Cycles / ms", number(CPU_CycleMax));
         setting(2, row, "Core *", option("cpu.core"));
@@ -171,8 +171,8 @@ static void performance()
         setting(5, row, "XMS *", option(memory[0]));
         setting(6, row, "EMS *", option(memory[1]));
         setting(7, row, "UMB *", option(memory[2]));
-        PanelLine(17, "* Save and restart to apply");
-        PanelShow("Left/Right: change    Esc: back");
+        PanelLine(8, "* Save and restart to apply");
+        PanelShow("Left/Right:Change  Esc:Back");
         int key = PanelKey();
         if (key == P_BACK) return;
         if (key == P_UP || key == P_DOWN) row = (row + (key == P_UP ? 7 : 1)) % 8;
@@ -206,14 +206,14 @@ static void display()
     static const char *const follow[FollowCount] = {"Manual", "Mouse", "Text cursor", "Both"};
     int row = 0;
     for (;;) {
-        PanelTitle("Display & mouse");
+        PanelTitle("Display & Mouse", 28, 6);
         setting(0, row, "HUD", hud[hudMode]);
         setting(1, row, "Frameskip", number(render.frameskip.max));
         setting(2, row, "View", VideoZoomed() ? "Zoom" : "Overview");
         setting(3, row, "Zoom follow", follow[followMode]);
         setting(4, row, "Side margin", number(margin) + " px");
         setting(5, row, "Mouse speed", number(sensitivity) + "%");
-        PanelShow("Left/Right: change    Esc: back");
+        PanelShow("Left/Right:Change  Esc:Back");
         int key = PanelKey();
         if (key == P_BACK) return;
         if (key == P_UP || key == P_DOWN) row = (row + (key == P_UP ? 5 : 1)) % 6;
@@ -233,14 +233,14 @@ static void display()
 void SettingsMenu()
 {
     static const char *const items[] = {
-        "CPU & memory", "Display & mouse", "Drives", "Keyboard", "Save configuration", "Exit nBOX"
+        "CPU & Memory", "Display & Mouse", "Drives", "Keyboard", "Save Settings", "Exit nBOX"
     };
     constexpr int count = sizeof items / sizeof *items;
     int row = 0;
     for (;;) {
-        PanelTitle("nBOX");
-        for (int i = 0; i < count; ++i) PanelLine(1 + 3 * i, items[i], row == i);
-        PanelShow("Enter: select    Esc: resume");
+        PanelTitle("nBOX Setup", 20, count);
+        for (int i = 0; i < count; ++i) PanelLine(i, items[i], row == i);
+        PanelShow("Enter:Select Esc:Run");
         switch (PanelKey()) {
         case P_BACK: return;
         case P_UP: row = (row + count - 1) % count; break;
@@ -253,9 +253,9 @@ void SettingsMenu()
             case 3: KeysMenu(false); return;
             case 4: save(); break;
             case 5:
-                PanelTitle("Exit nBOX?");
-                PanelLine(2, "Unsaved guest work will be lost.");
-                PanelShow("Enter: exit   Esc: back");
+                PanelTitle("Exit nBOX?", 26, 1);
+                PanelLine(0, "Unsaved work will be lost.");
+                PanelShow("Enter:Exit  Esc:Back");
                 if (PanelKey() == P_OK) throw 0;
                 break;
             }

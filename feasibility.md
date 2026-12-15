@@ -12,8 +12,8 @@
 | 输入特殊键 | 按 `Doc + K`，选好后按 `Tab` 发送 |
 | 输入 `:`、`\`、`/` | 分别按 `Trig`、模板键、`÷` |
 | 调整鼠标速度 | `Doc + ×` 加速，`Doc + ÷` 减速，`Doc + =` 恢复配置值 |
-| 放大后跟随鼠标或光标 | 在 **Display & mouse → Zoom follow** 中选择跟随方式 |
-| 调整画面两侧留白 | 在 **Display & mouse** 中调整 **Side margin** |
+| 放大后跟随鼠标或光标 | 在 **Display & Mouse → Zoom follow** 中选择跟随方式 |
+| 调整画面两侧留白 | 在 **Display & Mouse** 中调整 **Side margin** |
 
 ## 运行程序和加载镜像
 
@@ -25,7 +25,7 @@
 
 ## 保存和恢复设置
 
-在菜单中选择 **Save configuration** 保存设置。带 `*` 的选项重启后生效。
+在菜单中选择 **Save Settings** 保存设置。带 `*` 的选项重启后生效。
 
 如果修改设置后无法启动，在启动提示出现时按 `Esc`，本次使用默认设置。要重置配置，把 `nBOX.conf.tns` 移到其他文件夹备份，再打开 nBOX。
 

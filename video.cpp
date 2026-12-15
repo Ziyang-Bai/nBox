@@ -178,27 +178,52 @@ void PanelBegin()
     inPanel = true;
 }
 
-void PanelTitle(const char *title)
+static constexpr Bit16u blue = 0x0015, white = 0xffff, yellow = 0xffe0, red = 0xa800;
+static int panelX, panelY, rowHeight;
+
+static void panelRule(int y, int x)
 {
-    memset(screen, 0, sizeof screen);
-    drawText(12, 6, title, 0x07ff, 0);
-    for (int i = 8; i < SCREEN_WIDTH - 8; ++i)
-        screen[19 * SCREEN_WIDTH + i] = screen[220 * SCREEN_WIDTH + i] = 0x0391;
+    std::fill_n(screen + y * SCREEN_WIDTH + x, SCREEN_WIDTH - 2 * x, white);
+}
+
+void PanelTitle(const char *title, int columns, int rows)
+{
+    rowHeight = rows <= 9 ? 18 : 11;
+    panelX = (SCREEN_WIDTH - 8 * columns) / 2;
+    panelY = (SCREEN_HEIGHT - rowHeight * rows) / 2;
+    std::fill_n(screen, SCREEN_WIDTH * SCREEN_HEIGHT, blue);
+    for (int inset : {0, 2}) {
+        const int x = panelX - 8 + inset, y = panelY - 20 + inset;
+        panelRule(y, x);
+        panelRule(SCREEN_HEIGHT - y - 1, x);
+        for (int j = y; j < SCREEN_HEIGHT - y; ++j) {
+            Bit16u *line = screen + j * SCREEN_WIDTH;
+            line[x] = line[SCREEN_WIDTH - x - 1] = white;
+        }
+    }
+    if (rows) {
+        panelRule(panelY - 2, panelX - 6);
+        panelRule(SCREEN_HEIGHT - panelY + 1, panelX - 6);
+    } else {
+        panelRule(panelY, panelX - 6);
+    }
+    drawText((SCREEN_WIDTH - 8 * (int)strlen(title)) / 2, panelY - 14, title, yellow, blue);
 }
 
 void PanelLine(int row, const char *text, bool selected)
 {
-    const int y = 24 + row * 11;
-    if (selected)
-        for (int j = -1; j < 9; ++j)
-            for (int x = 8; x < SCREEN_WIDTH - 8; ++x)
-                screen[(y + j) * SCREEN_WIDTH + x] = 0x0496;
-    drawText(12, y, text, selected ? 0xffff : 0xdefb, selected ? 0x0496 : 0);
+    const int y = panelY + row * rowHeight + (rowHeight - 8) / 2;
+    if (selected) {
+        const int pad = rowHeight == 11 ? 1 : 3;
+        for (int j = y - pad; j < y + 8 + pad; ++j)
+            std::fill_n(screen + j * SCREEN_WIDTH + panelX - 3, SCREEN_WIDTH - 2 * panelX + 6, red);
+    }
+    drawText(panelX, y, text, selected ? yellow : white, selected ? red : blue);
 }
 
 void PanelShow(const char *footer)
 {
-    drawText(12, 226, footer, 0xff86, 0);
+    drawText((SCREEN_WIDTH - 8 * (int)strlen(footer)) / 2, SCREEN_HEIGHT - panelY + 6, footer, 0x07ff, blue);
     lcd_blit(screen, SCR_320x240_565);
 }
 

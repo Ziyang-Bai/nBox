@@ -293,8 +293,8 @@ static void manage()
         if (key == P_OK) browse(drive);
         else if (DriveManager::booted ? imageDiskList[drive] != nullptr : disk != nullptr) {
             snprintf(line, sizeof(line), "Unmount %c:?", 'A' + drive);
-            PanelTitle(line);
-            PanelShow("Enter: Unmount    Esc: Cancel");
+            PanelTitle(line, 24, 0);
+            PanelShow("Enter:Unmount  Esc:Back");
             if (PanelKey() == P_OK) {
                 const char *error = mount(drive, "", Other, true);
                 if (error) PanelMessage(error);

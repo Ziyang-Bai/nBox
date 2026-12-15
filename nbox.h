@@ -18,7 +18,7 @@ void VideoQuit();
 void NBOX_ResumeClock();
 
 enum PanelAction { P_UP = 1, P_DOWN, P_LEFT, P_RIGHT, P_OK, P_BACK, P_TAB, P_DEL };
-void PanelTitle(const char *title);
+void PanelTitle(const char *title, int columns = 37, int rows = 18);
 void PanelLine(int row, const char *text, bool selected = false);
 void PanelShow(const char *footer);
 int PanelKey();

@@ -55,8 +55,8 @@ static void run_dosbox(const char *name)
 
     struct stat info;
     if (stat(configPath, &info) == 0) {
-        PanelTitle("nBOX");
-        PanelShow("Esc: start with default settings");
+        PanelTitle("nBOX", 24, 0);
+        PanelShow("Esc: Start with defaults");
         const Uint32 start = SDL_GetTicks();
         while (!isKeyPressed(KEY_NSPIRE_ESC) && SDL_GetTicks() - start < 500)
             msleep(10);
