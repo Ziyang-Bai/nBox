@@ -24,17 +24,10 @@ jobs:
           ndless-ref: 37d61aa22762171ffc9b0abf2565f13d09aec70f
       - name: Build and test
         run: make -j"$(nproc)" nBOX.tns test-settings
-      - name: Package program and corresponding source
-        run: |
-          mkdir -p packages source/nBox/build
-          cp nBOX.tns COPYING packages/
-          git archive --prefix=nBox/ HEAD | tar -x -C source
-          cp build/dosbox.tar.gz source/nBox/build/
-          tar -czf packages/nBOX-source.tar.gz -C source nBox
       - uses: actions/upload-artifact@v7
         with:
           name: nBOX
-          path: packages
+          path: nBOX.tns
           if-no-files-found: error
           retention-days: 14
 
@@ -50,7 +43,6 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           name: nBOX
-          path: packages
       - name: Update nightly release
         shell: bash
         env:
@@ -71,8 +63,7 @@ jobs:
               --latest=false --title Nightly
           fi
 
-          files=(packages/nBOX.tns packages/nBOX-source.tar.gz packages/COPYING)
-          gh release upload nightly "${files[@]}" --clobber
+          gh release upload nightly nBOX.tns --clobber
 
           tag="$(gh api "repos/$GH_REPO/git/matching-refs/tags/nightly" \
             --jq '.[] | select(.ref == "refs/tags/nightly") | .object.sha')"
@@ -84,16 +75,5 @@ jobs:
               -f ref=refs/tags/nightly -f "sha=$GITHUB_SHA"
           fi
 
-          {
-            echo "Unstable nBOX build from $GH_REPO@$GITHUB_SHA."
-            echo
-            echo "Transfer nBOX.tns to a calculator running Ndless. The source archive includes DOSBox 0.74-3."
-            echo
-            for file in "${files[@]}"; do
-              name="${file##*/}"
-              printf -- '- [%s](https://github.com/%s/releases/download/nightly/%s)\n' \
-                "$name" "$GH_REPO" "$name"
-            done
-            echo
-            echo "Build instructions: https://github.com/$GH_REPO/tree/$GITHUB_SHA#build"
-          } | gh release edit nightly --draft=false --prerelease --latest=false --title Nightly --notes-file -
+          gh release edit nightly --draft=false --prerelease --latest=false --title Nightly \
+            --notes "[nBOX.tns](https://github.com/$GH_REPO/releases/download/nightly/nBOX.tns)"
