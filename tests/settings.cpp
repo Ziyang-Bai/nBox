@@ -17,20 +17,20 @@ int main()
     config.AddSection_line("autoexec", nullptr);
     std::string error = "previous error";
     assert(SaveSettings({}, error) && error.empty());
-    for (const char *key : {"missing", ".field", "sdl.", "autoexec.command", "sdl.a=b", "sdl.[hud]", "sdl.hud\n"}) {
+    for (const char *key : {"missing", ".field", "sdl.", "autoexec.command", "sdl.a=b", "sdl.[osd]", "sdl.osd\n"}) {
         assert(!SaveSettings({{key, "2"}}, error));
         assert(error == "Invalid configuration setting");
     }
-    assert(!SaveSettings({{"sdl.hud", "1\r\n[autoexec]"}}, error));
+    assert(!SaveSettings({{"sdl.osd", "1\r\n[autoexec]"}}, error));
     assert(error == "Invalid configuration setting");
-    assert(!SaveSettings({{"sdl.hud", "2"}}, error));
+    assert(!SaveSettings({{"sdl.osd", "2"}}, error));
     assert(error == "Cannot access nBOX.conf.tns");
 
     const char *path = "nBOX.conf.tns";
-    const std::string prefix = "[sdl]\r\nhud=0\r\n# comment\r\nHUD = ";
-    const std::string suffix = "\r\n[autoexec]\r\necho hud=1\r\n";
+    const std::string prefix = "[sdl]\r\nosd=0\r\n# comment\r\nOSD = ";
+    const std::string suffix = "\r\n[autoexec]\r\necho osd=1\r\n";
     std::ofstream(path) << prefix << '1' << suffix;
-    assert(SaveSettings({{"sdl.hud", "2"}}, error) && error.empty());
+    assert(SaveSettings({{"sdl.osd", "2"}}, error) && error.empty());
     std::ifstream file(path);
     std::string saved(std::istreambuf_iterator<char>(file), {});
     assert(saved == prefix + '2' + suffix);

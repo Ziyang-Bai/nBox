@@ -128,7 +128,7 @@ static void save()
     if (!CPU_CycleAutoAdjust && !(CPU_AutoDetermineMode & CPU_AUTODETERMINE_CYCLES))
         values["cpu.cycles"] = fixedCycles(CPU_CycleMax);
     values["sdl.sensitivity"] = number(sensitivity);
-    values["sdl.hud"] = number(hudMode);
+    values["sdl.osd"] = number(osdMode);
     values["sdl.follow"] = number(followMode);
     values["sdl.margin"] = number(margin);
     values["render.frameskip"] = number(render.frameskip.max);
@@ -202,12 +202,12 @@ static void performance()
 
 static void display()
 {
-    static const char *const hud[HudCount] = {"Off", "Compact", "Detailed"};
+    static const char *const osd[OsdCount] = {"Off", "Compact", "Detailed"};
     static const char *const follow[FollowCount] = {"Manual", "Mouse", "Text cursor", "Both"};
     int row = 0;
     for (;;) {
         PanelTitle("Display & Mouse", 28, 6);
-        setting(0, row, "HUD", hud[hudMode]);
+        setting(0, row, "OSD", osd[osdMode]);
         setting(1, row, "Frameskip", number(render.frameskip.max));
         setting(2, row, "View", VideoZoomed() ? "Zoom" : "Overview");
         setting(3, row, "Zoom follow", follow[followMode]);
@@ -220,7 +220,7 @@ static void display()
         if (key != P_LEFT && key != P_RIGHT && key != P_OK) continue;
         int step = key == P_LEFT ? -1 : 1;
         switch (row) {
-        case 0: hudMode = (hudMode + HudCount + step) % HudCount; break;
+        case 0: osdMode = (osdMode + OsdCount + step) % OsdCount; break;
         case 1: render.frameskip.max = adjust(render.frameskip.max, step, 0, maxFrameskip); break;
         case 2: VideoToggleZoom(); break;
         case 3: followMode = (followMode + FollowCount + step) % FollowCount; break;

@@ -13,13 +13,13 @@
 
 alignas(4) static Bit16u screen[SCREEN_WIDTH * SCREEN_HEIGHT];
 int margin = 4;
-int hudMode, followMode;
+int osdMode, followMode;
 static Bitu usableWidth;
 static bool inPanel;
 static bool visor;
 static Bit32u sampleStart, guestStart, frames, fps, rate;
 static unsigned ioFlags;
-static char hud[3][40];
+static char osd[3][40];
 static Bit16u *surface, *view;
 static Bitu width, height, viewWidth, viewHeight;
 static Bit16u cols[SCREEN_WIDTH + 1], rows[SCREEN_HEIGHT + 1];
@@ -242,37 +242,37 @@ static const char *coreName()
     return "normal";
 }
 
-static void updateHUD()
+static void updateOSD()
 {
-    snprintf(hud[0], sizeof hud[0], "%u FPS  %d cyc  %u%%  %uMB %s", fps, CPU_CycleMax,
+    snprintf(osd[0], sizeof osd[0], "%u FPS  %d cyc  %u%%  %uMB %s", fps, CPU_CycleMax,
              rate, MEM_TotalPages() / 256, ioFlags == 3 ? "RW" : ioFlags == 2 ? "W" : ioFlags ? "R" : "");
-    if (hudMode != HudDetailed) return;
-    snprintf(hud[1], sizeof hud[1], "%s %ux%u FS:%u Mouse:%d%%", coreName(),
+    if (osdMode != OsdDetailed) return;
+    snprintf(osd[1], sizeof osd[1], "%s %ux%u FS:%u Mouse:%d%%", coreName(),
              width, height, render.frameskip.max, sensitivity);
     if (zoom)
-        snprintf(hud[2], sizeof hud[2], "Zoom %ux%u @ %u,%u", cropWidth, cropHeight, left, top);
+        snprintf(osd[2], sizeof osd[2], "Zoom %ux%u @ %u,%u", cropWidth, cropHeight, left, top);
     else
-        snprintf(hud[2], sizeof hud[2], "Overview  %u KiB free pages", MEM_FreeTotal() * 4);
+        snprintf(osd[2], sizeof osd[2], "Overview  %u KiB free pages", MEM_FreeTotal() * 4);
 }
 
 static void present()
 {
     if (inPanel) return;
-    const int lines = hudMode == HudDetailed ? 3 : hudMode || notice[0] ? 1 : 0;
+    const int lines = osdMode == OsdDetailed ? 3 : osdMode || notice[0] ? 1 : 0;
     static Bit16u saved[4 * 8 * SCREEN_WIDTH];
     const size_t bytes = (lines + visor) * 8 * SCREEN_WIDTH * sizeof(*screen);
     if (bytes) {
         memcpy(saved, screen, bytes);
         for (int i = 0; i < lines; ++i) {
             const bool hint = i == 0 && notice[0];
-            drawText(margin, i * 8, hint ? notice : hud[i], hint ? 0xffff : 0xffe0, 0);
+            drawText(margin, i * 8, hint ? notice : osd[i], hint ? 0xffff : 0xffe0, 0);
         }
     }
     if (visor) {
         const int y = lines * 8;
         std::fill_n(screen + y * SCREEN_WIDTH, 8 * SCREEN_WIDTH, 0x0148);
         drawText(12, y, "Menu:Setup  K:Keys", 0xffe0, 0x0148);
-        drawText(172, y, zoom ? "Z:Full  Pad:Pan" : "Z:Zoom  H:HUD", 0xffff, 0x0148);
+        drawText(172, y, zoom ? "Z:Full  Pad:Pan" : "Z:Zoom  H:OSD", 0xffff, 0x0148);
     }
     lcd_blit(screen, SCR_320x240_565);
     if (bytes) memcpy(screen, saved, bytes);
@@ -285,11 +285,11 @@ void VideoVisor(bool held)
     present();
 }
 
-void CycleHUD()
+void CycleOSD()
 {
-    hudMode = (hudMode + 1) % HudCount;
+    osdMode = (osdMode + 1) % OsdCount;
     notice[0] = 0;
-    updateHUD();
+    updateOSD();
     present();
 }
 
@@ -336,8 +336,8 @@ void VideoTick(Bit32u now)
         sampleStart = now;
         guestStart = PIC_Ticks;
         frames = 0;
-        if (hudMode) {
-            updateHUD();
+        if (osdMode) {
+            updateOSD();
             refresh = true;
         }
         ioFlags = 0;
@@ -402,7 +402,7 @@ void VideoResume()
     } else {
         for (Bitu y = 0; y < viewHeight; ++y) scaleRow(y);
     }
-    if (hudMode) updateHUD();
+    if (osdMode) updateOSD();
     present();
 }
 

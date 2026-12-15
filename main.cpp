@@ -28,9 +28,9 @@ static void run_dosbox(const char *name)
     Prop_int *speed = sdl->Add_int("sensitivity", Property::Changeable::Always, 100);
     speed->SetMinMax(minSensitivity, maxSensitivity);
     speed->Set_help("Mouse speed in percent. Doc+multiply/divide adjusts it, Doc+= resets it.");
-    Prop_int *hud = sdl->Add_int("hud", Property::Changeable::Always, 0);
-    hud->SetMinMax(HudOff, HudCount - 1);
-    hud->Set_help("Doc+H: 0 off, 1 compact, 2 detailed.");
+    Prop_int *osd = sdl->Add_int("osd", Property::Changeable::Always, OsdOff);
+    osd->SetMinMax(OsdOff, OsdCount - 1);
+    osd->Set_help("On-screen display (Doc+H): 0 off, 1 compact, 2 detailed.");
     Prop_int *follow = sdl->Add_int("follow", Property::Changeable::Always, 0);
     follow->SetMinMax(FollowManual, FollowCount - 1);
     follow->Set_help("Zoom follow: 0 manual, 1 mouse, 2 text cursor, 3 both.");

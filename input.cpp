@@ -13,7 +13,7 @@ void InputInit(Section *section)
 {
     Section_prop *sdl = static_cast<Section_prop *>(section);
     sensitivity = defaultSensitivity = sdl->Get_int("sensitivity");
-    hudMode = sdl->Get_int("hud");
+    osdMode = sdl->Get_int("osd");
     followMode = sdl->Get_int("follow");
     margin = sdl->Get_int("margin");
 }
@@ -102,7 +102,7 @@ static bool shortcut(KBD_KEYS key)
 {
     switch (key) {
     case KBD_z: VideoToggleZoom(); return true;
-    case KBD_h: CycleHUD(); return true;
+    case KBD_h: CycleOSD(); return true;
     case KBD_kpmultiply: AdjustSensitivity(1); break;
     case KBD_slash: AdjustSensitivity(-1); break;
     case KBD_equals: sensitivity = defaultSensitivity; break;

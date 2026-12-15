@@ -26,8 +26,8 @@ void gui_do_stuff(bool wait)
     if (ticks > 9000) exit(3);
     if (progress != 100 || delay-- > 0) return;
 
-    static const char *keys = "EMZ+-=X";
-    static const int codes[] = {keymap::enter, keymap::menu, keymap::az,
+    static const char *keys = "EMHZ+-=X";
+    static const int codes[] = {keymap::enter, keymap::menu, keymap::ah, keymap::az,
                                 keymap::mult, keymap::div, keymap::equ, keymap::esc};
     static bool release;
     static int code;

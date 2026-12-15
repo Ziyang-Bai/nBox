@@ -6,7 +6,7 @@
 
 ![DOS 命令行](docs/screenshots/nBOX-start.png) ![Sudoku86](docs/screenshots/nBOX-sudoku86.png)
 ![Doc 快捷键](docs/screenshots/nBOX-visor.png) ![暂停菜单](docs/screenshots/nBOX-menu.png)
-![Windows 3.1](docs/screenshots/nBOX-win31-calc.png) ![Windows 3.1 与 HUD](docs/screenshots/nBOX-win31-arm.png)
+![Windows 3.1](docs/screenshots/nBOX-win31-calc.png) ![Windows 3.1 与 OSD](docs/screenshots/nBOX-win31-arm.png)
 ![Windows 3.1 概览与局部放大](docs/screenshots/nBOX-win31-zoom.png)
 
 <details>
