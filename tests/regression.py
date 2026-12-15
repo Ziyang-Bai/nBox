@@ -54,14 +54,14 @@ def test(work, media):
     menu = 'DMd'
     save = 'EXX'
     # Increase via Doc, then through Display & mouse. Wrap HUD and follow backwards.
-    run(work, media, 990, 'D+d' + menu + 'vE<vvv<v<v>Xvvvv' + save,
+    run(work, media, 990, 'D+d' + menu + 'vE<vvv<v<v>Xvvv' + save,
         sdl_sensitivity=1000, sdl_hud=2, sdl_follow=3, sdl_margin=3, cpu_cycles='fixed 2500')
-    run(work, media, 10, 'D-d' + menu + 'E>vv>vv<Xvvvvv' + save,
+    run(work, media, 10, 'D-d' + menu + 'E>vv>vv<Xvvvv' + save,
         sdl_sensitivity=1, cpu_cycles='auto', cpu_core='dynamic', dosbox_machine='hercules')
-    run(work, media, 100, 'D+=d' + menu + 'E<Xvvvvv' + save,
+    run(work, media, 100, 'D+=d' + menu + 'E<Xvvvv' + save,
         sdl_sensitivity=100, cpu_cycles='max')
     # Change the side margin while zoomed. The left source column stays anchored.
-    run(work, media, 100, 'DZd..#' + menu + 'Ev>XvEvvvv>>>>>>>>v<Xvvvv' + save + '..#',
+    run(work, media, 100, 'DZd..#' + menu + 'Ev>XvEvvvv>>>>>>>>v<Xvvv' + save + '..#',
         cpu_cycles='fixed 2600', sdl_sensitivity=75, sdl_margin=12)
     frames = (work / 'frames').read_bytes()
     assert len(frames) == 2 * 320 * 240 * 2

@@ -234,8 +234,8 @@ static void present()
 {
     if (inPanel) return;
     const int lines = hudMode == HudDetailed ? 3 : hudMode || notice[0] ? 1 : 0;
-    static Bit16u saved[56 * SCREEN_WIDTH];
-    const size_t bytes = (lines + (visor ? 4 : 0)) * 8 * SCREEN_WIDTH * sizeof(*screen);
+    static Bit16u saved[4 * 8 * SCREEN_WIDTH];
+    const size_t bytes = (lines + visor) * 8 * SCREEN_WIDTH * sizeof(*screen);
     if (bytes) {
         memcpy(saved, screen, bytes);
         for (int i = 0; i < lines; ++i) {
@@ -245,12 +245,9 @@ static void present()
     }
     if (visor) {
         const int y = lines * 8;
-        std::fill_n(screen + y * SCREEN_WIDTH, 32 * SCREEN_WIDTH, 0x0148);
-        drawText(12, y, "Doc | Menu:Setup  K:Keys  H:HUD", 0xffe0, 0x0148);
-        drawText(12, y + 8, zoom ? "Z:Overview  Pad:Pan  Center:Space"
-                                 : "Z:Zoom  Pad:Home/End/PgUp/PgDn", 0xffff, 0x0148);
-        drawText(12, y + 16, "1..9 0 - +:F1-F12  Pad alone:Arrows", 0xffff, 0x0148);
-        drawText(12, y + 24, "Mouse: * faster  / slower  = reset", 0xffff, 0x0148);
+        std::fill_n(screen + y * SCREEN_WIDTH, 8 * SCREEN_WIDTH, 0x0148);
+        drawText(12, y, "Menu:Setup  K:Keys", 0xffe0, 0x0148);
+        drawText(172, y, zoom ? "Z:Full  Pad:Pan" : "Z:Zoom  H:HUD", 0xffff, 0x0148);
     }
     lcd_blit(screen, SCR_320x240_565);
     if (bytes) memcpy(screen, saved, bytes);

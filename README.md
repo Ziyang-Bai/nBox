@@ -4,7 +4,17 @@
 
 **[下载 nBOX.tns](https://github.com/Ziyang-Bai/nBox/releases/download/nightly/nBOX.tns)**
 
-![Sudoku86](docs/screenshots/nBOX-sudoku86.png) ![Windows 3.1](docs/screenshots/nBOX-win31-calc.png)
+![DOS 命令行](docs/screenshots/nBOX-start.png) ![Sudoku86](docs/screenshots/nBOX-sudoku86.png)
+![Doc 快捷键](docs/screenshots/nBOX-visor.png) ![暂停菜单](docs/screenshots/nBOX-menu.png)
+![Windows 3.1](docs/screenshots/nBOX-win31-calc.png) ![Windows 3.1 与 HUD](docs/screenshots/nBOX-win31-arm.png)
+![Windows 3.1 概览与局部放大](docs/screenshots/nBOX-win31-zoom.png)
+
+<details>
+<summary>Windows 95 启动盘和安装向导</summary>
+
+![启动盘](docs/screenshots/nBOX-win95-boot.png) ![安装向导](docs/screenshots/nBOX-win95-setup.png)
+
+</details>
 
 ## 开始使用
 
@@ -21,7 +31,7 @@ GAME
 - **鼠标**：滑动触摸板，按中心或 `EE` 左击，按 `π` 右击。按住 `EE` 滑动可拖动。
 - **放大**：按 `Doc + Z` 切换，按住 `Doc` 用触摸板方向键移动视口。
 
-[磁盘镜像](feasibility.md#运行程序和加载镜像) · [Windows 3.1](feasibility.md#windows-31) · [更多截图](docs/screenshots)
+[常用按键](feasibility.md#常用操作) · [磁盘镜像](feasibility.md#运行程序和加载镜像) · [Windows 3.1](feasibility.md#windows-31)
 
 ## Build
 

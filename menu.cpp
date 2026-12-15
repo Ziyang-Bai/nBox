@@ -1,7 +1,6 @@
 #include "nbox.h"
 #include "control.h"
 #include "cpu.h"
-#include "mem.h"
 #include "render.h"
 #include "timer.h"
 #include <os.h>
@@ -92,7 +91,7 @@ static void setting(int row, int cursor, const char *name, const string &value)
 {
     char line[38];
     snprintf(line, sizeof line, " %-17s %s", name, value.c_str());
-    PanelLine(row, line, row == cursor);
+    PanelLine(1 + row * 2, line, row == cursor);
 }
 
 template<int count>
@@ -172,14 +171,8 @@ static void performance()
         setting(5, row, "XMS *", option(memory[0]));
         setting(6, row, "EMS *", option(memory[1]));
         setting(7, row, "UMB *", option(memory[2]));
-        setting(8, row, "Current RAM", number(MEM_TotalPages() / 256) + " MiB");
-        setting(9, row, "Free pages", number(MEM_FreeTotal() * 4) + " KiB");
-        PanelLine(11, "* Save & restart to apply.");
-        PanelLine(12, "RAM needs one contiguous block.");
-        PanelLine(13, "Hold Esc at launch for safe defaults.");
-        PanelLine(15, "Normal: compatible interpreter");
-        PanelLine(16, "Dynamic: ARM translation (extra RAM)");
-        PanelShow("Up/Down: select  L/R: edit  Esc: back");
+        PanelLine(17, "* Save and restart to apply");
+        PanelShow("Left/Right: change    Esc: back");
         int key = PanelKey();
         if (key == P_BACK) return;
         if (key == P_UP || key == P_DOWN) row = (row + (key == P_UP ? 7 : 1)) % 8;
@@ -220,13 +213,7 @@ static void display()
         setting(3, row, "Zoom follow", follow[followMode]);
         setting(4, row, "Side margin", number(margin) + " px");
         setting(5, row, "Mouse speed", number(sensitivity) + "%");
-        PanelLine(8, "Doc+H: cycle HUD   Doc+Z: zoom");
-        PanelLine(9, "Doc+pad arrows: move zoom window");
-        PanelLine(10, "Doc+* / Doc+/: adjust mouse speed");
-        PanelLine(11, "Doc+=: reset mouse speed");
-        PanelLine(13, "FPS counts changed frames. Speed is");
-        PanelLine(14, "guest time / elapsed time.");
-        PanelShow("Up/Down: select  L/R: edit  Esc: back");
+        PanelShow("Left/Right: change    Esc: back");
         int key = PanelKey();
         if (key == P_BACK) return;
         if (key == P_UP || key == P_DOWN) row = (row + (key == P_UP ? 5 : 1)) % 6;
@@ -245,26 +232,27 @@ static void display()
 
 void SettingsMenu()
 {
-    static const char *const items[] = {"CPU & memory", "Display & mouse", "Drives", "Special keys", "Virtual keyboard", "Save configuration", "Resume", "Exit nBOX"};
+    static const char *const items[] = {
+        "CPU & memory", "Display & mouse", "Drives", "Keyboard", "Save configuration", "Exit nBOX"
+    };
+    constexpr int count = sizeof items / sizeof *items;
     int row = 0;
     for (;;) {
-        PanelTitle("nBOX  /  Paused");
-        for (int i = 0; i < 8; ++i) PanelLine(2 * i, items[i], row == i);
-        PanelLine(17, "Doc+K: special keys   Doc+H: HUD");
-        PanelShow("Pad: move  Enter: open  Esc: resume");
+        PanelTitle("nBOX");
+        for (int i = 0; i < count; ++i) PanelLine(1 + 3 * i, items[i], row == i);
+        PanelShow("Enter: select    Esc: resume");
         switch (PanelKey()) {
         case P_BACK: return;
-        case P_UP: row = (row + 7) % 8; break;
-        case P_DOWN: row = (row + 1) % 8; break;
+        case P_UP: row = (row + count - 1) % count; break;
+        case P_DOWN: row = (row + 1) % count; break;
         case P_OK:
             switch (row) {
             case 0: performance(); break;
             case 1: display(); break;
             case 2: DrivesMenu(); break;
-            case 3: case 4: KeysMenu(row == 3); return;
-            case 5: save(); break;
-            case 6: return;
-            case 7:
+            case 3: KeysMenu(false); return;
+            case 4: save(); break;
+            case 5:
                 PanelTitle("Exit nBOX?");
                 PanelLine(2, "Unsaved guest work will be lost.");
                 PanelShow("Enter: exit   Esc: back");
