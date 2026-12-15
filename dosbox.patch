@@ -3429,7 +3429,7 @@ diff -urN '--exclude=.patched' orig/src/shell/shell.cpp dosbox-0.74-3/src/shell/
 -	if (machine == MCH_CGA) WriteOut(MSG_Get("SHELL_STARTUP_CGA"));
 -	if (machine == MCH_HERC) WriteOut(MSG_Get("SHELL_STARTUP_HERC"));
 -	WriteOut(MSG_Get("SHELL_STARTUP_END"));
-+	WriteOut(MSG_Get("SHELL_STARTUP"),VERSION);
++	WriteOut(MSG_Get("SHELL_STARTUP"),NBOX_REVISION,VERSION);
  
  	if (cmd->FindString("/INIT",line,true)) {
  		strcpy(input_line,line.c_str());
@@ -3483,7 +3483,7 @@ diff -urN '--exclude=.patched' orig/src/shell/shell.cpp dosbox-0.74-3/src/shell/
 +	MSG_Add("SHELL_STARTUP",
 +		"\033[44;1m\xC9\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD"
 +		"\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xCD\xBB"
-+		"\xBA \033[32mWelcome to nBOX!\033[37m  DOSBox v%-6s     \xBA"
++		"\xBA \033[32mnBOX\033[37m  \033[33m%-8.8s\033[37m        DOSBox v%-6s \xBA"
 +		"\xBA                                      \xBA"
 +		"\xBA \033[33mINTRO\033[37m: nBOX guide   \033[33mHELP\033[37m: commands   \xBA"
 +		"\xBA \033[33mDoc+Z\033[37m: zoom   Doc+pad arrows: pan    \xBA"

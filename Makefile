@@ -36,6 +36,16 @@ CORE := $(addprefix build/,$(addsuffix .o,$(SRC)))
 OBJECTS := $(CORE) $(addprefix build/,main.o input.o video.o menu.o settings.o drives.o keys.o)
 -include $(OBJECTS:.o=.d)
 
+.PHONY: FORCE
+build/revision.h: FORCE
+	@mkdir -p $(@D)
+	@rev=$$(git rev-parse --short=8 HEAD 2>/dev/null || echo local); \
+	printf '#define NBOX_REVISION "%s"\n' "$$rev" > $@.tmp
+	@if cmp -s $@.tmp $@; then rm $@.tmp; else mv $@.tmp $@; fi
+
+build/shell/shell.o: build/revision.h
+build/shell/shell.o: CXXFLAGS += -include build/revision.h
+
 $(CORE): build/%.o: $(DOSBOX)/.patched Makefile config.h
 	@mkdir -p $(@D)
 	nspire-g++ $(CXXFLAGS) -c $(DOSBOX)/src/$*.cpp -o $@
