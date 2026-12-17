@@ -6,6 +6,7 @@
 #include "core/keypad.h"
 #include "core/lcd.h"
 #include "keymap.h"
+#include <unistd.h>
 
 static int progress;
 static void transfer(int percent, void *)
@@ -20,7 +21,8 @@ void gui_do_stuff(bool wait)
     static int ticks, delay;
     if (++ticks == 5) {
         usblink_queue_new_dir("/Test", nullptr, nullptr);
-        usblink_queue_put_file("input.conf", "/Test/nBOX.conf.tns", nullptr, nullptr);
+        if (access("input.conf", F_OK) == 0)
+            usblink_queue_put_file("input.conf", "/Test/nBOX.conf.tns", nullptr, nullptr);
         usblink_queue_put_file("nBOX.tns", "/Test/nBOX.tns", transfer, nullptr);
     }
     if (ticks > 9000) exit(3);

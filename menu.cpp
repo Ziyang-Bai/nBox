@@ -43,7 +43,7 @@ int PanelKey()
             last = now;
             return key;
         }
-        msleep(8);
+        NBOX_Delay(8);
     }
 }
 

@@ -16,6 +16,8 @@ void AdjustSensitivity(int step);
 void VideoInit();
 void VideoQuit();
 void NBOX_ResumeClock();
+void NBOX_Delay(unsigned ms);
+void WaitForKeyRelease();
 
 enum PanelAction { P_UP = 1, P_DOWN, P_LEFT, P_RIGHT, P_OK, P_BACK, P_TAB, P_DEL };
 void PanelTitle(const char *title, int columns = 37, int rows = 18);

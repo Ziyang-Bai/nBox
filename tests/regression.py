@@ -29,18 +29,22 @@ def prepare(work, source, media):
     shutil.copy(media / 'boot1.bin', work)
 
 
-def run(work, media, speed, keys, **expected):
+def session(work, media, keys):
     shutil.copy(media / 'flash.bin', work)
     for name in ('frames', 'saved.conf'):
         (work / name).unlink(missing_ok=True)
-    startup = '[autoexec]\r\n@echo off\r\necho KEEP\r\n'
-    text = f'# local\r\n[sdl]\r\nsensitivity={speed}\r\n[cpu]\r\ncycles=fixed 2500\r\n' + startup
-    (work / 'input.conf').write_bytes(text.encode())
     # Open the last USB upload; after Ctrl+Esc wait for OS USB service to resume.
     subprocess.run(['headless/firebird-headless', '--boot1', 'boot1.bin', '--flash', 'flash.bin',
                     '--snapshot', 'start.snapshot'], cwd=work, timeout=90, check=True,
                    input=('.E...' + keys + 'Qq....G').encode(), stdout=subprocess.DEVNULL)
-    data = (work / 'saved.conf').read_bytes().decode()
+    return (work / 'saved.conf').read_bytes().decode()
+
+
+def run(work, media, speed, keys, **expected):
+    startup = '[autoexec]\r\n@echo off\r\necho KEEP\r\n'
+    text = f'# local\r\n[sdl]\r\nsensitivity={speed}\r\n[cpu]\r\ncycles=fixed 2500\r\n' + startup
+    (work / 'input.conf').write_bytes(text.encode())
+    data = session(work, media, keys)
     assert data.startswith('# local\r\n') and data.endswith(startup), data
     config = configparser.ConfigParser(allow_no_value=True)
     config.read_string(data)
@@ -53,6 +57,13 @@ def test(work, media):
     # D/d hold/release Doc. Arrows move the pad; E confirms and X goes back.
     menu = 'DMd'
     save = 'EXX'
+    # First launch creates the file. Reopen it and change the saved speed again.
+    (work / 'input.conf').unlink(missing_ok=True)
+    created = session(work, media, 'D+d' + menu + 'vvvv' + save)
+    assert 'sensitivity=125' in created.replace(' ', '')
+    (work / 'input.conf').write_bytes(created.encode())
+    reopened = session(work, media, 'D+d' + menu + 'vvvv' + save)
+    assert 'sensitivity=150' in reopened.replace(' ', '')
     # Increase via Doc, then through Display & mouse. Wrap OSD and follow backwards.
     run(work, media, 990, 'D+d' + menu + 'vE<vvv<v<v>Xvvv' + save,
         sdl_sensitivity=1000, sdl_osd=2, sdl_follow=3, sdl_margin=3, cpu_cycles='fixed 2500')

@@ -19,6 +19,18 @@ void GFX_ShowMsg(const char *format, ...)
     fputc('\n', stderr);
 }
 
+// Ndless msleep and idle wait for a timer interrupt that can stay masked on CX II.
+void NBOX_Delay(unsigned ms)
+{
+    const Uint32 start = SDL_GetTicks();
+    while (SDL_GetTicks() - start < ms) {}
+}
+
+void WaitForKeyRelease()
+{
+    while (any_key_pressed()) NBOX_Delay(1);
+}
+
 static void run_dosbox(const char *name)
 {
     CommandLine command(name, "");
@@ -58,14 +70,16 @@ static void run_dosbox(const char *name)
         PanelTitle("nBOX", 24, 0);
         PanelShow("Esc: Start with defaults");
         const Uint32 start = SDL_GetTicks();
-        while (!isKeyPressed(KEY_NSPIRE_ESC) && SDL_GetTicks() - start < 500)
-            msleep(10);
-        if (isKeyPressed(KEY_NSPIRE_ESC)) {
-            LOG_MSG("Safe start: using nBOX defaults");
-            wait_no_key_pressed();
-        } else if (S_ISDIR(info.st_mode) || !config.ParseConfigFile(configPath)) {
-            E_Exit("Cannot read %s", configPath);
+        bool defaults = false;
+        while (SDL_GetTicks() - start < 500) {
+            if (isKeyPressed(KEY_NSPIRE_ESC)) {
+                defaults = true;
+                WaitForKeyRelease();
+                break;
+            }
         }
+        if (!defaults && (S_ISDIR(info.st_mode) || !config.ParseConfigFile(configPath)))
+            E_Exit("Cannot read %s", configPath);
     } else {
         if (errno != ENOENT)
             E_Exit("Cannot access %s", configPath);
@@ -101,12 +115,12 @@ int main(int argc, char **argv)
         error = "Not enough free memory. Hold Esc when opening nBOX to use defaults.";
     }
     // The document browser can reopen the selected file on a held Enter.
-    wait_no_key_pressed();
+    WaitForKeyRelease();
     VideoQuit();
     SDL_Quit();
     if (error) {
         show_msgbox("nBOX", error);
-        wait_no_key_pressed();
+        WaitForKeyRelease();
     }
     return error ? 1 : 0;
 }

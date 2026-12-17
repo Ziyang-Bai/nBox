@@ -206,11 +206,11 @@ void GFX_Events(void)
         for (int i = KBD_1; i < KBD_LAST; ++i) update_key(KBD_KEYS(i), false, 0);
         mouse_button(0, false);
         mouse_button(1, false);
-        wait_no_key_pressed();
+        WaitForKeyRelease();
         PanelBegin();
         if (keys[KBD_leftalt]) SettingsMenu();
         else KeysMenu(true);
-        wait_no_key_pressed();
+        WaitForKeyRelease();
         VideoResume();
         return;
     }
