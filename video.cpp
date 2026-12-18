@@ -258,20 +258,19 @@ void SetupTitle(const char *const *tabs, int count, int active)
         drawText(x + 8, 24, tabs[i], i == active ? blue : white, i == active ? gray : blue);
         x += width + 24;
     }
-    for (int y : {40, 166, 201})
+    for (int y : {40, 201})
         std::fill_n(screen + y * SCREEN_WIDTH + 12, 296, blue);
     for (int y = 40; y <= 201; ++y) {
         screen[y * SCREEN_WIDTH + 12] = blue;
         screen[y * SCREEN_WIDTH + 307] = blue;
     }
-    drawText(28, 162, " Item Help ", blue, gray);
     drawText(16, 212, "\x1b\x1a Page      \x18\x19 Select    +/- Change", white, blue);
     drawText(16, 226, "Enter Open   Doc+0 Save   Esc Resume", white, blue);
 }
 
 void SetupItem(int row, const char *name, const char *value, bool selected)
 {
-    const int y = 48 + row * 15;
+    const int y = 47 + row * 20;
     if (selected)
         for (int j = y - 2; j < y + 10; ++j)
             std::fill_n(screen + j * SCREEN_WIDTH + 20, 280, blue);
@@ -284,9 +283,8 @@ void SetupItem(int row, const char *name, const char *value, bool selected)
     }
 }
 
-void SetupShow(const char *help)
+void SetupShow()
 {
-    drawText(24, 178, help, 0, gray);
     lcd_blit(screen, SCR_320x240_565);
 }
 

@@ -164,43 +164,41 @@ void SettingsMenu()
     for (;;) {
         int &row = cursor[page];
         int count = 0;
-        const char *help = nullptr;
-        auto item = [&](const char *name, const char *hint, const char *value) {
-            if (count == row) help = hint;
+        auto item = [&](const char *name, const char *value = nullptr) {
             SetupItem(count, name, value, count == row);
             ++count;
         };
         SetupTitle(tabs, Pages, page);
         switch (page) {
         case Main:
-            item("Cycle mode", "Fixed, automatic or maximum CPU.", modes[mode]);
-            item("Cycles / ms", "Adjusting selects fixed mode.", number(CPU_CycleMax).c_str());
-            item("CPU core *", "CPU engine. Save and restart.", option("cpu.core").c_str());
-            item("Memory *", "DOS RAM. Save and restart.", (option("dosbox.memsize") + " MiB").c_str());
-            item("Video card *", "Adapter type. Save and restart.", option("dosbox.machine").c_str());
-            item("XMS *", "Extended memory. Save and restart.", option(memory[0]).c_str());
-            item("EMS *", "Expanded memory. Save and restart.", option(memory[1]).c_str());
-            item("UMB *", "Upper memory. Save and restart.", option(memory[2]).c_str());
+            item("Cycle mode", modes[mode]);
+            item("Cycles / ms", number(CPU_CycleMax).c_str());
+            item("CPU core *", option("cpu.core").c_str());
+            item("Memory *", (option("dosbox.memsize") + " MiB").c_str());
+            item("Video card *", option("dosbox.machine").c_str());
+            item("XMS *", option(memory[0]).c_str());
+            item("EMS *", option(memory[1]).c_str());
+            item("UMB *", option(memory[2]).c_str());
             break;
         case Display:
-            item("OSD", "Show speed and system status.", osd[osdMode]);
-            item("Frameskip", "Skip frames to reduce CPU load.", number(render.frameskip.max).c_str());
-            item("View", "Full screen or magnified area.", VideoZoomed() ? "Zoom" : "Overview");
-            item("Zoom follow", "Track the pointer or text cursor.", follow[followMode]);
-            item("Side margin", "Inset the image on both sides.", (number(margin) + " px").c_str());
-            item("Mouse speed", "Touchpad pointer sensitivity.", (number(sensitivity) + "%").c_str());
+            item("OSD", osd[osdMode]);
+            item("Frameskip", number(render.frameskip.max).c_str());
+            item("View", VideoZoomed() ? "Zoom" : "Overview");
+            item("Zoom follow", follow[followMode]);
+            item("Side margin", (number(margin) + " px").c_str());
+            item("Mouse speed", (number(sensitivity) + "%").c_str());
             break;
         case Tools:
-            item("\x10 Drives", "Mount, swap or remove a disk.", nullptr);
-            item("\x10 Keyboard", "Send keys and key combinations.", nullptr);
+            item("\x10 Drives");
+            item("\x10 Keyboard");
             break;
         case Exit:
-            item("Save Settings", "Write settings to nBOX.conf.tns.", nullptr);
-            item("Resume DOS", "Continue the current session.", nullptr);
-            item("Exit nBOX", "Quit to the document browser.", nullptr);
+            item("Save Settings");
+            item("Resume DOS");
+            item("Exit nBOX");
             break;
         }
-        SetupShow(help);
+        SetupShow();
         const int key = PanelKey();
         switch (key) {
         case P_BACK: return;
