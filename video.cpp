@@ -207,18 +207,32 @@ void PanelTitle(const char *title, int columns, int rows)
     } else {
         panelRule(panelY, panelX - 6);
     }
-    drawText((SCREEN_WIDTH - 8 * (int)strlen(title)) / 2, panelY - 14, title, yellow, blue);
+    drawText((SCREEN_WIDTH - 8 * (int)strlen(title)) / 2, panelY - 14, title, white, blue);
+}
+
+void PanelKeycap(int row, int column, const char *text, bool selected)
+{
+    const int x = panelX + column * 8;
+    const int y = panelY + row * rowHeight + (rowHeight - 8) / 2;
+    if (selected) {
+        const int pad = rowHeight == 11 ? 1 : 3;
+        const int width = strlen(text) * 8 + 6;
+        for (int j = y - pad; j < y + 8 + pad; ++j)
+            std::fill_n(screen + j * SCREEN_WIDTH + x - 3, width, red);
+    }
+    drawText(x, y, text, selected ? white : yellow, selected ? red : blue);
 }
 
 void PanelLine(int row, const char *text, bool selected)
 {
-    const int y = panelY + row * rowHeight + (rowHeight - 8) / 2;
-    if (selected) {
-        const int pad = rowHeight == 11 ? 1 : 3;
-        for (int j = y - pad; j < y + 8 + pad; ++j)
-            std::fill_n(screen + j * SCREEN_WIDTH + panelX - 3, SCREEN_WIDTH - 2 * panelX + 6, red);
-    }
-    drawText(panelX, y, text, selected ? yellow : white, selected ? red : blue);
+    PanelKeycap(row, 0, text, selected);
+}
+
+void PanelDivider(int row, const char *title)
+{
+    const int y = panelY + row * rowHeight + rowHeight / 2;
+    panelRule(y, panelX - 6);
+    drawText((SCREEN_WIDTH - 8 * (int)strlen(title)) / 2, y - 4, title, white, blue);
 }
 
 void PanelShow(const char *footer)

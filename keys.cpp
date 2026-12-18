@@ -49,6 +49,12 @@ static const KeyRow typingKeys[] = {
      {"Tab", KBD_tab}, {"Esc", KBD_esc}}
 };
 
+static const KeyRow punctuation = {
+    {"[", KBD_leftbracket, '{'}, {"]", KBD_rightbracket, '}'}, {";", KBD_semicolon, ':'},
+    {"'", KBD_quote, '"'}, {"\\", KBD_backslash, '|'}, {",", KBD_comma, '<'},
+    {".", KBD_period, '>'}, {"/", KBD_slash, '?'}, {"`", KBD_grave, '~'}
+};
+
 static const KeyRow commonKeys[] = {
     modifiers,
     {{"Left", KBD_left}, {"Up", KBD_up}, {"Down", KBD_down}, {"Right", KBD_right},
@@ -105,25 +111,18 @@ void KeysTick(Bit32u now)
 
 static void drawRow(int row, const KeyRow &keys, int selected, unsigned mods)
 {
-    char line[38];
-    memset(line, ' ', 37);
-    line[37] = 0;
     int space = 37;
     for (const Key &key : keys) space -= strlen(key.name);
     int i = 0, used = 0;
     for (const Key &key : keys) {
         const int pos = used + space * (i + 1) / (keys.size() + 1);
         const int len = strlen(key.name);
-        if (key.shifted && (mods & (Shift | RShift))) line[pos] = key.shifted;
-        else memcpy(line + pos, key.name, len);
-        if (i == selected) {
-            line[pos - 1] = '[';
-            line[pos + len] = ']';
-        }
+        const char shifted[] = {key.shifted, 0};
+        const char *label = key.shifted && (mods & (Shift | RShift)) ? shifted : key.name;
+        PanelKeycap(row, pos, label, i == selected);
         used += len;
         ++i;
     }
-    PanelLine(row, line, selected >= 0);
 }
 
 static void preview(int start)
@@ -155,7 +154,7 @@ static void preview(int start)
     }
     char status[38];
     snprintf(status, sizeof(status), "%3d: %s", count - start, count == start ? "(empty)" : line + pos);
-    PanelLine(14, status);
+    PanelLine(16, status);
 }
 
 void KeysMenu(bool special)
@@ -165,54 +164,54 @@ void KeysMenu(bool special)
     unsigned mods = 0;
     int row = 0, col = 0;
     for (;;) {
-        PanelTitle(special ? "Special keys" : "Virtual keyboard");
+        PanelTitle(special ? "nBOX - SPECIAL KEYS" : "nBOX - KEYBOARD");
         const KeyRow *page = special ? specialKeys : typingKeys;
-        const Key *key = 0;
-        int width = 0;
-        for (int r = 0; r < 12; ++r) {
-            const KeyRow &keys = r < 5 ? page[r] : r == 11 ? actions[special] : commonKeys[r - 5];
-            if (row == r) {
-                width = keys.size();
-                if (col >= width) col = width - 1;
-                key = keys.begin() + col;
-            }
-            drawRow(r < 8 ? r : r + 1, keys, row == r ? col : -1, mods);
-        }
-        PanelLine(8, "           Numeric keypad");
+        const KeyRow *rows[] = {
+            &typingKeys[0], &punctuation, &page[0], &page[1], &page[2], &page[3], &page[4],
+            &commonKeys[0], &commonKeys[1], &commonKeys[2], &commonKeys[3], &commonKeys[4],
+            &commonKeys[5], &actions[special]
+        };
+        constexpr int last = sizeof rows / sizeof *rows - 1;
+        const int width = rows[row]->size();
+        if (col >= width) col = width - 1;
+        const Key *key = rows[row]->begin() + col;
+        const unsigned shifted = mods & RShift ? mods : mods | Shift;
+        for (int r = 0; r <= last; ++r)
+            drawRow(r + (r >= 10), *rows[r], row == r ? col : -1, r < 2 ? shifted : mods);
+        PanelDivider(10, " Numeric Keypad ");
         char locked[38] = "On:";
         for (unsigned i = 0; i < modifiers.size(); ++i) {
             if (!(mods & (1u << i))) continue;
             strcat(locked, " ");
             strcat(locked, modifiers.begin()[i].name);
         }
-        PanelLine(13, mods ? locked : "On: no modifiers");
+        PanelLine(15, mods ? locked : "On: -");
         preview(start);
-        PanelLine(15, "Pad: move   Enter: add/toggle");
-        PanelLine(16, "Ctrl/Alt/Shift stay on until toggled");
-        PanelLine(17, "Del: undo   Tap mods: add mods alone");
-        PanelShow("Tab: send and exit    Esc: cancel");
+        PanelLine(17, "Enter: Add   Del: Undo   Tab: Send");
+        PanelShow("Arrows: Select       Esc: Cancel");
         switch (PanelKey()) {
-        case P_UP: row = (row + 11) % 12; break;
-        case P_DOWN: row = (row + 1) % 12; break;
+        case P_UP: row = row ? row - 1 : last; break;
+        case P_DOWN: row = row == last ? 0 : row + 1; break;
         case P_LEFT: col = (col + width - 1) % width; break;
         case P_RIGHT: col = (col + 1) % width; break;
         case P_DEL: if (count > start) --count; break;
         case P_BACK: count = start; return;
         case P_TAB: return;
         case P_OK:
-            if (row == 5) {
+            if (row == 7) {
                 mods ^= 1u << col;
-            } else if (row == 11 && col == 0) {
+            } else if (row == last && col == 0) {
                 special = !special;
                 row = 0;
-            } else if (row == 11 && col == 2) {
+            } else if (row == last && col == 2) {
                 return;
             } else if (!key->code && !mods) {
                 PanelMessage("Select Ctrl, Alt or Shift first.");
             } else if (count == capacity) {
                 PanelMessage("Key queue full. Press Tab to send, then reopen the keyboard.");
             } else {
-                queue[(first + count) % capacity] = {key, key->mods ? key->mods : mods};
+                const unsigned selectedMods = row < 2 ? shifted : mods;
+                queue[(first + count) % capacity] = {key, key->mods ? key->mods : selectedMods};
                 ++count;
             }
             break;

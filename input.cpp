@@ -58,7 +58,7 @@ struct Button {
     const t_key &source;
     KBD_KEYS normal, doc;
     bool shifted;
-    KBD_KEYS held;
+    KBD_KEYS withShift, held;
     bool local;
 };
 
@@ -94,7 +94,7 @@ static Button buttons[] = {
     {KEY_NSPIRE_LP, KBD_9, KBD_leftbracket, true},
     {KEY_NSPIRE_RP, KBD_0, KBD_rightbracket, true},
     {KEY_NSPIRE_TRIG, KBD_semicolon, KBD_NONE, true},
-    {KEY_NSPIRE_QUESEXCL, KBD_slash, KBD_NONE, true},
+    {KEY_NSPIRE_QUESEXCL, KBD_slash, KBD_NONE, true, KBD_1},
     {KEY_NSPIRE_EXP, KBD_6, KBD_NONE, true}
 };
 
@@ -225,10 +225,12 @@ void GFX_Events(void)
         if (!b.held) {
             b.local = doc && !b.doc && !b.shifted && shortcut(b.normal);
             if (b.local) continue;
-            b.held = doc && b.doc ? b.doc : b.normal;
+            if (doc && b.doc) b.held = b.doc;
+            else if (b.withShift && keys[KBD_leftshift]) b.held = b.withShift;
+            else b.held = b.normal;
         }
         keys[b.held] = true;
-        if (b.shifted && b.held == b.normal) keys[KBD_rightshift] = true;
+        if (b.shifted && b.held != b.doc) keys[KBD_rightshift] = true;
     }
 
     update_mouse(doc, keys, now);

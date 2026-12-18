@@ -28,9 +28,10 @@ void gui_do_stuff(bool wait)
     if (ticks > 9000) exit(3);
     if (progress != 100 || delay-- > 0) return;
 
-    static const char *keys = "EMHZ+-=X";
+    static const char *keys = "EMHZ+-=XKT?1";
     static const int codes[] = {keymap::enter, keymap::menu, keymap::ah, keymap::az,
-                                keymap::mult, keymap::div, keymap::equ, keymap::esc};
+                                keymap::mult, keymap::div, keymap::equ, keymap::esc,
+                                keymap::ak, keymap::tab, keymap::punct, keymap::n1};
     static bool release;
     static int code;
     if (release) {
@@ -45,6 +46,7 @@ void gui_do_stuff(bool wait)
     if (key == EOF) exiting = true;
     else if (key == '.') delay = 109;
     else if (key == 'D' || key == 'd') keypad_set_key(keymap::doc / 11, keymap::doc % 11, key == 'D');
+    else if (key == 'S' || key == 's') keypad_set_key(keymap::shift / 11, keymap::shift % 11, key == 'S');
     else if (key == 'Q' || key == 'q') {
         keypad_set_key(keymap::ctrl / 11, keymap::ctrl % 11, key == 'Q');
         keypad_set_key(keymap::esc / 11, keymap::esc % 11, key == 'Q');

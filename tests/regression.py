@@ -71,6 +71,20 @@ def test(work, media):
         sdl_sensitivity=1, cpu_cycles='auto', cpu_core='dynamic', dosbox_machine='hercules')
     run(work, media, 100, 'D+=dDHd' + menu + 'E<Xvvvv' + save,
         sdl_sensitivity=100, sdl_osd=1, cpu_cycles='max')
+    # Compare the DOS prompt's glyphs for Shift+1, Shift+?! and the virtual !.
+    (work / 'input.conf').write_text('[sdl]\nmargin=0\n[autoexec]\n@cls\n')
+    session(work, media, 'S1?sDKd#ET..?..#')
+    frames = (work / 'frames').read_bytes()
+    panel, prompt = frames[:153600], frames[153600:]
+    red = [i // 2 % 320 for i in range(0, len(panel), 2) if panel[i:i+2] == b'\x00\xa8']
+    assert red and max(red) - min(red) < 16
+
+    def glyph(column):
+        x = column * 8 * 2
+        return b''.join(prompt[i+x:i+x+16] for i in range(0, len(prompt), 640))
+
+    assert any(glyph(4)) and any(glyph(7))
+    assert glyph(4) == glyph(5) == glyph(6) != glyph(7)
     # Change the side margin while zoomed. The left source column stays anchored.
     run(work, media, 100, 'DZd..#' + menu + 'Ev>XvEvvvv>>>>>>>>v<Xvvv' + save + '..#',
         cpu_cycles='fixed 2600', sdl_sensitivity=75, sdl_margin=12)
