@@ -108,11 +108,11 @@ static void run_dosbox(const char *name)
     config.GetSection("speaker")->HandleInputline("disney=false");
     config.GetSection("joystick")->HandleInputline("joysticktype=none");
     config.GetSection("dos")->HandleInputline("keyboardlayout=none");
+    CaptureSetupDefaults();
 
     struct stat info;
     if (stat(configPath, &info) == 0) {
-        PanelTitle("nBOX", 24, 0);
-        PanelShow("Esc: Start with defaults");
+        PanelDialog("nBOX", "Esc: Start with defaults");
         const Uint32 start = SDL_GetTicks();
         bool defaults = false;
         while (SDL_GetTicks() - start < 500) {

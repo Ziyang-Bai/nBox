@@ -56,10 +56,10 @@ def run(work, media, speed, keys, **expected):
 def test(work, media):
     # D/d hold/release Doc. Arrows move the pad; E confirms and X goes back.
     menu = 'DMd'
-    save = 'D0dXX'
+    save = 'D0dE'
     # First launch creates the file. Reopen it and change the saved speed again.
     (work / 'input.conf').unlink(missing_ok=True)
-    created = session(work, media, 'D*d' + menu + '<EXX')
+    created = session(work, media, 'D*d' + menu + '<EE')
     assert 'sensitivity=125' in created.replace(' ', '')
     (work / 'input.conf').write_bytes(created.encode())
     reopened = session(work, media, 'D*d' + menu + save)
@@ -71,6 +71,14 @@ def test(work, media):
         sdl_sensitivity=1, cpu_cycles='auto', cpu_core='dynamic', dosbox_machine='hercules')
     run(work, media, 100, 'D*=dDHd' + menu + '-' + save,
         sdl_sensitivity=100, sdl_osd=1, cpu_cycles='max')
+    # Escape can cancel the discard prompt or abandon both live and restart-only edits.
+    run(work, media, 100, menu + 'v+v+XE' + menu + save, cpu_cycles='fixed 2500')
+    run(work, media, 100, menu + 'v+XX' + save, cpu_cycles='fixed 2600')
+    run(work, media, 100, menu + '>^+<<vEE' + menu + save, sdl_sensitivity=100)
+    run(work, media, 150, menu + '<vvEE' + save,
+        cpu_cycles='fixed 1000', cpu_core='normal', sdl_sensitivity=100, dosbox_memsize=2)
+    run(work, media, 100, menu + '>>E+vvv+XvEv+XvvvEvvvv+X' + save,
+        cpu_cputype='386', render_aspect='true', mixer_rate=48000, serial_serial1='disabled')
     # Compare the DOS prompt's glyphs for Shift+1, Shift+?! and the virtual !.
     (work / 'input.conf').write_text('[sdl]\nmargin=0\n[autoexec]\n@cls\n')
     session(work, media, 'S1?sP#ET..?DKdET..#')

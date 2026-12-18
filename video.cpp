@@ -179,35 +179,44 @@ void PanelBegin()
 }
 
 static constexpr Bit16u blue = 0x0015, white = 0xffff, yellow = 0xffe0, red = 0xa800;
-static int panelX, panelY, rowHeight;
+static constexpr Bit16u gray = 0xc618;
+static constexpr int panelX = 12, panelY = 5, rowHeight = 11;
 
-static void panelRule(int y, int x)
+static void panelRule(int y, int x, Bit16u color)
 {
-    std::fill_n(screen + y * SCREEN_WIDTH + x, SCREEN_WIDTH - 2 * x, white);
+    std::fill_n(screen + y * SCREEN_WIDTH + x, SCREEN_WIDTH - 2 * x, color);
 }
 
-void PanelTitle(const char *title, int columns, int rows)
+void PanelPage()
 {
-    rowHeight = rows <= 9 ? 18 : 11;
-    panelX = (SCREEN_WIDTH - 8 * columns) / 2;
-    panelY = (SCREEN_HEIGHT - rowHeight * rows) / 2;
+    std::fill_n(screen, 208 * SCREEN_WIDTH, gray);
+    std::fill(screen + 208 * SCREEN_WIDTH, screen + SCREEN_WIDTH * SCREEN_HEIGHT, blue);
+}
+
+void PanelFooter(const char *first, const char *second)
+{
+    drawText(16, 212, first, white, blue);
+    drawText(16, 226, second, white, blue);
+    lcd_blit(screen, SCR_320x240_565);
+}
+
+void PanelDialog(const char *title, const char *footer)
+{
+    const int top = SCREEN_HEIGHT / 2 - 19;
     std::fill_n(screen, SCREEN_WIDTH * SCREEN_HEIGHT, blue);
     for (int inset : {0, 2}) {
-        const int x = panelX - 8 + inset, y = panelY - 20 + inset;
-        panelRule(y, x);
-        panelRule(SCREEN_HEIGHT - y - 1, x);
+        const int x = 40 + inset, y = top + inset;
+        panelRule(y, x, white);
+        panelRule(SCREEN_HEIGHT - y - 1, x, white);
         for (int j = y; j < SCREEN_HEIGHT - y; ++j) {
             Bit16u *line = screen + j * SCREEN_WIDTH;
             line[x] = line[SCREEN_WIDTH - x - 1] = white;
         }
     }
-    if (rows) {
-        panelRule(panelY - 2, panelX - 6);
-        panelRule(SCREEN_HEIGHT - panelY + 1, panelX - 6);
-    } else {
-        panelRule(panelY, panelX - 6);
-    }
-    drawText((SCREEN_WIDTH - 8 * (int)strlen(title)) / 2, panelY - 14, title, white, blue);
+    drawText((SCREEN_WIDTH - 8 * (int)strlen(title)) / 2, top + 6, title, white, blue);
+    panelRule(top + 18, 42, white);
+    drawText((SCREEN_WIDTH - 8 * (int)strlen(footer)) / 2, SCREEN_HEIGHT - top - 14, footer, 0x07ff, blue);
+    lcd_blit(screen, SCR_320x240_565);
 }
 
 void PanelKeycap(int row, int column, const char *text, bool selected)
@@ -215,12 +224,11 @@ void PanelKeycap(int row, int column, const char *text, bool selected)
     const int x = panelX + column * 8;
     const int y = panelY + row * rowHeight + (rowHeight - 8) / 2;
     if (selected) {
-        const int pad = rowHeight == 11 ? 1 : 3;
         const int width = strlen(text) * 8 + 6;
-        for (int j = y - pad; j < y + 8 + pad; ++j)
+        for (int j = y - 1; j < y + 9; ++j)
             std::fill_n(screen + j * SCREEN_WIDTH + x - 3, width, red);
     }
-    drawText(x, y, text, selected ? white : yellow, selected ? red : blue);
+    drawText(x, y, text, selected ? white : 0, selected ? red : gray);
 }
 
 void PanelLine(int row, const char *text, bool selected)
@@ -230,62 +238,46 @@ void PanelLine(int row, const char *text, bool selected)
 
 void PanelDivider(int row, const char *title)
 {
-    const int y = panelY + row * rowHeight + rowHeight / 2;
-    panelRule(y, panelX - 6);
-    drawText((SCREEN_WIDTH - 8 * (int)strlen(title)) / 2, y - 4, title, white, blue);
+    const int y = panelY + row * rowHeight + (title ? rowHeight / 2 : -1);
+    panelRule(y, panelX, blue);
+    if (title)
+        drawText((SCREEN_WIDTH - 8 * (int)strlen(title)) / 2, y - 4, title, blue, gray);
 }
 
-void PanelShow(const char *footer)
+void SetupTabs(const char *const *tabs, int count, int active)
 {
-    drawText((SCREEN_WIDTH - 8 * (int)strlen(footer)) / 2, SCREEN_HEIGHT - panelY + 6, footer, 0x07ff, blue);
-    lcd_blit(screen, SCR_320x240_565);
-}
-
-static constexpr Bit16u gray = 0xc618;
-
-void SetupTitle(const char *const *tabs, int count, int active)
-{
-    std::fill_n(screen, SCREEN_WIDTH * SCREEN_HEIGHT, blue);
-    std::fill_n(screen + 34 * SCREEN_WIDTH, 174 * SCREEN_WIDTH, gray);
-    drawText(88, 6, "nBOX Setup Utility", white, blue);
-    int x = 36;
+    PanelPage();
+    std::fill_n(screen, 20 * SCREEN_WIDTH, blue);
+    int x = 14;
     for (int i = 0; i < count; ++i) {
         const int width = 8 * strlen(tabs[i]);
         if (i == active) {
-            for (int y = 20; y < 34; ++y)
+            for (int y = 5; y < 20; ++y)
                 std::fill_n(screen + y * SCREEN_WIDTH + x, width + 16, gray);
         }
-        drawText(x + 8, 24, tabs[i], i == active ? blue : white, i == active ? gray : blue);
-        x += width + 24;
+        drawText(x + 8, 9, tabs[i], i == active ? blue : white, i == active ? gray : blue);
+        x += width + 20;
     }
-    for (int y : {40, 201})
-        std::fill_n(screen + y * SCREEN_WIDTH + 12, 296, blue);
-    for (int y = 40; y <= 201; ++y) {
+    for (int y : {26, 201}) panelRule(y, panelX, blue);
+    for (int y = 26; y <= 201; ++y) {
         screen[y * SCREEN_WIDTH + 12] = blue;
         screen[y * SCREEN_WIDTH + 307] = blue;
     }
-    drawText(16, 212, "\x1b\x1a Page      \x18\x19 Select    +/- Change", white, blue);
-    drawText(16, 226, "Enter Open   Doc+0 Save   Esc Resume", white, blue);
 }
 
 void SetupItem(int row, const char *name, const char *value, bool selected)
 {
-    const int y = 47 + row * 20;
+    const int y = 33 + row * 22;
     if (selected)
         for (int j = y - 2; j < y + 10; ++j)
             std::fill_n(screen + j * SCREEN_WIDTH + 20, 280, blue);
     const Bit16u paper = selected ? blue : gray;
     drawText(28, y, name, selected ? white : 0, paper);
     if (value) {
-        char text[20];
-        snprintf(text, sizeof text, "[%s]", value);
+        char text[19];
+        snprintf(text, sizeof text, "[%.15s]", value);
         drawText(156, y, text, selected ? yellow : blue, paper);
     }
-}
-
-void SetupShow()
-{
-    lcd_blit(screen, SCR_320x240_565);
 }
 
 void DiskActivity(bool write)

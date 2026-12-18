@@ -56,19 +56,30 @@ static bool confirm(int drive, const std::string &path, Medium type, bool &readO
 {
     char line[38];
     for (;;) {
-        snprintf(line, sizeof(line), "%c:  Mount %s", 'A' + drive, names[type]);
-        PanelTitle(line);
+        PanelPage();
+        snprintf(line, sizeof(line), "%c:  %s", 'A' + drive, names[type]);
+        PanelLine(0, line);
+        PanelDivider(1);
         for (size_t i = 0; i < path.size(); i += 37) {
             snprintf(line, sizeof(line), "%.37s", path.c_str() + i);
-            PanelLine(i / 37, line);
+            PanelLine(1 + i / 37, line);
         }
-        PanelLine(14, readOnly ? "Access: Read only" : "Access: Read / write", type != CD);
-        if (!readOnly) PanelLine(16, "DOS can modify the original files.");
-        PanelShow(type == CD ? "Enter: Mount    Esc: Cancel" : "Tab: Access  Enter: Mount  Esc: Back");
+        const int access = 2 + (path.size() + 36) / 37;
+        PanelDivider(access - 1);
+        PanelLine(access, "Access");
+        if (type == CD) {
+            PanelKeycap(access, 15, "[Read only]", false);
+        } else {
+            PanelKeycap(access, 12, readOnly ? "\x11  Read only   \x10" : "\x11 Read / write \x10", true);
+        }
+        if (!readOnly) PanelLine(access + 1, "DOS can modify the original files.");
+        PanelFooter(type == CD ? "" : "\x1b\x1a or +/- Change access",
+                    "Enter Mount               Esc Cancel");
         int key = PanelKey();
         if (key == P_BACK) return false;
         if (key == P_OK) return true;
-        if (type != CD && (key == P_TAB || key == P_LEFT || key == P_RIGHT)) readOnly = !readOnly;
+        if (type != CD && (key == P_TAB || key == P_LEFT || key == P_RIGHT ||
+                           key == P_PLUS || key == P_MINUS)) readOnly = !readOnly;
     }
 }
 
@@ -152,8 +163,7 @@ static const char *mount(int drive, const std::string &path, Medium type, bool r
 static void browse(int drive)
 {
     static std::string dir = start_directory();
-    char title[38], line[38];
-    snprintf(title, sizeof(title), "%c:  Select folder or disk", 'A' + drive);
+    char line[38];
     for (;;) {
         std::unique_ptr<dir_information, decltype(&close_directory)> handle(open_directory(dir.c_str()), close_directory);
         if (!handle) {
@@ -184,8 +194,10 @@ static void browse(int drive)
         });
         int pos = 0;
         for (;;) {
-            PanelTitle(title);
-            PanelLine(0, tail(dir.c_str(), 37));
+            PanelPage();
+            snprintf(line, sizeof(line), "%c: %s", 'A' + drive, tail(dir.c_str(), 34));
+            PanelLine(0, line);
+            PanelDivider(1);
             int top = pos / rows * rows;
             for (int i = top; i < top + rows && i < (int)entries.size(); ++i) {
                 const Entry &e = entries[i];
@@ -193,7 +205,7 @@ static void browse(int drive)
                 snprintf(line, sizeof(line), "%s%.35s", i < (int)first ? "" : prefix, e.name.c_str());
                 PanelLine(2 + i - top, line, i == pos);
             }
-            PanelShow("Left/Right: Page  Enter: Open  Esc");
+            PanelFooter("\x1b\x1a Page      \x18\x19 Select", "Enter Open                  Esc Back");
             int key = PanelKey();
             if (key == P_BACK) return;
             if (key != P_OK) {
@@ -247,7 +259,7 @@ static void manage()
     if (drive >= count) drive = 0;
     char line[38];
     for (;;) {
-        PanelTitle(DriveManager::booted ? "BIOS floppies" : "Drives");
+        PanelPage();
         int top = drive / rows * rows;
         for (int i = top; i < std::min(top + rows, count); ++i) {
             DOS_Drive *disk = DriveManager::booted ? nullptr : Drives[i];
@@ -259,8 +271,8 @@ static void manage()
             else snprintf(line, sizeof(line), "%c: --", 'A' + i);
             PanelLine(i - top, line, i == drive);
         }
-        PanelLine(16, "Enter: Mount / swap    Del: Unmount");
-        PanelShow("Left/Right: Page    Esc: Back");
+        PanelFooter("\x1b\x1a Page      \x18\x19 Select      Esc Back",
+                    "Enter Mount / Swap      Del Unmount");
         int key = PanelKey();
         if (key == P_BACK) return;
         if (key != P_OK && key != P_DEL) {
@@ -293,8 +305,7 @@ static void manage()
         if (key == P_OK) browse(drive);
         else if (DriveManager::booted ? imageDiskList[drive] != nullptr : disk != nullptr) {
             snprintf(line, sizeof(line), "Unmount %c:?", 'A' + drive);
-            PanelTitle(line, 24, 0);
-            PanelShow("Enter:Unmount  Esc:Back");
+            PanelDialog(line, "Enter:Unmount  Esc:Back");
             if (PanelKey() == P_OK) {
                 const char *error = mount(drive, "", Other, true);
                 if (error) PanelMessage(error);

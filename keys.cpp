@@ -154,7 +154,7 @@ static void preview(int start)
     }
     char status[38];
     snprintf(status, sizeof(status), "%3d: %s", count - start, count == start ? "(empty)" : line + pos);
-    PanelLine(16, status);
+    PanelLine(17, status);
 }
 
 void KeysMenu(bool special)
@@ -164,7 +164,7 @@ void KeysMenu(bool special)
     unsigned mods = 0;
     int row = 0, col = 0;
     for (;;) {
-        PanelTitle(special ? "nBOX - SPECIAL KEYS" : "nBOX - KEYBOARD");
+        PanelPage();
         const KeyRow *page = special ? specialKeys : typingKeys;
         const KeyRow *rows[] = {
             &typingKeys[0], &punctuation, &page[0], &page[1], &page[2], &page[3], &page[4],
@@ -176,19 +176,24 @@ void KeysMenu(bool special)
         if (col >= width) col = width - 1;
         const Key *key = rows[row]->begin() + col;
         const unsigned shifted = mods & RShift ? mods : mods | Shift;
-        for (int r = 0; r <= last; ++r)
+        for (int r = 0; r < last; ++r)
             drawRow(r + (r >= 10), *rows[r], row == r ? col : -1, r < 2 ? shifted : mods);
+        PanelDivider(2);
+        PanelDivider(7);
         PanelDivider(10, " Numeric Keypad ");
-        char locked[38] = "On:";
+        PanelDivider(14, " Actions ");
+        drawRow(15, *rows[last], row == last ? col : -1, mods);
+        PanelDivider(16);
+        char locked[38] = "Mod:";
         for (unsigned i = 0; i < modifiers.size(); ++i) {
             if (!(mods & (1u << i))) continue;
             strcat(locked, " ");
             strcat(locked, modifiers.begin()[i].name);
         }
-        PanelLine(15, mods ? locked : "On: -");
+        PanelLine(16, mods ? locked : "Mod: -");
         preview(start);
-        PanelLine(17, "Enter: Add   Del: Undo   Tab: Send");
-        PanelShow("Arrows: Select       Esc: Cancel");
+        PanelFooter("Arrows Select    Enter Add / Toggle",
+                    "Del Undo      Tab Send    Esc Cancel");
         switch (PanelKey()) {
         case P_UP: row = row ? row - 1 : last; break;
         case P_DOWN: row = row == last ? 0 : row + 1; break;

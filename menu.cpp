@@ -52,7 +52,7 @@ int PanelKey()
 
 void PanelMessage(const char *text)
 {
-    PanelTitle("nBOX");
+    PanelPage();
     for (int row = 1; row < 18 && *text; ++row) {
         char line[38];
         size_t n = strcspn(text, "\n");
@@ -67,7 +67,7 @@ void PanelMessage(const char *text)
         text += n;
         if (*text == ' ' || *text == '\n') ++text;
     }
-    PanelShow("Enter / Esc: back");
+    PanelFooter("", "Enter / Esc: Back");
     int key;
     do key = PanelKey(); while (key != P_BACK && key != P_OK);
 }
@@ -98,43 +98,99 @@ static string nextValue(const string &value, const char *const (&options)[count]
     return options[0];
 }
 
-static std::map<string, string> pending;
+using Settings = std::map<string, string>;
+static Settings defaults, saved;
+static std::map<string, Property *> properties;
 
-static string option(const string &key)
+struct Group {
+    const char *name;
+    const char *keys[9];
+};
+
+static const Group groups[] = {
+    {"CPU & Video", {"cpu.cputype", "cpu.cycleup", "cpu.cycledown", "render.aspect", "render.scaler"}},
+    {"Mixer & MIDI", {"mixer.nosound", "mixer.rate", "mixer.blocksize", "mixer.prebuffer", "midi.mpu401"}},
+    {"Sound Blaster", {"sblaster.sbtype", "sblaster.sbbase", "sblaster.irq", "sblaster.dma",
+                       "sblaster.hdma", "sblaster.sbmixer"}},
+    {"OPL & Speaker", {"sblaster.oplmode", "sblaster.oplemu", "sblaster.oplrate", "speaker.pcspeaker",
+                       "speaker.pcrate", "speaker.tandy", "speaker.tandyrate", "speaker.disney"}},
+    {"Input & Ports", {"joystick.joysticktype", "joystick.timed", "joystick.swap34", "joystick.buttonwrap",
+                       "serial.serial1", "serial.serial2", "serial.serial3", "serial.serial4"}}
+};
+
+void CaptureSetupDefaults()
 {
-    auto it = pending.find(key);
-    if (it != pending.end()) return it->second;
-    size_t dot = key.find('.');
-    return control->GetSection(key.substr(0, dot))->GetPropValue(key.substr(dot + 1));
+    // Capture only editable settings, after nBOX overrides and before the user's file.
+    auto capture = [](const string &key) {
+        const size_t dot = key.find('.');
+        auto *section = static_cast<Section_prop *>(control->GetSection(key.substr(0, dot)));
+        const string name = key.substr(dot + 1);
+        for (int i = 0; Property *prop = section->Get_prop(i); ++i) {
+            if (prop->propname != name) continue;
+            properties[key] = prop;
+            defaults[key] = prop->GetValue().ToString();
+            return;
+        }
+        E_Exit("Unknown setup option: %s", key.c_str());
+    };
+    for (const char *key : {"cpu.cycles", "cpu.core", "dosbox.memsize", "dosbox.machine",
+                            "dos.xms", "dos.ems", "dos.umb", "render.frameskip",
+                            "sdl.osd", "sdl.follow", "sdl.margin", "sdl.sensitivity"})
+        capture(key);
+    for (const auto &group : groups)
+        for (const char *key : group.keys)
+            if (key) capture(key);
 }
 
-static void stage(const char *key, const string &value)
+static void changeOption(const string &key, string &value, int step)
 {
-    pending[key] = value;
-}
-
-static string fixedCycles(int cycles)
-{
-    return "fixed " + number(cycles);
-}
-
-static void save()
-{
-    auto values = pending;
-    if (!CPU_CycleAutoAdjust && !(CPU_AutoDetermineMode & CPU_AUTODETERMINE_CYCLES))
-        values["cpu.cycles"] = fixedCycles(CPU_CycleMax);
-    values["sdl.sensitivity"] = number(sensitivity);
-    values["sdl.osd"] = number(osdMode);
-    values["sdl.follow"] = number(followMode);
-    values["sdl.margin"] = number(margin);
-    values["render.frameskip"] = number(render.frameskip.max);
-    string error;
-    if (!SaveSettings(values, error)) {
-        PanelMessage(error.c_str());
+    if (key.compare(0, 7, "serial.") == 0) {
+        value = value == "dummy" ? "disabled" : "dummy";
         return;
     }
-    defaultSensitivity = sensitivity;
-    PanelMessage("Saved nBOX.conf.tns.\nRestart nBOX to apply starred items.");
+    if (key == "cpu.cycleup" || key == "cpu.cycledown") {
+        value = number(adjust(atoi(value.c_str()), step, 1, 1000000));
+        return;
+    }
+    if (key == "mixer.prebuffer") {
+        value = number(adjust(atoi(value.c_str()), step, 0, 100));
+        return;
+    }
+    Property *prop = properties.at(key);
+    if (prop->Get_type() == Value::V_BOOL) {
+        value = value == "true" ? "false" : "true";
+        return;
+    }
+    const auto &choices = prop->GetValues();
+    const int count = choices.size();
+    for (int i = 0; i < count; ++i) {
+        if (choices[i].ToString() == value) {
+            value = choices[(i + count + step) % count].ToString();
+            return;
+        }
+    }
+    value = choices.front().ToString();
+}
+
+static void advanced(const Group &group, Settings &values)
+{
+    int row = 0;
+    for (;;) {
+        PanelPage();
+        PanelDivider(0, group.name);
+        int count = 0;
+        while (const char *key = group.keys[count]) {
+            SetupItem(count, strchr(key, '.') + 1, values.at(key).c_str(), count == row);
+            ++count;
+        }
+        PanelFooter("\x18\x19 Select     +/- Change    Esc Back", "Changes take effect on restart.");
+        int key = PanelKey();
+        if (key == P_BACK) return;
+        if (key == P_UP) row = (row + count - 1) % count;
+        if (key == P_DOWN) row = (row + 1) % count;
+        if (key == P_PLUS || key == P_MINUS)
+            changeOption(group.keys[row], values.at(group.keys[row]), key == P_PLUS ? 1 : -1);
+    }
 }
 
 static void changeCycles(int mode, int fixed)
@@ -146,81 +202,157 @@ static void changeCycles(int mode, int fixed)
     CPU_CyclePercUsed = 100;
     CPU_CycleMax = mode ? 3000 : fixed;
     CPU_Reset_AutoAdjust();
-    pending["cpu.cycles"] = mode == 2 ? "max" : mode == 1 ? "auto" : fixedCycles(fixed);
+}
+
+static bool confirm(const char *question)
+{
+    PanelDialog(question, "Enter: Yes    Esc: No");
+    int key;
+    do key = PanelKey(); while (key != P_OK && key != P_BACK);
+    return key == P_OK;
+}
+
+static int cycleMode(const string &cycles)
+{
+    if (cycles.find("auto") == 0) return 1;
+    if (cycles.find("max") == 0) return 2;
+    return 0;
+}
+
+static bool save(Settings &values, bool zoom, bool reset, int fixed)
+{
+    if (!confirm("Save changes and exit?")) return false;
+    if (values.at("cpu.core") == "simple" && values.at("cpu.cputype") == "386_prefetch") {
+        PanelMessage("386_prefetch needs the normal, auto or dynamic core.");
+        return false;
+    }
+    Settings changes;
+    for (const auto &entry : values)
+        if (reset || entry.second != saved.at(entry.first)) changes.insert(entry);
+    string error;
+    if (!SaveSettings(changes, error)) {
+        PanelMessage(error.c_str());
+        return false;
+    }
+    const string &cycles = values.at("cpu.cycles");
+    const int mode = cycleMode(cycles);
+    if (cycles != saved.at("cpu.cycles") || (!mode && fixed != CPU_CycleMax))
+        changeCycles(mode, fixed);
+    defaultSensitivity = sensitivity = atoi(values.at("sdl.sensitivity").c_str());
+    osdMode = atoi(values.at("sdl.osd").c_str());
+    followMode = atoi(values.at("sdl.follow").c_str());
+    margin = atoi(values.at("sdl.margin").c_str());
+    render.frameskip.max = atoi(values.at("render.frameskip").c_str());
+    if (zoom != VideoZoomed()) VideoToggleZoom();
+    saved.swap(values);
+    return true;
 }
 
 void SettingsMenu()
 {
-    enum { Main, Display, Tools, Exit, Pages };
-    static const char *const tabs[Pages] = {"Main", "Display", "Tools", "Exit"};
+    enum { Main, Display, More, Tools, Exit, Pages };
+    static const char *const tabs[Pages] = {"Main", "Display", "More", "Tools", "Exit"};
     static const char *const modes[] = {"Fixed", "Auto", "Max"};
     static const char *const osd[OsdCount] = {"Off", "Compact", "Detailed"};
     static const char *const follow[FollowCount] = {"Manual", "Mouse", "Text cursor", "Both"};
     static const char *const cores[] = {"normal", "dynamic", "auto", "simple"};
     static const char *const cards[] = {"vgaonly", "svga_s3", "svga_et4000", "svga_et3000", "svga_paradise", "ega", "cga", "hercules"};
     static const char *const memory[] = {"dos.xms", "dos.ems", "dos.umb"};
+    if (saved.empty())
+        for (const auto &entry : properties) saved[entry.first] = entry.second->GetValue().ToString();
+    Settings initial = saved;
+    initial["sdl.sensitivity"] = number(sensitivity);
+    initial["sdl.osd"] = number(osdMode);
+    initial["sdl.follow"] = number(followMode);
+    initial["sdl.margin"] = number(margin);
+    initial["render.frameskip"] = number(render.frameskip.max);
+    if (!CPU_CycleAutoAdjust && !(CPU_AutoDetermineMode & (CPU_AUTODETERMINE_CYCLES |
+            (CPU_AUTODETERMINE_CYCLES << CPU_AUTODETERMINE_SHIFT))))
+        initial["cpu.cycles"] = "fixed " + number(CPU_CycleMax);
+    Settings values = initial;
+    bool zoom = VideoZoomed(), reset = false;
     int page = Main, cursor[Pages] = {}, fixed = CPU_CycleMax;
-    int mode = option("cpu.cycles").find("auto") == 0 ? 1 : CPU_CycleAutoAdjust ? 2 : 0;
+    auto discard = [&]() {
+        return (!reset && values == initial && zoom == VideoZoomed()) || confirm("Discard changes?");
+    };
     for (;;) {
         int &row = cursor[page];
+        string &cycles = values.at("cpu.cycles");
+        int mode = cycleMode(cycles);
+        const int speed = atoi(values.at("sdl.sensitivity").c_str());
+        const int osdIndex = atoi(values.at("sdl.osd").c_str());
+        const int followIndex = atoi(values.at("sdl.follow").c_str());
         int count = 0;
         auto item = [&](const char *name, const char *value = nullptr) {
             SetupItem(count, name, value, count == row);
             ++count;
         };
-        SetupTitle(tabs, Pages, page);
+        SetupTabs(tabs, Pages, page);
         switch (page) {
         case Main:
             item("Cycle mode", modes[mode]);
-            item("Cycles / ms", number(CPU_CycleMax).c_str());
-            item("CPU core *", option("cpu.core").c_str());
-            item("Memory *", (option("dosbox.memsize") + " MiB").c_str());
-            item("Video card *", option("dosbox.machine").c_str());
-            item("XMS *", option(memory[0]).c_str());
-            item("EMS *", option(memory[1]).c_str());
-            item("UMB *", option(memory[2]).c_str());
+            item("Cycles / ms", number(mode ? CPU_CycleMax : fixed).c_str());
+            item("CPU core *", values.at("cpu.core").c_str());
+            item("Memory *", (values.at("dosbox.memsize") + " MiB").c_str());
+            item("Video card *", values.at("dosbox.machine").c_str());
+            item("XMS *", values.at(memory[0]).c_str());
+            item("EMS *", values.at(memory[1]).c_str());
+            item("UMB *", values.at(memory[2]).c_str());
             break;
         case Display:
-            item("OSD", osd[osdMode]);
-            item("Frameskip", number(render.frameskip.max).c_str());
-            item("View", VideoZoomed() ? "Zoom" : "Overview");
-            item("Zoom follow", follow[followMode]);
-            item("Side margin", (number(margin) + " px").c_str());
-            item("Mouse speed", (number(sensitivity) + "%").c_str());
+            item("OSD", osd[osdIndex]);
+            item("Frameskip", values.at("render.frameskip").c_str());
+            item("View", zoom ? "Zoom" : "Overview");
+            item("Zoom follow", follow[followIndex]);
+            item("Side margin", (values.at("sdl.margin") + " px").c_str());
+            item("Mouse speed", (number(speed) + "%").c_str());
+            break;
+        case More:
+            for (const auto &group : groups) item(group.name, "Enter");
             break;
         case Tools:
             item("\x10 Drives");
             item("\x10 Keyboard");
             break;
         case Exit:
-            item("Save Settings");
-            item("Resume DOS");
+            item("Exit Saving Changes");
+            item("Exit Discarding Changes");
+            item("Load Setup Defaults");
             item("Exit nBOX");
             break;
         }
-        SetupShow();
+        PanelFooter("\x1b\x1a Page      \x18\x19 Select    +/- Change",
+                    "Enter Open   Doc+0 Save    Esc Exit");
         const int key = PanelKey();
         switch (key) {
-        case P_BACK: return;
+        case P_BACK:
+            if (discard()) return;
+            continue;
         case P_LEFT: page = (page + Pages - 1) % Pages; continue;
         case P_TAB:
         case P_RIGHT: page = (page + 1) % Pages; continue;
         case P_UP: row = (row + count - 1) % count; continue;
         case P_DOWN: row = (row + 1) % count; continue;
-        case P_SAVE: save(); continue;
+        case P_SAVE:
         case P_OK:
+            if (key == P_SAVE || (page == Exit && row == 0)) {
+                if (save(values, zoom, reset, fixed)) return;
+                continue;
+            }
+            if (page == More) advanced(groups[row], values);
             if (page == Tools) {
                 if (row == 0) DrivesMenu();
-                else { KeysMenu(false); return; }
-            } else if (page == Exit) {
-                if (row == 0) save();
-                else if (row == 1) return;
-                else {
-                    PanelTitle("Exit nBOX?", 26, 1);
-                    PanelLine(0, "Unsaved work will be lost.");
-                    PanelShow("Enter:Exit  Esc:Back");
-                    if (PanelKey() == P_OK) throw 0;
+                else if (discard()) { KeysMenu(false); return; }
+            }
+            if (page == Exit) {
+                if (row == 1 && discard()) return;
+                if (row == 2 && confirm("Load setup defaults?")) {
+                    values = defaults;
+                    fixed = atoi(values.at("cpu.cycles").c_str() + 6);
+                    zoom = false;
+                    reset = true;
                 }
+                if (row == 3 && confirm("Exit nBOX and lose work?")) throw 0;
             }
             continue;
         case P_MINUS: case P_PLUS: break;
@@ -228,31 +360,30 @@ void SettingsMenu()
         }
         const int step = key == P_MINUS ? -1 : 1;
         if (page == Main) switch (row) {
-        case 0: mode = (mode + step + 3) % 3; changeCycles(mode, fixed); break;
+        case 0:
+            mode = (mode + step + 3) % 3;
+            cycles = mode == 2 ? "max" : mode == 1 ? "auto" : "fixed " + number(fixed);
+            break;
         case 1:
-            mode = 0;
             fixed = adjust(fixed, step * (fixed >= 10000 ? 1000 : 100), 1, 0x7fffffff);
-            changeCycles(mode, fixed);
+            cycles = "fixed " + number(fixed);
             break;
-        case 2: stage("cpu.core", nextValue(option("cpu.core"), cores, step)); break;
+        case 2: values["cpu.core"] = nextValue(values.at("cpu.core"), cores, step); break;
         case 3: {
-            int ram = atoi(option("dosbox.memsize").c_str());
-            stage("dosbox.memsize", number(adjust(ram, step, minMemoryMiB, maxMemoryMiB)));
+            int ram = atoi(values.at("dosbox.memsize").c_str());
+            values["dosbox.memsize"] = number(adjust(ram, step, minMemoryMiB, maxMemoryMiB));
             break;
         }
-        case 4: stage("dosbox.machine", nextValue(option("dosbox.machine"), cards, step)); break;
-        default: {
-            const char *name = memory[row - 5];
-            stage(name, option(name) == "true" ? "false" : "true");
-        }
+        case 4: values["dosbox.machine"] = nextValue(values.at("dosbox.machine"), cards, step); break;
+        default: changeOption(memory[row - 5], values.at(memory[row - 5]), step); break;
         }
         if (page == Display) switch (row) {
-        case 0: osdMode = (osdMode + OsdCount + step) % OsdCount; break;
-        case 1: render.frameskip.max = adjust(render.frameskip.max, step, 0, maxFrameskip); break;
-        case 2: VideoToggleZoom(); break;
-        case 3: followMode = (followMode + FollowCount + step) % FollowCount; break;
-        case 4: margin = adjust(margin, step, 0, maxMargin); break;
-        case 5: AdjustSensitivity(step); break;
+        case 0: values["sdl.osd"] = number((osdIndex + OsdCount + step) % OsdCount); break;
+        case 1: values["render.frameskip"] = number(adjust(atoi(values.at("render.frameskip").c_str()), step, 0, maxFrameskip)); break;
+        case 2: zoom = !zoom; break;
+        case 3: values["sdl.follow"] = number((followIndex + FollowCount + step) % FollowCount); break;
+        case 4: values["sdl.margin"] = number(adjust(atoi(values.at("sdl.margin").c_str()), step, 0, maxMargin)); break;
+        case 5: values["sdl.sensitivity"] = number(adjust(speed, step * 25, minSensitivity, maxSensitivity)); break;
         }
     }
 }
