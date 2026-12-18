@@ -56,20 +56,20 @@ def run(work, media, speed, keys, **expected):
 def test(work, media):
     # D/d hold/release Doc. Arrows move the pad; E confirms and X goes back.
     menu = 'DMd'
-    save = 'EXX'
+    save = 'D0dXX'
     # First launch creates the file. Reopen it and change the saved speed again.
     (work / 'input.conf').unlink(missing_ok=True)
-    created = session(work, media, 'D+d' + menu + 'vvvv' + save)
+    created = session(work, media, 'D*d' + menu + '<EXX')
     assert 'sensitivity=125' in created.replace(' ', '')
     (work / 'input.conf').write_bytes(created.encode())
-    reopened = session(work, media, 'D+d' + menu + 'vvvv' + save)
+    reopened = session(work, media, 'D*d' + menu + save)
     assert 'sensitivity=150' in reopened.replace(' ', '')
     # Increase via Doc, then through Display & mouse. Wrap OSD and follow backwards.
-    run(work, media, 990, 'D+d' + menu + 'vE<vvv<v<v>Xvvv' + save,
+    run(work, media, 990, 'D*d' + menu + '>-vvv-v-v+' + save,
         sdl_sensitivity=1000, sdl_osd=2, sdl_follow=3, sdl_margin=3, cpu_cycles='fixed 2500')
-    run(work, media, 10, 'D-d' + menu + 'E>vv>vv<Xvvvv' + save,
+    run(work, media, 10, 'D/d' + menu + '+vv+vv-' + save,
         sdl_sensitivity=1, cpu_cycles='auto', cpu_core='dynamic', dosbox_machine='hercules')
-    run(work, media, 100, 'D+=dDHd' + menu + 'E<Xvvvv' + save,
+    run(work, media, 100, 'D*=dDHd' + menu + '-' + save,
         sdl_sensitivity=100, sdl_osd=1, cpu_cycles='max')
     # Compare the DOS prompt's glyphs for Shift+1, Shift+?! and the virtual !.
     (work / 'input.conf').write_text('[sdl]\nmargin=0\n[autoexec]\n@cls\n')
@@ -86,7 +86,7 @@ def test(work, media):
     assert any(glyph(4)) and any(glyph(7))
     assert glyph(4) == glyph(5) == glyph(6) == glyph(8) != glyph(7)
     # Change the side margin while zoomed. The left source column stays anchored.
-    run(work, media, 100, 'DZd..#' + menu + 'Ev>XvEvvvv>>>>>>>>v<Xvvv' + save + '..#',
+    run(work, media, 100, 'DZd..#' + menu + 'v+Tvvvv++++++++v-' + save + '..#',
         cpu_cycles='fixed 2600', sdl_sensitivity=75, sdl_margin=12)
     frames = (work / 'frames').read_bytes()
     assert len(frames) == 2 * 320 * 240 * 2

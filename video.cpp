@@ -241,6 +241,55 @@ void PanelShow(const char *footer)
     lcd_blit(screen, SCR_320x240_565);
 }
 
+static constexpr Bit16u gray = 0xc618;
+
+void SetupTitle(const char *const *tabs, int count, int active)
+{
+    std::fill_n(screen, SCREEN_WIDTH * SCREEN_HEIGHT, blue);
+    std::fill_n(screen + 34 * SCREEN_WIDTH, 174 * SCREEN_WIDTH, gray);
+    drawText(88, 6, "nBOX Setup Utility", white, blue);
+    int x = 36;
+    for (int i = 0; i < count; ++i) {
+        const int width = 8 * strlen(tabs[i]);
+        if (i == active) {
+            for (int y = 20; y < 34; ++y)
+                std::fill_n(screen + y * SCREEN_WIDTH + x, width + 16, gray);
+        }
+        drawText(x + 8, 24, tabs[i], i == active ? blue : white, i == active ? gray : blue);
+        x += width + 24;
+    }
+    for (int y : {40, 166, 201})
+        std::fill_n(screen + y * SCREEN_WIDTH + 12, 296, blue);
+    for (int y = 40; y <= 201; ++y) {
+        screen[y * SCREEN_WIDTH + 12] = blue;
+        screen[y * SCREEN_WIDTH + 307] = blue;
+    }
+    drawText(28, 162, " Item Help ", blue, gray);
+    drawText(16, 212, "\x1b\x1a Page      \x18\x19 Select    +/- Change", white, blue);
+    drawText(16, 226, "Enter Open   Doc+0 Save   Esc Resume", white, blue);
+}
+
+void SetupItem(int row, const char *name, const char *value, bool selected)
+{
+    const int y = 48 + row * 15;
+    if (selected)
+        for (int j = y - 2; j < y + 10; ++j)
+            std::fill_n(screen + j * SCREEN_WIDTH + 20, 280, blue);
+    const Bit16u paper = selected ? blue : gray;
+    drawText(28, y, name, selected ? white : 0, paper);
+    if (value) {
+        char text[20];
+        snprintf(text, sizeof text, "[%s]", value);
+        drawText(156, y, text, selected ? yellow : blue, paper);
+    }
+}
+
+void SetupShow(const char *help)
+{
+    drawText(24, 178, help, 0, gray);
+    lcd_blit(screen, SCR_320x240_565);
+}
+
 void DiskActivity(bool write)
 {
     ioFlags |= write ? 2 : 1;

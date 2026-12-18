@@ -19,7 +19,10 @@ void NBOX_ResumeClock();
 void NBOX_Delay(unsigned ms);
 void WaitForKeyRelease();
 
-enum PanelAction { P_UP = 1, P_DOWN, P_LEFT, P_RIGHT, P_OK, P_BACK, P_TAB, P_DEL };
+enum PanelAction { P_UP = 1, P_DOWN, P_LEFT, P_RIGHT, P_PLUS, P_MINUS, P_OK, P_BACK, P_TAB, P_DEL, P_SAVE };
+void SetupTitle(const char *const *tabs, int count, int active);
+void SetupItem(int row, const char *name, const char *value, bool selected);
+void SetupShow(const char *help);
 void PanelTitle(const char *title, int columns = 37, int rows = 18);
 void PanelLine(int row, const char *text, bool selected = false);
 void PanelKeycap(int row, int column, const char *text, bool selected);

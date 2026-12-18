@@ -16,6 +16,9 @@ static int action()
     if (isKeyPressed(KEY_NSPIRE_ENTER) || isKeyPressed(KEY_NSPIRE_RET)) return P_OK;
     if (isKeyPressed(KEY_NSPIRE_TAB)) return P_TAB;
     if (isKeyPressed(KEY_NSPIRE_DEL)) return P_DEL;
+    if (isKeyPressed(KEY_NSPIRE_PLUS)) return P_PLUS;
+    if (isKeyPressed(KEY_NSPIRE_MINUS)) return P_MINUS;
+    if (isKeyPressed(KEY_NSPIRE_DOC) && isKeyPressed(KEY_NSPIRE_0)) return P_SAVE;
     touchpad_report_t pad;
     if (!touchpad_scan(&pad) && pad.pressed) {
         switch (pad.arrow) {
@@ -37,7 +40,7 @@ int PanelKey()
         int key = action();
         const Bit32u now = GetTicks();
         if (!key) previous = 0;
-        else if (key != previous || (key <= P_RIGHT && now - last >= delay)) {
+        else if (key != previous || (key <= P_MINUS && now - last >= delay)) {
             delay = key == previous ? 95 : 350;
             previous = key;
             last = now;
@@ -85,13 +88,6 @@ static int adjust(int value, int delta, int low, int high)
 void AdjustSensitivity(int step)
 {
     sensitivity = adjust(sensitivity, step * 25, minSensitivity, maxSensitivity);
-}
-
-static void setting(int row, int cursor, const char *name, const string &value)
-{
-    char line[38];
-    snprintf(line, sizeof line, "%-13s[%s]", name, value.c_str());
-    PanelLine(row, line, row == cursor);
 }
 
 template<int count>
@@ -153,32 +149,87 @@ static void changeCycles(int mode, int fixed)
     pending["cpu.cycles"] = mode == 2 ? "max" : mode == 1 ? "auto" : fixedCycles(fixed);
 }
 
-static void performance()
+void SettingsMenu()
 {
+    enum { Main, Display, Tools, Exit, Pages };
+    static const char *const tabs[Pages] = {"Main", "Display", "Tools", "Exit"};
     static const char *const modes[] = {"Fixed", "Auto", "Max"};
+    static const char *const osd[OsdCount] = {"Off", "Compact", "Detailed"};
+    static const char *const follow[FollowCount] = {"Manual", "Mouse", "Text cursor", "Both"};
     static const char *const cores[] = {"normal", "dynamic", "auto", "simple"};
     static const char *const cards[] = {"vgaonly", "svga_s3", "svga_et4000", "svga_et3000", "svga_paradise", "ega", "cga", "hercules"};
     static const char *const memory[] = {"dos.xms", "dos.ems", "dos.umb"};
-    int row = 0, fixed = CPU_CycleMax;
+    int page = Main, cursor[Pages] = {}, fixed = CPU_CycleMax;
     int mode = option("cpu.cycles").find("auto") == 0 ? 1 : CPU_CycleAutoAdjust ? 2 : 0;
     for (;;) {
-        PanelTitle("CPU & Memory", 28, 9);
-        setting(0, row, "Cycle mode", modes[mode]);
-        setting(1, row, "Cycles / ms", number(CPU_CycleMax));
-        setting(2, row, "Core *", option("cpu.core"));
-        setting(3, row, "RAM *", option("dosbox.memsize") + " MiB");
-        setting(4, row, "Video card *", option("dosbox.machine"));
-        setting(5, row, "XMS *", option(memory[0]));
-        setting(6, row, "EMS *", option(memory[1]));
-        setting(7, row, "UMB *", option(memory[2]));
-        PanelLine(8, "* Save and restart to apply");
-        PanelShow("Left/Right:Change  Esc:Back");
-        int key = PanelKey();
-        if (key == P_BACK) return;
-        if (key == P_UP || key == P_DOWN) row = (row + (key == P_UP ? 7 : 1)) % 8;
-        if (key != P_LEFT && key != P_RIGHT && key != P_OK) continue;
-        int step = key == P_LEFT ? -1 : 1;
-        switch (row) {
+        int &row = cursor[page];
+        int count = 0;
+        const char *help = nullptr;
+        auto item = [&](const char *name, const char *hint, const char *value) {
+            if (count == row) help = hint;
+            SetupItem(count, name, value, count == row);
+            ++count;
+        };
+        SetupTitle(tabs, Pages, page);
+        switch (page) {
+        case Main:
+            item("Cycle mode", "Fixed, automatic or maximum CPU.", modes[mode]);
+            item("Cycles / ms", "Adjusting selects fixed mode.", number(CPU_CycleMax).c_str());
+            item("CPU core *", "CPU engine. Save and restart.", option("cpu.core").c_str());
+            item("Memory *", "DOS RAM. Save and restart.", (option("dosbox.memsize") + " MiB").c_str());
+            item("Video card *", "Adapter type. Save and restart.", option("dosbox.machine").c_str());
+            item("XMS *", "Extended memory. Save and restart.", option(memory[0]).c_str());
+            item("EMS *", "Expanded memory. Save and restart.", option(memory[1]).c_str());
+            item("UMB *", "Upper memory. Save and restart.", option(memory[2]).c_str());
+            break;
+        case Display:
+            item("OSD", "Show speed and system status.", osd[osdMode]);
+            item("Frameskip", "Skip frames to reduce CPU load.", number(render.frameskip.max).c_str());
+            item("View", "Full screen or magnified area.", VideoZoomed() ? "Zoom" : "Overview");
+            item("Zoom follow", "Track the pointer or text cursor.", follow[followMode]);
+            item("Side margin", "Inset the image on both sides.", (number(margin) + " px").c_str());
+            item("Mouse speed", "Touchpad pointer sensitivity.", (number(sensitivity) + "%").c_str());
+            break;
+        case Tools:
+            item("\x10 Drives", "Mount, swap or remove a disk.", nullptr);
+            item("\x10 Keyboard", "Send keys and key combinations.", nullptr);
+            break;
+        case Exit:
+            item("Save Settings", "Write settings to nBOX.conf.tns.", nullptr);
+            item("Resume DOS", "Continue the current session.", nullptr);
+            item("Exit nBOX", "Quit to the document browser.", nullptr);
+            break;
+        }
+        SetupShow(help);
+        const int key = PanelKey();
+        switch (key) {
+        case P_BACK: return;
+        case P_LEFT: page = (page + Pages - 1) % Pages; continue;
+        case P_TAB:
+        case P_RIGHT: page = (page + 1) % Pages; continue;
+        case P_UP: row = (row + count - 1) % count; continue;
+        case P_DOWN: row = (row + 1) % count; continue;
+        case P_SAVE: save(); continue;
+        case P_OK:
+            if (page == Tools) {
+                if (row == 0) DrivesMenu();
+                else { KeysMenu(false); return; }
+            } else if (page == Exit) {
+                if (row == 0) save();
+                else if (row == 1) return;
+                else {
+                    PanelTitle("Exit nBOX?", 26, 1);
+                    PanelLine(0, "Unsaved work will be lost.");
+                    PanelShow("Enter:Exit  Esc:Back");
+                    if (PanelKey() == P_OK) throw 0;
+                }
+            }
+            continue;
+        case P_MINUS: case P_PLUS: break;
+        default: continue;
+        }
+        const int step = key == P_MINUS ? -1 : 1;
+        if (page == Main) switch (row) {
         case 0: mode = (mode + step + 3) % 3; changeCycles(mode, fixed); break;
         case 1:
             mode = 0;
@@ -197,29 +248,7 @@ static void performance()
             stage(name, option(name) == "true" ? "false" : "true");
         }
         }
-    }
-}
-
-static void display()
-{
-    static const char *const osd[OsdCount] = {"Off", "Compact", "Detailed"};
-    static const char *const follow[FollowCount] = {"Manual", "Mouse", "Text cursor", "Both"};
-    int row = 0;
-    for (;;) {
-        PanelTitle("Display & Mouse", 28, 6);
-        setting(0, row, "OSD", osd[osdMode]);
-        setting(1, row, "Frameskip", number(render.frameskip.max));
-        setting(2, row, "View", VideoZoomed() ? "Zoom" : "Overview");
-        setting(3, row, "Zoom follow", follow[followMode]);
-        setting(4, row, "Side margin", number(margin) + " px");
-        setting(5, row, "Mouse speed", number(sensitivity) + "%");
-        PanelShow("Left/Right:Change  Esc:Back");
-        int key = PanelKey();
-        if (key == P_BACK) return;
-        if (key == P_UP || key == P_DOWN) row = (row + (key == P_UP ? 5 : 1)) % 6;
-        if (key != P_LEFT && key != P_RIGHT && key != P_OK) continue;
-        int step = key == P_LEFT ? -1 : 1;
-        switch (row) {
+        if (page == Display) switch (row) {
         case 0: osdMode = (osdMode + OsdCount + step) % OsdCount; break;
         case 1: render.frameskip.max = adjust(render.frameskip.max, step, 0, maxFrameskip); break;
         case 2: VideoToggleZoom(); break;
@@ -230,35 +259,3 @@ static void display()
     }
 }
 
-void SettingsMenu()
-{
-    static const char *const items[] = {
-        "CPU & Memory", "Display & Mouse", "Drives", "Keyboard", "Save Settings", "Exit nBOX"
-    };
-    constexpr int count = sizeof items / sizeof *items;
-    int row = 0;
-    for (;;) {
-        PanelTitle("nBOX Setup", 20, count);
-        for (int i = 0; i < count; ++i) PanelLine(i, items[i], row == i);
-        PanelShow("Enter:Select Esc:Run");
-        switch (PanelKey()) {
-        case P_BACK: return;
-        case P_UP: row = (row + count - 1) % count; break;
-        case P_DOWN: row = (row + 1) % count; break;
-        case P_OK:
-            switch (row) {
-            case 0: performance(); break;
-            case 1: display(); break;
-            case 2: DrivesMenu(); break;
-            case 3: KeysMenu(false); return;
-            case 4: save(); break;
-            case 5:
-                PanelTitle("Exit nBOX?", 26, 1);
-                PanelLine(0, "Unsaved work will be lost.");
-                PanelShow("Enter:Exit  Esc:Back");
-                if (PanelKey() == P_OK) throw 0;
-                break;
-            }
-        }
-    }
-}
