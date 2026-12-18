@@ -220,7 +220,9 @@ void GFX_Events(void)
     }
     VideoVisor(doc);
     for (auto &b : buttons) {
-        if (!isKeyPressed(b.source)) {
+        // CX and CX II report Home/On through the power controller.
+        const bool pressed = &b.source == &KEY_NSPIRE_HOME ? on_key_pressed() : isKeyPressed(b.source);
+        if (!pressed) {
             b.held = KBD_NONE;
             b.local = false;
             continue;
