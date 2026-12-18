@@ -35,4 +35,4 @@ GAME
 
 ## Build
 
-安装 [Ndless SDK](https://github.com/ndless-nspire/Ndless/tree/master/ndless-sdk) 后运行 `make`。
+安装 [Ndless SDK](https://github.com/ndless-nspire/Ndless/tree/master/ndless-sdk) 后运行 `make`。`vendor/dosbox` 包含基于 [DOSBox 0.74-3](https://deb.debian.org/debian/pool/main/d/dosbox/dosbox_0.74-3.orig.tar.gz) 修改的核心源码。

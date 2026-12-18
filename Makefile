@@ -2,7 +2,7 @@ CFLAGS = -Os -Wall -Wextra -marm -ffunction-sections -fdata-sections
 .DEFAULT_GOAL := nBOX.tns
 .DELETE_ON_ERROR:
 
-DOSBOX := build/dosbox-0.74-3
+DOSBOX := vendor/dosbox
 SDK := $(shell nspire-tools path)
 CXXFLAGS := -std=gnu++11 -O2 -marm -fno-strict-aliasing -ffunction-sections -fdata-sections \
 	-D__TINSPIRE__ -I. -I$(DOSBOX)/include -I$(DOSBOX)/src/dos -I$(SDK)/include/SDL -MMD -MP
@@ -22,16 +22,6 @@ SRC += $(addprefix ints/,bios bios_disk bios_keyboard ems int10 int10_char int10
 SRC += misc/cross misc/messages misc/programs misc/setup misc/support \
 	shell/shell shell/shell_batch shell/shell_cmds shell/shell_misc
 
-build/dosbox.tar.gz:
-	mkdir -p build
-	curl -fLsS https://deb.debian.org/debian/pool/main/d/dosbox/dosbox_0.74-3.orig.tar.gz -o $@
-
-$(DOSBOX)/.patched: build/dosbox.tar.gz dosbox.patch
-	echo 'c0d13dd7ed2ed363b68de615475781e891cd582e8162b5c3669137502222260a  $<' | sha256sum -c -
-	tar xzf $< -C build
-	patch -s -d $(DOSBOX) -p1 < dosbox.patch
-	touch $@
-
 CORE := $(addprefix build/,$(addsuffix .o,$(SRC)))
 OBJECTS := $(CORE) $(addprefix build/,main.o input.o video.o menu.o settings.o drives.o keys.o)
 -include $(OBJECTS:.o=.d)
@@ -46,11 +36,12 @@ build/revision.h: FORCE
 build/shell/shell.o: build/revision.h
 build/shell/shell.o: CXXFLAGS += -include build/revision.h
 
-$(CORE): build/%.o: $(DOSBOX)/.patched Makefile config.h
+$(CORE): build/%.o: $(DOSBOX)/src/%.cpp Makefile config.h
 	@mkdir -p $(@D)
-	nspire-g++ $(CXXFLAGS) -c $(DOSBOX)/src/$*.cpp -o $@
+	nspire-g++ $(CXXFLAGS) -c $< -o $@
 
-build/%.o: %.cpp $(DOSBOX)/.patched Makefile config.h
+build/%.o: %.cpp Makefile config.h
+	@mkdir -p $(@D)
 	nspire-g++ $(CXXFLAGS) -c $< -o $@
 
 nBOX.elf: $(OBJECTS)
@@ -64,7 +55,8 @@ nBOX.tns: nBOX.elf
 test: test-settings nBOX.tns
 	python3 tests/regression.py "$(FIREBIRD)" "$(NDLESS_DIR)"
 
-test-settings: $(DOSBOX)/.patched
+test-settings:
+	@mkdir -p build
 	$(CXX) -std=gnu++11 -ffunction-sections -fdata-sections -Wl,--gc-sections \
 		-I. -I$(DOSBOX)/include tests/settings.cpp settings.cpp \
 		$(DOSBOX)/src/misc/setup.cpp $(DOSBOX)/src/misc/support.cpp -o build/test-settings
