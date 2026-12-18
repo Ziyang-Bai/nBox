@@ -31,7 +31,7 @@ enum KBD_KEYS {
 
 	KBD_esc,KBD_tab,KBD_backspace,KBD_enter,KBD_space,
 	KBD_leftalt,KBD_rightalt,KBD_leftctrl,KBD_rightctrl,KBD_leftshift,KBD_rightshift,
-	KBD_capslock,KBD_scrolllock,KBD_numlock,
+	KBD_leftwin,KBD_capslock,KBD_scrolllock,KBD_numlock,
 	
 	KBD_grave,KBD_minus,KBD_equals,KBD_backslash,KBD_leftbracket,KBD_rightbracket,
 	KBD_semicolon,KBD_quote,KBD_period,KBD_comma,KBD_slash,KBD_extra_lt_gt,

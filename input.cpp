@@ -82,7 +82,7 @@ static Button buttons[] = {
     {KEY_NSPIRE_ENTER, KBD_enter}, {KEY_NSPIRE_RET, KBD_kpenter},
     {KEY_NSPIRE_DEL, KBD_backspace, KBD_delete}, {KEY_NSPIRE_CAT, KBD_insert},
     {KEY_NSPIRE_FLAG, KBD_capslock, KBD_scrolllock},
-    {KEY_NSPIRE_HOME, KBD_home, KBD_end},
+    {KEY_NSPIRE_HOME, KBD_leftwin, KBD_end},
     {KEY_NSPIRE_eEXP, KBD_break, KBD_f2},
     {KEY_NSPIRE_SQU, KBD_capslock, KBD_f4},
     {KEY_NSPIRE_TENX, KBD_numlock, KBD_f6},

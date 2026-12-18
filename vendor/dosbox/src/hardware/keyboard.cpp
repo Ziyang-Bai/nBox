@@ -334,6 +334,10 @@ void KEYBOARD_AddKey(KBD_KEYS keytype,bool pressed) {
 	case KBD_pagedown:extend=true;ret=81;break;
 	case KBD_insert:extend=true;ret=82;break;
 	case KBD_delete:extend=true;ret=83;break;
+	case KBD_leftwin:
+		KEYBOARD_AddBuffer(0xe0);
+		KEYBOARD_AddBuffer(pressed ? 0x5b : 0xdb);
+		return;
 	case KBD_pause:
 		KEYBOARD_AddBuffer(0xe1);
 		KEYBOARD_AddBuffer(29|(pressed?0:0x80));
