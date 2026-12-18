@@ -83,10 +83,9 @@ static Button buttons[] = {
     {KEY_NSPIRE_DEL, KBD_backspace, KBD_delete}, {KEY_NSPIRE_CAT, KBD_insert},
     {KEY_NSPIRE_FLAG, KBD_capslock, KBD_scrolllock},
     {KEY_NSPIRE_HOME, KBD_home, KBD_end},
-    {KEY_NSPIRE_eEXP, KBD_f1, KBD_f2},
-    {KEY_NSPIRE_SQU, KBD_f3, KBD_f4},
-    {KEY_NSPIRE_TENX, KBD_f5, KBD_f6},
-    {KEY_NSPIRE_SCRATCHPAD, KBD_pause, KBD_printscreen},
+    {KEY_NSPIRE_eEXP, KBD_break, KBD_f2},
+    {KEY_NSPIRE_SQU, KBD_capslock, KBD_f4},
+    {KEY_NSPIRE_TENX, KBD_numlock, KBD_f6},
     {KEY_NSPIRE_EQU, KBD_equals}, {KEY_NSPIRE_NEGATIVE, KBD_kpminus},
     {KEY_NSPIRE_MULTIPLY, KBD_kpmultiply}, {KEY_NSPIRE_DIVIDE, KBD_slash},
     {KEY_NSPIRE_PERIOD, KBD_period, KBD_kpperiod}, {KEY_NSPIRE_COMMA, KBD_comma, KBD_numlock},
@@ -198,7 +197,12 @@ void GFX_Events(void)
     keys[KBD_leftalt] = isKeyPressed(KEY_NSPIRE_MENU);
     keys[KBD_leftshift] = isKeyPressed(KEY_NSPIRE_SHIFT);
     const bool doc = isKeyPressed(KEY_NSPIRE_DOC);
-    if (doc && (keys[KBD_leftalt] || isKeyPressed(KEY_NSPIRE_K))) {
+    static bool printScreen;
+    const bool scratch = isKeyPressed(KEY_NSPIRE_SCRATCHPAD);
+    printScreen = scratch && (doc || printScreen);
+    keys[KBD_printscreen] = printScreen;
+    const bool setup = doc && keys[KBD_leftalt];
+    if (setup || (doc && isKeyPressed(KEY_NSPIRE_K)) || (scratch && !printScreen)) {
         for (auto &b : buttons) {
             b.held = KBD_NONE;
             b.local = false;
@@ -208,7 +212,7 @@ void GFX_Events(void)
         mouse_button(1, false);
         WaitForKeyRelease();
         PanelBegin();
-        if (keys[KBD_leftalt]) SettingsMenu();
+        if (setup) SettingsMenu();
         else KeysMenu(true);
         WaitForKeyRelease();
         VideoResume();

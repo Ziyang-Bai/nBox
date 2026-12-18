@@ -22,6 +22,14 @@ diff -urN '--exclude=.patched' orig/include/dos_system.h dosbox-0.74-3/include/d
  	char curdir[DOS_PATHLENGTH];
  	char info[256];
  	/* Can be overridden for example in iso images */
+diff -urN '--exclude=.patched' orig/include/keyboard.h dosbox-0.74-3/include/keyboard.h
+--- orig/include/keyboard.h
++++ dosbox-0.74-3/include/keyboard.h
+@@ -39,3 +39,3 @@
+-	KBD_printscreen,KBD_pause,
++	KBD_printscreen,KBD_pause,KBD_break,
+ 	KBD_insert,KBD_home,KBD_pageup,KBD_delete,KBD_end,KBD_pagedown,
+ 	KBD_left,KBD_up,KBD_down,KBD_right,
 diff -urN '--exclude=.patched' orig/include/paging.h dosbox-0.74-3/include/paging.h
 --- orig/include/paging.h	2019-06-18 23:39:08.000000000 +0800
 +++ dosbox-0.74-3/include/paging.h	2026-12-13 15:50:21.123530200 +0800
@@ -3006,9 +3014,13 @@ diff -urN '--exclude=.patched' orig/src/hardware/joystick.cpp dosbox-0.74-3/src/
 diff -urN '--exclude=.patched' orig/src/hardware/keyboard.cpp dosbox-0.74-3/src/hardware/keyboard.cpp
 --- orig/src/hardware/keyboard.cpp	2019-05-03 01:01:17.000000000 +0800
 +++ dosbox-0.74-3/src/hardware/keyboard.cpp	2026-12-13 22:06:50.544188100 +0800
-@@ -340,7 +340,10 @@
+@@ -340,7 +340,14 @@
  		KEYBOARD_AddBuffer(69|(pressed?0:0x80));
  		return;
++	case KBD_break:
++		KEYBOARD_AddBuffer(0xe0);
++		KEYBOARD_AddBuffer(pressed ? 0x46 : 0xc6);
++		return;
  	case KBD_printscreen:
 -		/* Not handled yet. But usuable in mapper for special events */
 +		KEYBOARD_AddBuffer(0xe0);
@@ -3231,22 +3243,29 @@ diff -urN '--exclude=.patched' orig/src/ints/bios_disk.cpp dosbox-0.74-3/src/int
 diff -urN '--exclude=.patched' orig/src/ints/bios_keyboard.cpp dosbox-0.74-3/src/ints/bios_keyboard.cpp
 --- orig/src/ints/bios_keyboard.cpp	2019-05-03 01:01:15.000000000 +0800
 +++ dosbox-0.74-3/src/ints/bios_keyboard.cpp	2026-12-13 22:07:49.578705000 +0800
-@@ -247,6 +247,10 @@
+@@ -247,6 +247,11 @@
  #else
  	flags2&=~(0x40+0x20);//remove numlock/capslock pressed (hack for sdl only reporting states)
  #endif
 +	/* Print Screen's E0-prefixed bytes are not Shift or keypad '*'. */
 +	const bool printscreen=(flags3&0x02) &&
 +		((scancode&0x7f)==0x2a || (scancode&0x7f)==0x37);
-+	if (printscreen) goto irq1_end;
++	const bool ctrlBreak=(flags3&0x02) && (scancode&0x7f)==0x46;
++	if (printscreen || ctrlBreak) goto irq1_end;
  	if (DOS_LayoutKey(scancode,flags1,flags2,flags3)) return CBRET_NONE;
  //LOG_MSG("key input %d %d %d %d",scancode,flags1,flags2,flags3);
  	switch (scancode) {
-@@ -451,6 +455,7 @@
+@@ -451,6 +456,13 @@
  	mem_writeb(BIOS_KEYBOARD_FLAGS2,flags2);
  	mem_writeb(BIOS_KEYBOARD_FLAGS3,flags3);
  	mem_writeb(BIOS_KEYBOARD_LEDS,leds);
 +	if (printscreen && scancode==0x37) CALLBACK_RunRealInt(0x05);
++	if (ctrlBreak && scancode==0x46) {
++		mem_writew(BIOS_KEYBOARD_BUFFER_HEAD,mem_readw(BIOS_KEYBOARD_BUFFER_TAIL));
++		mem_writeb(BIOS_KEYBOARD_FLAGS,0x80);
++		CALLBACK_RunRealInt(0x1b);
++		BIOS_AddKeyToBuffer(0);
++	}
  /*	IO_Write(0x20,0x20); moved out of handler to be virtualizable */
  #if 0
  /* Signal the keyboard for next code */
