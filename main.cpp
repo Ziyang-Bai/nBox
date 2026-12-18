@@ -19,10 +19,54 @@ void GFX_ShowMsg(const char *format, ...)
     fputc('\n', stderr);
 }
 
-// Ndless msleep and idle wait for a timer interrupt that can stay masked on CX II.
+// SDL uses the first SP804 counter. Borrow the second only while it is idle.
+static bool waitForTimer(unsigned ms, bool verify)
+{
+    volatile unsigned *const timer = reinterpret_cast<volatile unsigned *>(0x900c0020);
+    volatile unsigned *const vic = reinterpret_cast<volatile unsigned *>(0xdc000000);
+    constexpr unsigned irq = 1u << 18;
+    enum { Load, Value, Control, Clear, Pending };
+    enum { IrqStatus = 0, RawStatus = 2, Select, Enable, Disable };
+    unsigned psr;
+    asm volatile("mrs %0, cpsr" : "=r"(psr));
+    const unsigned mask = vic[Enable];
+    const unsigned control = timer[Control];
+    if (!(psr & 0x80) || !(mask & irq) || (vic[Select] & irq) || (vic[RawStatus] & irq) ||
+        (control & 0x80) || timer[Pending])
+        return false;
+
+    const unsigned load = timer[Load];
+    timer[Control] = 0;
+    timer[Clear] = 1;
+    const unsigned ticks = 32 * ms;
+    timer[Load] = ticks;
+    timer[Control] = 0xa3; // 32-bit one-shot, interrupt enabled
+    // Poll the first interrupt. On subsequent reloads the 32 kHz counter
+    // must start counting down before it is safe to wait for its interrupt.
+    const Uint32 start = SDL_GetTicks();
+    while (!(vic[IrqStatus] & irq) && SDL_GetTicks() - start <= ms) {
+        const unsigned value = timer[Value];
+        if (verify || !value || value >= ticks) continue;
+        vic[Disable] = mask & ~irq & ~vic[Select];
+        asm volatile("mcr p15, 0, %0, c7, c0, 4" :: "r"(0) : "memory");
+        vic[Enable] = mask;
+        break;
+    }
+    const bool expired = (vic[IrqStatus] & irq) && timer[Pending];
+    timer[Control] = 0;
+    timer[Clear] = 1;
+    timer[Load] = load;
+    timer[Control] = control;
+    return expired;
+}
+
+static bool canSleep;
+
 void NBOX_Delay(unsigned ms)
 {
+    if (!ms) return;
     const Uint32 start = SDL_GetTicks();
+    if (canSleep && waitForTimer(ms, false)) return;
     while (SDL_GetTicks() - start < ms) {}
 }
 
@@ -77,6 +121,7 @@ static void run_dosbox(const char *name)
                 WaitForKeyRelease();
                 break;
             }
+            NBOX_Delay(8);
         }
         if (!defaults && (S_ISDIR(info.st_mode) || !config.ParseConfigFile(configPath)))
             E_Exit("Cannot read %s", configPath);
@@ -103,6 +148,7 @@ int main(int argc, char **argv)
         show_msgbox("nBOX", SDL_GetError());
         return 1;
     }
+    canSleep = is_cx2 && waitForTimer(1, true);
     const char *error = nullptr;
     try {
         VideoInit();
