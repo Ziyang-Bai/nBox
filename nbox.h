@@ -1,9 +1,15 @@
 #pragma once
 
 #include "dosbox.h"
+#include <stdint.h>
 #include <map>
 #include <string>
 
+#ifdef NBOX_X
+#define NBOX_NAME "nBOX-X"
+#else
+#define NBOX_NAME "nBOX"
+#endif
 extern const char configPath[];
 constexpr int minSensitivity = 1, maxSensitivity = 1000;
 constexpr int maxMargin = 12, maxFrameskip = 10;
@@ -32,7 +38,7 @@ int PanelKey();
 void PanelMessage(const char *message);
 void DrivesMenu();
 void KeysMenu(bool special);
-void KeysTick(Bit32u now);
+void KeysTick(uint32_t now);
 bool SaveSettings(const std::map<std::string, std::string> &values, std::string &error);
 
 void CaptureSetupDefaults();
@@ -40,7 +46,7 @@ void SettingsMenu();
 void VideoToggleZoom();
 bool VideoPan(int dx, int dy);
 void VideoSpeed(int percent);
-void VideoTick(Bit32u now);
+void VideoTick(uint32_t now);
 void VideoResume();
 void VideoFollowMouse(int x, int y, int maxX, int maxY);
 void DiskActivity(bool write);

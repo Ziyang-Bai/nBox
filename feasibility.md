@@ -27,11 +27,22 @@
 
 要换盘或卸载，先退出游戏并切到其他盘符，再进入 **Drives**。重新选择文件即可换盘，按 `Del` 卸载。
 
+nBOX-X 可用 `BOOT disk.img` 直接引导镜像。已知硬盘几何参数时，可先挂载再引导，例如：
+
+```dos
+imgmount 2 WIN95.IMG -t hdd -fs none -size 512,63,16,26
+boot -l c
+```
+
+请把 `-size` 后的参数换成镜像实际的每扇区字节数、每磁道扇区数、磁头数和柱面数。
+
 ## 保存和恢复设置
 
 按 `Doc + 0`（F10）或选 **Exit → Exit Saving Changes** 保存并返回 DOS。按 `Esc` 放弃修改，有改动时会先询问。挂载操作即时生效。
 
-**More** 可调整 CPU 型号、缩放器、声卡和串口等。该页和带 `*` 的选项重启后生效。
+nBOX-X 的 **Main → Cycle mode → Auto** 会根据负载调节速度，`Start cycles / ms` 设置起始值。对速度敏感的游戏可选 `Fixed`。
+
+经典版的 **More** 可调整 CPU 型号、缩放器、声卡和串口等。该页和带 `*` 的选项重启后生效。
 
 选 **Exit → Load Setup Defaults** 恢复界面中的默认值，保存后生效。配置导致启动失败时，在启动提示出现时按 `Esc` 临时使用默认值。
 

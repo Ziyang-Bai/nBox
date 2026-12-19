@@ -1,0 +1,586 @@
+/* Modified from DOSBox 0.74-3 for nBOX-X on 2026-12-18. */
+
+/*
+ *  Copyright (C) 2002-2010  The DOSBox Team
+ *
+ *  This program is free software; you can redistribute it and/or modify
+ *  it under the terms of the GNU General Public License as published by
+ *  the Free Software Foundation; either version 2 of the License, or
+ *  (at your option) any later version.
+ *
+ *  This program is distributed in the hope that it will be useful,
+ *  but WITHOUT ANY WARRANTY; without even the implied warranty of
+ *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ *  GNU General Public License for more details.
+ *
+ *  You should have received a copy of the GNU General Public License
+ *  along with this program; if not, write to the Free Software
+ *  Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA 02111-1307, USA.
+ */
+
+/* $Id: drive_local.cpp,v 1.82 2009-07-18 18:42:55 c2woody Exp $ */
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <errno.h>
+
+#include "dosbox.h"
+#include "dos_inc.h"
+#include "drives.h"
+#include "support.h"
+#include "cross.h"
+#include "inout.h"
+void DiskActivity(bool write);
+
+class localFile : public DOS_File {
+public:
+	localFile(localDrive& drive, const char* name, FILE * handle);
+	~localFile() override { if (fhandle) fclose(fhandle); }
+	bool Read(uint8_t * data,uint16_t * size) override;
+	bool Write(const uint8_t * data,uint16_t * size) override;
+	bool Seek(uint32_t * pos,uint32_t type) override;
+	bool Close() override;
+	void Flush() override { if (last_action==WRITE) fflush(fhandle); }
+	uint16_t GetInformation(void) override;
+	bool UpdateDateTimeFromHost(void);   
+	void FlagReadOnlyMedium(void);
+private:
+	localDrive& host;
+	FILE * fhandle;
+	bool read_only_medium;
+	enum { NONE,READ,WRITE } last_action;
+};
+
+
+static bool NewDocumentName(char *path) {
+	if (strlen(path)+4 >= CROSS_LEN) return false;
+	strcat(path,".tns");
+	struct stat existing;
+	return stat(path,&existing) != 0;
+}
+
+bool localDrive::FileCreate(DOS_File * * file,const char * name,uint16_t /*attributes*/) {
+	if (WriteProtected()) return false;
+	char newname[CROSS_LEN];
+	strcpy(newname,basedir);
+	strcat(newname,name);
+	CROSS_FILENAME(newname);
+	char *temp_name = dirCache.GetExpandName(newname);
+	struct stat existing;
+	const bool create = stat(temp_name,&existing) != 0;
+	if (create && !NewDocumentName(temp_name)) return false;
+	FILE * hand = fopen_wrap(temp_name,"wb+");
+	if (!hand){
+		LOG_MSG("Warning: file creation failed: %s",newname);
+		return false;
+	}
+   
+	DiskActivity(true);
+	if (create) dirCache.CacheOut(newname);
+	/* Make the 16 bit device information */
+	*file=new localFile(*this,name,hand);
+	(*file)->flags=OPEN_READWRITE;
+
+	return true;
+}
+
+bool localDrive::FileOpen(DOS_File * * file,const char * name,uint32_t flags) {
+	if ((flags & 0xf) != OPEN_READ && WriteProtected()) return false;
+	const char* type;
+	switch (flags&0xf) {
+	case OPEN_READ:type="rb"; break;
+	case OPEN_WRITE:type="rb+"; break;
+	case OPEN_READWRITE:type="rb+"; break;
+	default:
+		DOS_SetError(DOSERR_ACCESS_CODE_INVALID);
+		return false;
+	}
+	char newname[CROSS_LEN];
+	strcpy(newname,basedir);
+	strcat(newname,name);
+	CROSS_FILENAME(newname);
+	dirCache.ExpandName(newname);
+
+	FILE * hand = fopen_wrap(newname,type);
+//	uint32_t err=errno;
+	if (!hand) { 
+		if((flags&0xf) != OPEN_READ) {
+			FILE * hmm = fopen_wrap(newname,"rb");
+			if (hmm) {
+				fclose(hmm);
+				LOG_MSG("Warning: file %s exists and failed to open in write mode.\nPlease Remove write-protection",newname);
+			}
+		}
+		return false;
+	}
+
+	*file=new localFile(*this,name,hand);
+	(*file)->flags=flags;  //for the inheritance flag and maybe check for others.
+	if (readonly) static_cast<localFile *>(*file)->FlagReadOnlyMedium();
+//	(*file)->SetFileName(newname);
+	return true;
+}
+
+FILE * localDrive::GetSystemFilePtr(char const * const name, char const * const type) {
+	if (readonly && strpbrk(type, "wa+")) return NULL;
+
+	char newname[CROSS_LEN];
+	strcpy(newname,basedir);
+	strcat(newname,name);
+	CROSS_FILENAME(newname);
+	dirCache.ExpandName(newname);
+
+	return fopen_wrap(newname,type);
+}
+
+bool localDrive::GetSystemFilename(char *sysName, char const * const dosName) {
+
+	strcpy(sysName, basedir);
+	strcat(sysName, dosName);
+	CROSS_FILENAME(sysName);
+	dirCache.ExpandName(sysName);
+	return true;
+}
+
+bool localDrive::FileUnlink(const char * name) {
+	if (WriteProtected()) return false;
+	char newname[CROSS_LEN];
+	strcpy(newname,basedir);
+	strcat(newname,name);
+	CROSS_FILENAME(newname);
+	char *fullname = dirCache.GetExpandName(newname);
+	if (unlink(fullname)) {
+		//Unlink failed for some reason try finding it.
+		struct stat buffer;
+		if(stat(fullname,&buffer)) return false; // File not found.
+
+		FILE* file_writable = fopen_wrap(fullname,"rb+");
+		if(!file_writable) return false; //No acces ? ERROR MESSAGE NOT SET. FIXME ?
+		fclose(file_writable);
+
+		//File exists and can technically be deleted, nevertheless it failed.
+		//This means that the file is probably open by some process.
+		//See if We have it open.
+		bool found_file = false;
+		for(Bitu i = 0;i < DOS_FILES;i++){
+			if(Files[i] && Files[i]->IsName(name)) {
+				Bitu max = DOS_FILES;
+				while(Files[i]->IsOpen() && max--) {
+					Files[i]->Close();
+					if (Files[i]->RemoveRef()<=0) break;
+				}
+				found_file=true;
+			}
+		}
+		if(!found_file) return false;
+		if (!unlink(fullname)) {
+			dirCache.DeleteEntry(newname);
+			return true;
+		}
+		return false;
+	} else {
+		dirCache.DeleteEntry(newname);
+		return true;
+	}
+}
+
+bool localDrive::FindFirst(const char * _dir,DOS_DTA & dta,bool fcb_findfirst) {
+	char tempDir[CROSS_LEN];
+	strcpy(tempDir,basedir);
+	strcat(tempDir,_dir);
+	CROSS_FILENAME(tempDir);
+
+	if (allocation.mediaid==0xF0 ) {
+		EmptyCache(); //rescan floppie-content on each findfirst
+	}
+    
+	char end[2]={CROSS_FILESPLIT,0};
+	if (tempDir[strlen(tempDir)-1]!=CROSS_FILESPLIT) strcat(tempDir,end);
+	
+	uint16_t id;
+	if (!dirCache.FindFirst(tempDir,id)) {
+		DOS_SetError(DOSERR_PATH_NOT_FOUND);
+		return false;
+	}
+	strcpy(srchInfo[id].srch_dir,tempDir);
+	dta.SetDirID(id);
+	
+	uint8_t sAttr;
+	dta.GetSearchParams(sAttr,tempDir);
+
+		if (sAttr == DOS_ATTR_VOLUME) {
+			if ( strcmp(dirCache.GetLabel(), "") == 0 ) {
+				DOS_SetError(DOSERR_NO_MORE_FILES);
+				return false;
+			}
+			dta.SetResult(dirCache.GetLabel(),0,0,0,DOS_ATTR_VOLUME);
+			return true;
+		} else if ((sAttr & DOS_ATTR_VOLUME)  && (*_dir == 0) && !fcb_findfirst) { 
+		//should check for a valid leading directory instead of 0
+		//exists==true if the volume label matches the searchmask and the path is valid
+			if (WildFileCmp(dirCache.GetLabel(),tempDir)) {
+				dta.SetResult(dirCache.GetLabel(),0,0,0,DOS_ATTR_VOLUME);
+				return true;
+			}
+		}
+	return FindNext(dta);
+}
+
+bool localDrive::FindNext(DOS_DTA & dta) {
+
+	char *dir_ent, *longname;
+	struct stat stat_block;
+	char full_name[CROSS_LEN];
+	char dir_entcopy[CROSS_LEN];
+
+	uint8_t srch_attr;char srch_pattern[DOS_NAMELENGTH_ASCII];
+	uint8_t find_attr;
+
+	dta.GetSearchParams(srch_attr,srch_pattern);
+	uint16_t id = dta.GetDirID();
+
+again:
+	if (!dirCache.FindNext(id,dir_ent,longname)) {
+		DOS_SetError(DOSERR_NO_MORE_FILES);
+		return false;
+	}
+	if(!WildFileCmp(dir_ent,srch_pattern)) goto again;
+
+	strcpy(full_name,srchInfo[id].srch_dir);
+	strcat(full_name,dir_ent);
+	
+	//GetExpandName might indirectly destroy dir_ent (by caching in a new directory 
+	//and due to its design dir_ent might be lost.)
+	//Copying dir_ent first
+	strcpy(dir_entcopy,dir_ent);
+	if (stat(dirCache.GetExpandName(full_name),&stat_block)!=0) { 
+		goto again;//No symlinks and such
+	}	
+
+	if(stat_block.st_mode & S_IFDIR) find_attr=DOS_ATTR_DIRECTORY;
+	else find_attr=DOS_ATTR_ARCHIVE | (readonly ? DOS_ATTR_READ_ONLY : 0);
+ 	if (~srch_attr & find_attr & (DOS_ATTR_DIRECTORY | DOS_ATTR_HIDDEN | DOS_ATTR_SYSTEM)) goto again;
+	
+	/*file is okay, setup everything to be copied in DTA Block */
+	char find_name[DOS_NAMELENGTH_ASCII];uint16_t find_date,find_time;uint32_t find_size;
+
+	if(strlen(dir_entcopy)<DOS_NAMELENGTH_ASCII){
+		strcpy(find_name,dir_entcopy);
+		upcase(find_name);
+	} 
+
+	find_size=(uint32_t) stat_block.st_size;
+	struct tm *time;
+	if((time=localtime(&stat_block.st_mtim.tv_sec))!=0){
+		find_date=DOS_PackDate((uint16_t)(time->tm_year+1900),(uint16_t)(time->tm_mon+1),(uint16_t)time->tm_mday);
+		find_time=DOS_PackTime((uint16_t)time->tm_hour,(uint16_t)time->tm_min,(uint16_t)time->tm_sec);
+	} else {
+		find_time=6; 
+		find_date=4;
+	}
+	dta.SetResult(find_name,find_size,find_date,find_time,find_attr);
+	return true;
+}
+
+bool localDrive::GetFileAttr(const char * name,uint16_t * attr) {
+	char newname[CROSS_LEN];
+	strcpy(newname,basedir);
+	strcat(newname,name);
+	CROSS_FILENAME(newname);
+	dirCache.ExpandName(newname);
+
+	struct stat status;
+	if (stat(newname,&status)==0) {
+		*attr=DOS_ATTR_ARCHIVE;
+		if(status.st_mode & S_IFDIR) *attr|=DOS_ATTR_DIRECTORY;
+		else if (readonly) *attr|=DOS_ATTR_READ_ONLY;
+		return true;
+	}
+	*attr=0;
+	return false; 
+}
+
+bool localDrive::MakeDir(const char * dir) {
+	if (WriteProtected()) return false;
+	char newdir[CROSS_LEN];
+	strcpy(newdir,basedir);
+	strcat(newdir,dir);
+	CROSS_FILENAME(newdir);
+	int temp=mkdir(dirCache.GetExpandName(newdir),0700);
+	if (temp==0) dirCache.CacheOut(newdir,true);
+
+	return (temp==0);// || ((temp!=0) && (errno==EEXIST));
+}
+
+bool localDrive::RemoveDir(const char * dir) {
+	if (WriteProtected()) return false;
+	char newdir[CROSS_LEN];
+	strcpy(newdir,basedir);
+	strcat(newdir,dir);
+	CROSS_FILENAME(newdir);
+	int temp=rmdir(dirCache.GetExpandName(newdir));
+	if (temp==0) dirCache.DeleteEntry(newdir,true);
+	return (temp==0);
+}
+
+bool localDrive::TestDir(const char * dir) {
+	char newdir[CROSS_LEN];
+	strcpy(newdir,basedir);
+	strcat(newdir,dir);
+	CROSS_FILENAME(newdir);
+	dirCache.ExpandName(newdir);
+	// Skip directory test, if "\"
+	size_t len = strlen(newdir);
+	if (len && (newdir[len-1]!='\\')) {
+		// It has to be a directory !
+		struct stat test;
+		if (stat(newdir,&test))			return false;
+		if ((test.st_mode & S_IFDIR)==0)	return false;
+	};
+	int temp=access(newdir,F_OK);
+	return (temp==0);
+}
+
+bool localDrive::Rename(const char * oldname,const char * newname) {
+	if (WriteProtected()) return false;
+	char newold[CROSS_LEN];
+	strcpy(newold,basedir);
+	strcat(newold,oldname);
+	CROSS_FILENAME(newold);
+	dirCache.ExpandName(newold);
+	
+	char newnew[CROSS_LEN];
+	strcpy(newnew,basedir);
+	strcat(newnew,newname);
+	CROSS_FILENAME(newnew);
+	char *destination = dirCache.GetExpandName(newnew);
+	struct stat source;
+	if (stat(newold,&source) != 0) return false;
+	if (!S_ISDIR(source.st_mode) && !NewDocumentName(destination)) return false;
+	int temp=rename(newold,destination);
+	if (temp==0) dirCache.EmptyCache();
+	return (temp==0);
+
+}
+
+bool localDrive::AllocationInfo(uint16_t * _bytes_sector,uint8_t * _sectors_cluster,uint16_t * _total_clusters,uint16_t * _free_clusters) {
+	/* Always report 100 mb free should be enough */
+	/* Total size is always 1 gb */
+	*_bytes_sector=allocation.bytes_sector;
+	*_sectors_cluster=allocation.sectors_cluster;
+	*_total_clusters=allocation.total_clusters;
+	*_free_clusters=allocation.free_clusters;
+	return true;
+}
+
+bool localDrive::FileExists(const char* name) {
+	char newname[CROSS_LEN];
+	strcpy(newname,basedir);
+	strcat(newname,name);
+	CROSS_FILENAME(newname);
+	dirCache.ExpandName(newname);
+	FILE* Temp=fopen(newname,"rb"); //No reading done, so no wrapping for 0.74-3 (later code uses different calls)
+	if(Temp==NULL) return false;
+	fclose(Temp);
+	return true;
+}
+
+bool localDrive::FileStat(const char* name, FileStat_Block * const stat_block) {
+	char newname[CROSS_LEN];
+	strcpy(newname,basedir);
+	strcat(newname,name);
+	CROSS_FILENAME(newname);
+	dirCache.ExpandName(newname);
+	struct stat temp_stat;
+	if(stat(newname,&temp_stat)!=0) return false;
+	/* Convert the stat to a FileStat */
+	struct tm *time;
+	if((time=localtime(&temp_stat.st_mtim.tv_sec))!=0) {
+		stat_block->time=DOS_PackTime((uint16_t)time->tm_hour,(uint16_t)time->tm_min,(uint16_t)time->tm_sec);
+		stat_block->date=DOS_PackDate((uint16_t)(time->tm_year+1900),(uint16_t)(time->tm_mon+1),(uint16_t)time->tm_mday);
+	} else {
+
+	}
+	stat_block->size=(uint32_t)temp_stat.st_size;
+	return true;
+}
+
+
+uint8_t localDrive::GetMediaByte(void) {
+	return allocation.mediaid;
+}
+
+bool localDrive::isRemote(void) {
+	return false;
+}
+
+bool localDrive::isRemovable(void) {
+	return false;
+}
+
+Bits localDrive::UnMount(void) { 
+	delete this;
+	return 0; 
+}
+
+localDrive::localDrive(const char * startdir,uint16_t _bytes_sector,uint8_t _sectors_cluster,uint16_t _total_clusters,uint16_t _free_clusters,uint8_t _mediaid) {
+	strcpy(basedir,startdir);
+	snprintf(info,sizeof(info),"local directory %s",startdir);
+	allocation.bytes_sector=_bytes_sector;
+	allocation.sectors_cluster=_sectors_cluster;
+	allocation.total_clusters=_total_clusters;
+	allocation.free_clusters=_free_clusters;
+	allocation.mediaid=_mediaid;
+
+	dirCache.SetBaseDir(basedir,this);
+}
+
+
+bool localFile::Read(uint8_t * data,uint16_t * size) {
+	if ((this->flags & 0xf) == OPEN_WRITE) {	// check if file opened in write-only mode
+		DOS_SetError(DOSERR_ACCESS_DENIED);
+		return false;
+	}
+	if (last_action==WRITE) fseek(fhandle,ftell(fhandle),SEEK_SET);
+	last_action=READ;
+	*size=(uint16_t)fread(data,1,*size,fhandle);
+	if (*size) DiskActivity(false);
+	/* Fake harddrive motion. Inspector Gadget with soundblaster compatible */
+	/* Same for Igor */
+	/* hardrive motion => unmask irq 2. Only do it when it's masked as unmasking is realitively heavy to emulate */
+	uint8_t mask = IO_Read(0x21);
+	if(mask & 0x4 ) IO_Write(0x21,mask&0xfb);
+	return true;
+}
+
+bool localFile::Write(const uint8_t * data,uint16_t * size) {
+	if ((this->flags & 0xf) == OPEN_READ) {	// check if file opened in read-only mode
+		DOS_SetError(DOSERR_ACCESS_DENIED);
+		return false;
+	}
+	if (last_action==READ) fseek(fhandle,ftell(fhandle),SEEK_SET);
+	last_action=WRITE;
+	if(*size==0){  
+		// Ndless newlib has no ftruncate for host files.
+		DOS_SetError(DOSERR_ACCESS_DENIED);
+		return false;
+    }
+    else 
+    {
+		*size=(uint16_t)fwrite(data,1,*size,fhandle);
+		if (*size) DiskActivity(true);
+		return true;
+    }
+}
+
+bool localFile::Seek(uint32_t * pos,uint32_t type) {
+	int seektype;
+	switch (type) {
+	case DOS_SEEK_SET:seektype=SEEK_SET;break;
+	case DOS_SEEK_CUR:seektype=SEEK_CUR;break;
+	case DOS_SEEK_END:seektype=SEEK_END;break;
+	default:
+	//TODO Give some doserrorcode;
+		return false;//ERROR
+	}
+	int ret=fseek(fhandle,*reinterpret_cast<int32_t*>(pos),seektype);
+	if (ret!=0) {
+		// Out of file range, pretend everythings ok 
+		// and move file pointer top end of file... ?! (Black Thorne)
+		fseek(fhandle,0,SEEK_END);
+	};
+	*pos=(uint32_t)ftell(fhandle);
+	last_action=NONE;
+	return true;
+}
+
+bool localFile::Close() {
+	// only close if one reference left
+	if (refCtr==1) {
+		if(fhandle) fclose(fhandle);
+		fhandle = 0;
+		open = false;
+	};
+	return true;
+}
+
+uint16_t localFile::GetInformation(void) {
+	return read_only_medium?0x40:0;
+}
+	
+
+localFile::localFile(localDrive& drive, const char* _name, FILE * handle) : host(drive) {
+	fhandle=handle;
+	open=true;
+
+	attr=DOS_ATTR_ARCHIVE;
+	last_action=NONE;
+	read_only_medium=false;
+
+	name=0;
+	SetName(_name);
+	UpdateDateTimeFromHost();
+}
+
+void localFile::FlagReadOnlyMedium(void) {
+	read_only_medium = true;
+}
+
+bool localFile::UpdateDateTimeFromHost(void) {
+	if(!open) return false;
+	struct stat temp_stat;
+	char path[CROSS_LEN];
+	if (!host.GetSystemFilename(path,name) || stat(path,&temp_stat) != 0) return false;
+	struct tm * ltime;
+	if((ltime=localtime(&temp_stat.st_mtim.tv_sec))!=0) {
+		time=DOS_PackTime((uint16_t)ltime->tm_hour,(uint16_t)ltime->tm_min,(uint16_t)ltime->tm_sec);
+		date=DOS_PackDate((uint16_t)(ltime->tm_year+1900),(uint16_t)(ltime->tm_mon+1),(uint16_t)ltime->tm_mday);
+	} else {
+		time=1;date=1;
+	}
+	return true;
+}
+
+void localDrive::FindClose(uint16_t handle) {
+	dirCache.FindClose(handle);
+}
+
+void localDrive::CloseSearches(uint16_t psp) {
+	dirCache.FindCloseByPSP(psp);
+}
+
+bool localDrive::SetFileAttr(const char *name, uint16_t attr) {
+	uint16_t old_attr;
+	if (!GetFileAttr(name,&old_attr)) return false;
+	if (old_attr == attr) return true;
+	DOS_SetError(DOSERR_ACCESS_DENIED);
+	return false;
+}
+
+bool localDrive::GetFileAttrEx(char *name, struct stat *status) {
+	char path[CROSS_LEN];
+	return GetSystemFilename(path,name) && !stat(path,status);
+}
+
+unsigned long localDrive::GetCompressedSize(char *name) {
+	struct stat status;
+	return GetFileAttrEx(name,&status) ? status.st_size : 0xffffffffUL;
+}
+
+void *localDrive::opendir(const char *name) {
+	return open_directory(name);
+}
+
+void localDrive::closedir(void *handle) {
+	close_directory(static_cast<dir_information *>(handle));
+}
+
+bool localDrive::read_directory_first(void *handle, char *name, char *sname, bool &isdir) {
+	return ::read_directory_first(static_cast<dir_information *>(handle),name,sname,isdir);
+}
+
+bool localDrive::read_directory_next(void *handle, char *name, char *sname, bool &isdir) {
+	return ::read_directory_next(static_cast<dir_information *>(handle),name,sname,isdir);
+}

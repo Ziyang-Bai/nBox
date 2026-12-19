@@ -18,6 +18,7 @@ void InputInit(Section *section)
     margin = sdl->Get_int("margin");
 }
 
+#ifndef NBOX_X
 struct Hotkey {
     KBD_KEYS key;
     MAPPER_Handler *handler[4];
@@ -37,12 +38,14 @@ void MAPPER_AddHandler(MAPPER_Handler *handler, MapKeys key, Bitu mods,
     hotkeys[key].handler[mods] = handler;
 }
 
+#endif
 static void update_key(KBD_KEYS key, bool pressed, Bitu mods)
 {
     static bool down[KBD_LAST];
     if (down[key] == pressed) return;
     down[key] = pressed;
 
+#ifndef NBOX_X
     for (auto &h : hotkeys) {
         if (h.key != key) continue;
         /* A modifier can be released before the function key. */
@@ -51,6 +54,7 @@ static void update_key(KBD_KEYS key, bool pressed, Bitu mods)
         h.held(pressed);
         return;
     }
+#endif
     KEYBOARD_AddKey(key, pressed);
 }
 
@@ -82,7 +86,11 @@ static Button buttons[] = {
     {KEY_NSPIRE_ENTER, KBD_enter}, {KEY_NSPIRE_RET, KBD_kpenter},
     {KEY_NSPIRE_DEL, KBD_backspace, KBD_delete}, {KEY_NSPIRE_CAT, KBD_insert},
     {KEY_NSPIRE_FLAG, KBD_capslock, KBD_scrolllock},
+#ifdef NBOX_X
+    {KEY_NSPIRE_HOME, KBD_lwindows, KBD_end},
+#else
     {KEY_NSPIRE_HOME, KBD_leftwin, KBD_end},
+#endif
     {KEY_NSPIRE_eEXP, KBD_break, KBD_f2},
     {KEY_NSPIRE_SQU, KBD_capslock, KBD_f4},
     {KEY_NSPIRE_TENX, KBD_numlock, KBD_f6},
@@ -111,7 +119,7 @@ static bool shortcut(KBD_KEYS key)
     return true;
 }
 
-static void mouse_button(Bit8u button, bool pressed)
+static void mouse_button(uint8_t button, bool pressed)
 {
     static bool down[2];
     if (down[button] == pressed) return;
@@ -120,11 +128,11 @@ static void mouse_button(Bit8u button, bool pressed)
     else Mouse_ButtonReleased(button);
 }
 
-static void update_mouse(bool doc, bool *keys, Bit32u now)
+static void update_mouse(bool doc, bool *keys, uint32_t now)
 {
     static bool tracking, clicked, padHeld;
     static unsigned panDirection = TPAD_ARROW_NONE;
-    static Bit32u lastPan, repeatDelay;
+    static uint32_t lastPan, repeatDelay;
     static int x, y;
     touchpad_report_t pad;
     if (!touchpad_scan(&pad)) {
@@ -183,8 +191,8 @@ static void update_mouse(bool doc, bool *keys, Bit32u now)
 
 void GFX_Events(void)
 {
-    static Bit32u last = -8;
-    const Bit32u now = GetTicks();
+    static uint32_t last = -8;
+    const uint32_t now = GetTicks();
     if (now - last < 8) return;
     last = now;
     VideoTick(now);

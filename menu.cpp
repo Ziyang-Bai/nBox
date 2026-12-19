@@ -35,10 +35,10 @@ static int action()
 int PanelKey()
 {
     static int previous;
-    static Bit32u last, delay;
+    static uint32_t last, delay;
     for (;;) {
         int key = action();
-        const Bit32u now = GetTicks();
+        const uint32_t now = GetTicks();
         if (!key) previous = 0;
         else if (key != previous || (key <= P_MINUS && now - last >= delay)) {
             delay = key == previous ? 95 : 350;
@@ -102,6 +102,7 @@ using Settings = std::map<string, string>;
 static Settings defaults, saved;
 static std::map<string, Property *> properties;
 
+#ifndef NBOX_X
 struct Group {
     const char *name;
     const char *keys[9];
@@ -118,6 +119,7 @@ static const Group groups[] = {
                        "serial.serial1", "serial.serial2", "serial.serial3", "serial.serial4"}}
 };
 
+#endif
 void CaptureSetupDefaults()
 {
     // Capture only editable settings, after nBOX overrides and before the user's file.
@@ -133,13 +135,20 @@ void CaptureSetupDefaults()
         }
         E_Exit("Unknown setup option: %s", key.c_str());
     };
+#ifdef NBOX_X
+    for (const char *key : {"cpu.cycles", "cpu.autocycles", "cpu.core", "dosbox.memsize", "dos.xms", "dos.ems", "dos.umb",
+                            "render.frameskip", "sdl.osd", "sdl.follow", "sdl.margin", "sdl.sensitivity"})
+#else
     for (const char *key : {"cpu.cycles", "cpu.core", "dosbox.memsize", "dosbox.machine",
                             "dos.xms", "dos.ems", "dos.umb", "render.frameskip",
                             "sdl.osd", "sdl.follow", "sdl.margin", "sdl.sensitivity"})
+#endif
         capture(key);
+#ifndef NBOX_X
     for (const auto &group : groups)
         for (const char *key : group.keys)
             if (key) capture(key);
+#endif
 }
 
 static void changeOption(const string &key, string &value, int step)
@@ -172,6 +181,7 @@ static void changeOption(const string &key, string &value, int step)
     value = choices.front().ToString();
 }
 
+#ifndef NBOX_X
 static void advanced(const Group &group, Settings &values)
 {
     int row = 0;
@@ -204,6 +214,7 @@ static void changeCycles(int mode, int fixed)
     CPU_Reset_AutoAdjust();
 }
 
+#endif
 static bool confirm(const char *question)
 {
     PanelDialog(question, "Enter: Yes    Esc: No");
@@ -212,6 +223,7 @@ static bool confirm(const char *question)
     return key == P_OK;
 }
 
+#ifndef NBOX_X
 static int cycleMode(const string &cycles)
 {
     if (cycles.find("auto") == 0) return 1;
@@ -219,13 +231,16 @@ static int cycleMode(const string &cycles)
     return 0;
 }
 
+#endif
 static bool save(Settings &values, bool zoom, bool reset, int fixed)
 {
     if (!confirm("Save changes and exit?")) return false;
+#ifndef NBOX_X
     if (values.at("cpu.core") == "simple" && values.at("cpu.cputype") == "386_prefetch") {
         PanelMessage("386_prefetch needs the normal, auto or dynamic core.");
         return false;
     }
+#endif
     Settings changes;
     for (const auto &entry : values)
         if (reset || entry.second != saved.at(entry.first)) changes.insert(entry);
@@ -234,10 +249,17 @@ static bool save(Settings &values, bool zoom, bool reset, int fixed)
         PanelMessage(error.c_str());
         return false;
     }
+#ifdef NBOX_X
+    if (reset || changes.count("cpu.autocycles") || changes.count("cpu.cycles")) {
+        CPU_CycleAutoAdjust = values.at("cpu.autocycles") == "true";
+        CPU_CycleMax = fixed;
+    }
+#else
     const string &cycles = values.at("cpu.cycles");
     const int mode = cycleMode(cycles);
     if (cycles != saved.at("cpu.cycles") || (!mode && fixed != CPU_CycleMax))
         changeCycles(mode, fixed);
+#endif
     defaultSensitivity = sensitivity = atoi(values.at("sdl.sensitivity").c_str());
     osdMode = atoi(values.at("sdl.osd").c_str());
     followMode = atoi(values.at("sdl.follow").c_str());
@@ -250,13 +272,20 @@ static bool save(Settings &values, bool zoom, bool reset, int fixed)
 
 void SettingsMenu()
 {
+#ifdef NBOX_X
+    enum { Main, Display, Tools, Exit, Pages };
+    static const char *const tabs[Pages] = {"Main", "Display", "Tools", "Exit"};
+#else
     enum { Main, Display, More, Tools, Exit, Pages };
     static const char *const tabs[Pages] = {"Main", "Display", "More", "Tools", "Exit"};
     static const char *const modes[] = {"Fixed", "Auto", "Max"};
+#endif
     static const char *const osd[OsdCount] = {"Off", "Compact", "Detailed"};
     static const char *const follow[FollowCount] = {"Manual", "Mouse", "Text cursor", "Both"};
+#ifndef NBOX_X
     static const char *const cores[] = {"normal", "dynamic", "auto", "simple"};
     static const char *const cards[] = {"vgaonly", "svga_s3", "svga_et4000", "svga_et3000", "svga_paradise", "ega", "cga", "hercules"};
+#endif
     static const char *const memory[] = {"dos.xms", "dos.ems", "dos.umb"};
     if (saved.empty())
         for (const auto &entry : properties) saved[entry.first] = entry.second->GetValue().ToString();
@@ -266,19 +295,26 @@ void SettingsMenu()
     initial["sdl.follow"] = number(followMode);
     initial["sdl.margin"] = number(margin);
     initial["render.frameskip"] = number(render.frameskip.max);
+#ifndef NBOX_X
     if (!CPU_CycleAutoAdjust && !(CPU_AutoDetermineMode & (CPU_AUTODETERMINE_CYCLES |
             (CPU_AUTODETERMINE_CYCLES << CPU_AUTODETERMINE_SHIFT))))
         initial["cpu.cycles"] = "fixed " + number(CPU_CycleMax);
+#endif
     Settings values = initial;
     bool zoom = VideoZoomed(), reset = false;
     int page = Main, cursor[Pages] = {}, fixed = CPU_CycleMax;
+#ifdef NBOX_X
+    fixed = atoi(values.at("cpu.cycles").c_str());
+#endif
     auto discard = [&]() {
         return (!reset && values == initial && zoom == VideoZoomed()) || confirm("Discard changes?");
     };
     for (;;) {
         int &row = cursor[page];
         string &cycles = values.at("cpu.cycles");
+#ifndef NBOX_X
         int mode = cycleMode(cycles);
+#endif
         const int speed = atoi(values.at("sdl.sensitivity").c_str());
         const int osdIndex = atoi(values.at("sdl.osd").c_str());
         const int followIndex = atoi(values.at("sdl.follow").c_str());
@@ -290,11 +326,18 @@ void SettingsMenu()
         SetupTabs(tabs, Pages, page);
         switch (page) {
         case Main:
+#ifdef NBOX_X
+            item("Cycle mode", values.at("cpu.autocycles") == "true" ? "Auto" : "Fixed");
+            item(values.at("cpu.autocycles") == "true" ? "Start cycles / ms" : "Cycles / ms", cycles.c_str());
+#else
             item("Cycle mode", modes[mode]);
             item("Cycles / ms", number(mode ? CPU_CycleMax : fixed).c_str());
+#endif
             item("CPU core *", values.at("cpu.core").c_str());
             item("Memory *", (values.at("dosbox.memsize") + " MiB").c_str());
+#ifndef NBOX_X
             item("Video card *", values.at("dosbox.machine").c_str());
+#endif
             item("XMS *", values.at(memory[0]).c_str());
             item("EMS *", values.at(memory[1]).c_str());
             item("UMB *", values.at(memory[2]).c_str());
@@ -307,9 +350,11 @@ void SettingsMenu()
             item("Side margin", (values.at("sdl.margin") + " px").c_str());
             item("Mouse speed", (number(speed) + "%").c_str());
             break;
+#ifndef NBOX_X
         case More:
             for (const auto &group : groups) item(group.name, "Enter");
             break;
+#endif
         case Tools:
             item("\x10 Drives");
             item("\x10 Keyboard");
@@ -318,7 +363,7 @@ void SettingsMenu()
             item("Exit Saving Changes");
             item("Exit Discarding Changes");
             item("Load Setup Defaults");
-            item("Exit nBOX");
+            item("Exit " NBOX_NAME);
             break;
         }
         PanelFooter("\x1b\x1a Page      \x18\x19 Select    +/- Change",
@@ -339,7 +384,9 @@ void SettingsMenu()
                 if (save(values, zoom, reset, fixed)) return;
                 continue;
             }
+#ifndef NBOX_X
             if (page == More) advanced(groups[row], values);
+#endif
             if (page == Tools) {
                 if (row == 0) DrivesMenu();
                 else if (discard()) { KeysMenu(false); return; }
@@ -348,11 +395,15 @@ void SettingsMenu()
                 if (row == 1 && discard()) return;
                 if (row == 2 && confirm("Load setup defaults?")) {
                     values = defaults;
+#ifdef NBOX_X
+                    fixed = atoi(values.at("cpu.cycles").c_str());
+#else
                     fixed = atoi(values.at("cpu.cycles").c_str() + 6);
+#endif
                     zoom = false;
                     reset = true;
                 }
-                if (row == 3 && confirm("Exit nBOX and lose work?")) throw 0;
+                if (row == 3 && confirm("Exit " NBOX_NAME " and lose work?")) throw 0;
             }
             continue;
         case P_MINUS: case P_PLUS: break;
@@ -360,6 +411,14 @@ void SettingsMenu()
         }
         const int step = key == P_MINUS ? -1 : 1;
         if (page == Main) switch (row) {
+#ifdef NBOX_X
+        case 0: changeOption("cpu.autocycles", values.at("cpu.autocycles"), step); break;
+        case 1:
+            fixed = adjust(fixed, step * (fixed >= 10000 ? 1000 : 100), 1, 0x7fffffff);
+            cycles = number(fixed);
+            break;
+        case 2: changeOption("cpu.core", values.at("cpu.core"), step); break;
+#else
         case 0:
             mode = (mode + step + 3) % 3;
             cycles = mode == 2 ? "max" : mode == 1 ? "auto" : "fixed " + number(fixed);
@@ -369,13 +428,18 @@ void SettingsMenu()
             cycles = "fixed " + number(fixed);
             break;
         case 2: values["cpu.core"] = nextValue(values.at("cpu.core"), cores, step); break;
+#endif
         case 3: {
             int ram = atoi(values.at("dosbox.memsize").c_str());
             values["dosbox.memsize"] = number(adjust(ram, step, minMemoryMiB, maxMemoryMiB));
             break;
         }
+#ifdef NBOX_X
+        default: changeOption(memory[row - 4], values.at(memory[row - 4]), step); break;
+#else
         case 4: values["dosbox.machine"] = nextValue(values.at("dosbox.machine"), cards, step); break;
         default: changeOption(memory[row - 5], values.at(memory[row - 5]), step); break;
+#endif
         }
         if (page == Display) switch (row) {
         case 0: values["sdl.osd"] = number((osdIndex + OsdCount + step) % OsdCount); break;

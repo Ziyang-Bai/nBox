@@ -19,20 +19,24 @@ void gui_do_stuff(bool wait)
 {
     if (!wait) return;
     static int ticks, delay;
+    static const bool dbx = access("nBOX-X.tns", F_OK) == 0;
+    const char *config = dbx ? "/Test/nBOX-X.conf.tns" : "/Test/nBOX.conf.tns";
     if (++ticks == 5) {
         usblink_queue_new_dir("/Test", nullptr, nullptr);
         if (access("input.conf", F_OK) == 0)
-            usblink_queue_put_file("input.conf", "/Test/nBOX.conf.tns", nullptr, nullptr);
-        usblink_queue_put_file("nBOX.tns", "/Test/nBOX.tns", transfer, nullptr);
+            usblink_queue_put_file("input.conf", config, nullptr, nullptr);
+        usblink_queue_put_file(dbx ? "nBOX-X.tns" : "nBOX.tns", dbx ? "/Test/nBOX-X.tns" : "/Test/nBOX.tns", transfer, nullptr);
     }
     if (ticks > 9000) exit(3);
     if (progress != 100 || delay-- > 0) return;
 
-    static const char *keys = "EMHZ*/=XKT?1P+-0";
+    static const char *keys = "EMHZ*/=XKT?1P+-0echo _xit";
     static const int codes[] = {keymap::enter, keymap::menu, keymap::ah, keymap::az,
                                 keymap::mult, keymap::div, keymap::equ, keymap::esc,
                                 keymap::ak, keymap::tab, keymap::punct, keymap::n1, keymap::pad,
-                                keymap::plus, keymap::minus, keymap::n0};
+                                keymap::plus, keymap::minus, keymap::n0, keymap::ae, keymap::ac,
+                                keymap::ah, keymap::ao, keymap::space, keymap::dot,
+                                keymap::ax, keymap::ai, keymap::at};
     static bool release;
     static int code;
     if (release) {
@@ -53,7 +57,10 @@ void gui_do_stuff(bool wait)
         keypad_set_key(keymap::esc / 11, keymap::esc % 11, key == 'Q');
     } else if (key == 'G') {
         progress = 0;
-        usblink_queue_download("/Test/nBOX.conf.tns", "saved.conf", transfer, nullptr);
+        usblink_queue_download(config, "saved.conf", transfer, nullptr);
+    } else if (key == 'R') {
+        progress = 0;
+        usblink_queue_download("/Test/O.tns", "result", transfer, nullptr);
     } else if (key == '#') {
         uint16_t pixels[320 * 240];
         lcd_cx_draw_frame(pixels);

@@ -4,11 +4,21 @@
 #include <algorithm>
 #include <memory>
 #include <strings.h>
-
+#include <stdint.h>
+#include "bios_disk.h"
 namespace {
 
 enum Medium { Folder, Floppy, HardDisk, CD, Other };
 const char *const names[] = {"Folder", "Floppy", "HDD", "ISO", "System"};
+#ifdef NBOX_X
+const bool &booted = dos_kernel_disabled;
+static const char *image_name(const imageDisk *disk) { return disk->diskname.c_str(); }
+static const char unmount_error[] = "Cannot unmount this drive.";
+#else
+const bool &booted = DriveManager::booted;
+static const char *image_name(const imageDisk *disk) { return reinterpret_cast<const char *>(disk->diskname); }
+static const char unmount_error[] = "Remove the first or last CD drive first.";
+#endif
 const char root[] = "/documents/";
 const int rows = 15;
 
@@ -23,7 +33,9 @@ static Medium image_type(const char *name)
     if (len >= 4 && !strcasecmp(name + len - 4, ".tns")) len -= 4;
     if (len < 4) return Other;
     const char *ext = name + len - 4;
+#ifndef NBOX_X
     if (!strncasecmp(ext, ".iso", 4)) return CD;
+#endif
     if (!strncasecmp(ext, ".img", 4) || !strncasecmp(ext, ".ima", 4) ||
         !strncasecmp(ext, ".dsk", 4)) return Floppy;
     return Other;
@@ -86,7 +98,7 @@ static bool confirm(int drive, const std::string &path, Medium type, bool &readO
 static bool same_image(const std::string &path, const imageDisk *disk)
 {
     if (!disk) return false;
-    const char *name = reinterpret_cast<const char *>(disk->diskname);
+    const char *name = image_name(disk);
     if (*name == '/') return !strcasecmp(name, path.c_str());
     while (name[0] == '.' && name[1] == '/') name += 2;
     return !strcasecmp((start_directory() + name).c_str(), path.c_str());
@@ -94,7 +106,7 @@ static bool same_image(const std::string &path, const imageDisk *disk)
 
 static const char *mount(int drive, const std::string &path, Medium type, bool readOnly)
 {
-    const Bit8u media = drive < 2 ? 0xf0 : 0xf8;
+    const uint8_t media = drive < 2 ? 0xf0 : 0xf8;
     if (type == Floppy || type == HardDisk) {
         for (int i = 0; i < DOS_DRIVES; i++) {
             fatDrive *fat = dynamic_cast<fatDrive *>(Drives[i]);
@@ -103,8 +115,19 @@ static const char *mount(int drive, const std::string &path, Medium type, bool r
         for (imageDisk *disk : imageDiskList)
             if (same_image(path, disk)) return "Image already mounted in the BIOS.";
     }
-    if (DriveManager::booted) {
+    if (booted) {
         imageDisk *disk = nullptr;
+#ifdef NBOX_X
+        if (type != Other) {
+            disk = imageDisk::Open(path.c_str(), readOnly);
+            if (!disk) return "Cannot open floppy image.";
+            if (!disk->active || disk->hardDrive) {
+                delete disk;
+                return "Unsupported floppy image size.";
+            }
+        }
+        SetBIOSDisk(drive, disk);
+#else
         if (type != Other) {
             FILE *file = fopen_wrap(path.c_str(), readOnly ? "rb" : "rb+");
             if (!file) return "Cannot open floppy image.";
@@ -123,23 +146,31 @@ static const char *mount(int drive, const std::string &path, Medium type, bool r
         imageDiskList[drive] = disk;
         if (old && old != imageDiskList[1 - drive] && !DriveManager::ImageInUse(old)) delete old;
         updateDPT();
+#endif
         return nullptr;
     }
     if (type == Other) {
-        if (DriveManager::UnmountDrive(drive)) return "Remove the first or last CD drive first.";
+        if (DriveManager::UnmountDrive(drive)) return unmount_error;
         return nullptr;
     }
+#ifndef NBOX_X
     if (drive >= 2 && Drives[drive] && Drives[drive]->isRemote() && type != CD &&
         (DOS_GetDefaultDrive() == drive || DOS_PSP(dos.psp()).GetParent() != dos.psp()))
         return "Exit the program and switch drives before replacing a CD with a fixed disk.";
+
+#endif
     std::unique_ptr<DOS_Drive> disk;
     if (type == Folder) {
         if (path.size() + DOS_PATHLENGTH + 2 >= CROSS_LEN) return "Folder path too long for DOSBox.";
         if (drive < 2) disk.reset(new localDrive(path.c_str(), 512, 1, 2880, 2880, media));
         else disk.reset(new localDrive(path.c_str(), 512, 127, 16383, 4031, media));
-        disk->readOnly = readOnly;
         char label[12];
         snprintf(label, sizeof(label), "%c_%s", 'A' + drive, drive < 2 ? "FLOPPY" : "DRIVE");
+#ifdef NBOX_X
+        disk->readonly = readOnly;
+        disk->SetLabel(label, false, true);
+#else
+        disk->readOnly = readOnly;
         disk->dirCache.SetLabel(label, false, true);
     } else if (type == CD) {
         int error;
@@ -147,6 +178,8 @@ static const char *mount(int drive, const std::string &path, Medium type, bool r
         if (error == 1) return "CD drive letters must be consecutive.";
         if (error == 4) return "Too many CD drives.";
         if (error) return "Cannot open image. Select an ISO 9660 data CD.";
+
+#endif
     } else {
         fatDrive *fat = new fatDrive(path.c_str(), 0, 0, 0, 0, readOnly);
         disk.reset(fat);
@@ -155,7 +188,7 @@ static const char *mount(int drive, const std::string &path, Medium type, bool r
             return "Invalid disk image. Use a FAT12 or FAT16 image with 512-byte sectors.";
         }
     }
-    if (DriveManager::MountDrive(drive, disk.get(), media)) return "Remove the first or last CD drive first.";
+    if (DriveManager::MountDrive(drive, disk.get(), media)) return unmount_error;
     disk.release();
     return nullptr;
 }
@@ -172,16 +205,23 @@ static void browse(int drive)
             return;
         }
         std::vector<Entry> entries;
-        if (!DriveManager::booted) entries.push_back({"[Mount this folder]", Folder});
+        if (!booted) entries.push_back({"[Mount this folder]", Folder});
         if (dir.size() > sizeof(root) - 1) entries.push_back({"..", Folder});
         size_t first = entries.size();
         char name[CROSS_LEN];
         bool folder;
+#ifdef NBOX_X
+        char sname[CROSS_LEN];
+        for (bool more = read_directory_first(handle.get(), name, sname, folder); more;
+             more = read_directory_next(handle.get(), name, sname, folder)) {
+#else
         for (bool more = read_directory_first(handle.get(), name, folder); more;
              more = read_directory_next(handle.get(), name, folder)) {
+
+#endif
             if (!strcmp(name, ".") || !strcmp(name, "..")) continue;
             Medium type = folder ? Folder : image_type(name);
-            if (type != Other && (!DriveManager::booted || type != CD)) entries.push_back({name, type});
+            if (type != Other && (!booted || type != CD)) entries.push_back({name, type});
         }
         handle.reset();
         if (entries.empty()) {
@@ -236,7 +276,7 @@ static void browse(int drive)
                 if (info.st_size / 1024 > 2880) type = HardDisk;
             }
             if (drive < 2 && (type == HardDisk || type == CD)) {
-                PanelMessage("Use C: or higher for HDD or ISO.");
+                PanelMessage("Use C: or higher for this image.");
                 continue;
             }
             if (drive >= 2 && type == Floppy) {
@@ -255,18 +295,23 @@ static void browse(int drive)
 static void manage()
 {
     static int drive;
-    int count = DriveManager::booted ? 2 : DOS_DRIVES;
+    int count = booted ? 2 : DOS_DRIVES;
     if (drive >= count) drive = 0;
     char line[38];
     for (;;) {
         PanelPage();
         int top = drive / rows * rows;
         for (int i = top; i < std::min(top + rows, count); ++i) {
-            DOS_Drive *disk = DriveManager::booted ? nullptr : Drives[i];
+            DOS_Drive *disk = booted ? nullptr : Drives[i];
             fatDrive *fat = dynamic_cast<fatDrive *>(disk);
             imageDisk *image = fat ? fat->loadedDisk : i < 2 ? imageDiskList[i] : nullptr;
-            const char *info = image ? (const char *)image->diskname : disk ? disk->GetInfo() : "";
+            const char *info = image ? image_name(image) : disk ? disk->GetInfo() : "";
+#ifdef NBOX_X
+            bool readOnly = image ? image->readOnly : disk && disk->readonly;
+#else
             bool readOnly = image ? image->readOnly : disk && (disk->readOnly || dynamic_cast<Virtual_Drive *>(disk));
+
+#endif
             if (image || disk) snprintf(line, sizeof(line), "%c: %s %s", 'A' + i, readOnly ? "RO" : "RW", tail(info, 31));
             else snprintf(line, sizeof(line), "%c: --", 'A' + i);
             PanelLine(i - top, line, i == drive);
@@ -280,7 +325,7 @@ static void manage()
             continue;
         }
         DOS_Drive *disk = Drives[drive];
-        if (!DriveManager::booted) {
+        if (!booted) {
             if (dynamic_cast<Virtual_Drive *>(disk)) {
                 PanelMessage("DOSBox system drive cannot be changed.");
                 continue;
@@ -303,7 +348,7 @@ static void manage()
             }
         }
         if (key == P_OK) browse(drive);
-        else if (DriveManager::booted ? imageDiskList[drive] != nullptr : disk != nullptr) {
+        else if (booted ? imageDiskList[drive] != nullptr : disk != nullptr) {
             snprintf(line, sizeof(line), "Unmount %c:?", 'A' + drive);
             PanelDialog(line, "Enter:Unmount  Esc:Back");
             if (PanelKey() == P_OK) {

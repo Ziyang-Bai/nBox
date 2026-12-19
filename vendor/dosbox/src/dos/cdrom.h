@@ -1,3 +1,4 @@
+/* Modified for nBOX on 2026-12-13. */
 
 #ifndef __CDROM_INTERFACE__
 #define __CDROM_INTERFACE__

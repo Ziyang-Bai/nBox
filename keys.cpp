@@ -83,9 +83,9 @@ static const int capacity = 128;
 static Stroke queue[capacity];
 static int first, count;
 
-void KeysTick(Bit32u now)
+void KeysTick(uint32_t now)
 {
-    static Bit32u last;
+    static uint32_t last;
     static bool pressed;
     static unsigned held;
     if (!count || now - last < (pressed ? 32u : 16u)) return;

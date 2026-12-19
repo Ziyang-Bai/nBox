@@ -1,5 +1,10 @@
 #include "nbox.h"
 #include "control.h"
+#ifdef NBOX_X
+#include "render.h"
+#include <climits>
+void DOSBOX_Start();
+#endif
 #include <SDL.h>
 #include <os.h>
 #include <errno.h>
@@ -93,6 +98,27 @@ static void run_dosbox(const char *name)
     Prop_int *edge = sdl->Add_int("margin", Property::Changeable::Always, 4);
     edge->SetMinMax(0, maxMargin);
     edge->Set_help("Horizontal safe area on each side, in LCD pixels.");
+#ifdef NBOX_X
+    const auto start = Property::Changeable::OnlyAtStart;
+    auto *dosbox = config.AddSection_prop("dosbox", nullptr);
+    dosbox->Add_int("memsize", start, 2)->SetMinMax(minMemoryMiB, maxMemoryMiB);
+    auto *cpu = config.AddSection_prop("cpu", nullptr);
+    static const char *const cores[] = {"normal", "dynamic", nullptr};
+    cpu->Add_string("core", start, "normal")->Set_values(cores);
+    cpu->Add_int("cycles", start, 1000)->SetMinMax(1, INT_MAX);
+    cpu->Add_bool("autocycles", start, false);
+    auto *display = config.AddSection_prop("render", nullptr);
+    display->Add_int("frameskip", start, 1)->SetMinMax(0, maxFrameskip);
+    auto *dos = config.AddSection_prop("dos", nullptr);
+    dos->Add_bool("xms", start, true);
+    dos->Add_bool("umb", start, true);
+    dos->Add_bool("hma", start, true);
+    static const char *const ems[] = {"true", "false", nullptr};
+    dos->Add_string("ems", start, "true")->Set_values(ems);
+    dos->Add_bool("vcpi", start, true);
+    dos->Add_int("ems system handle memory size", start, 384);
+    config.AddSection_line("autoexec", nullptr);
+#else
     DOSBOX_Init();
     config.GetSection("dosbox")->HandleInputline("machine=vgaonly");
     config.GetSection("dosbox")->HandleInputline("memsize=2");
@@ -108,11 +134,17 @@ static void run_dosbox(const char *name)
     config.GetSection("speaker")->HandleInputline("disney=false");
     config.GetSection("joystick")->HandleInputline("joysticktype=none");
     config.GetSection("dos")->HandleInputline("keyboardlayout=none");
+#endif
+#ifdef NBOX_BENCH
+    void RunBenchmark(Config &);
+    RunBenchmark(config);
+    return;
+#endif
     CaptureSetupDefaults();
 
     struct stat info;
     if (stat(configPath, &info) == 0) {
-        PanelDialog("nBOX", "Esc: Start with defaults");
+        PanelDialog(NBOX_NAME, "Esc: Start with defaults");
         const Uint32 start = SDL_GetTicks();
         bool defaults = false;
         while (SDL_GetTicks() - start < 500) {
@@ -133,19 +165,25 @@ static void run_dosbox(const char *name)
             E_Exit("Cannot create %s", configPath);
         }
     }
+#ifdef NBOX_X
+    InputInit(sdl);
+    render.frameskip.max = display->Get_int("frameskip");
+    DOSBOX_Start();
+#else
     config.Init();
     config.StartUp();
+#endif
 }
 
 int main(int argc, char **argv)
 {
     if (!argc || enable_relative_paths(argv)) {
-        show_msgbox("nBOX", "Cannot open program directory");
+        show_msgbox(NBOX_NAME, "Cannot open program directory");
         return 1;
     }
     // SDL_GetTicks only needs the clock; SDL_INIT_TIMER also creates a thread.
     if (SDL_Init(0) < 0) {
-        show_msgbox("nBOX", SDL_GetError());
+        show_msgbox(NBOX_NAME, SDL_GetError());
         return 1;
     }
     canSleep = is_cx2 && waitForTimer(1, true);
@@ -158,14 +196,14 @@ int main(int argc, char **argv)
     } catch (const char *message) {
         error = message;
     } catch (const std::bad_alloc &) {
-        error = "Not enough free memory. Hold Esc when opening nBOX to use defaults.";
+        error = "Not enough free memory. Hold Esc when opening " NBOX_NAME " to use defaults.";
     }
     // The document browser can reopen the selected file on a held Enter.
     WaitForKeyRelease();
     VideoQuit();
     SDL_Quit();
     if (error) {
-        show_msgbox("nBOX", error);
+        show_msgbox(NBOX_NAME, error);
         WaitForKeyRelease();
     }
     return error ? 1 : 0;

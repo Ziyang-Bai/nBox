@@ -8,6 +8,10 @@ on:
 permissions:
   contents: read
 
+env:
+  NDLESS_REF: 37d61aa22762171ffc9b0abf2565f13d09aec70f
+  NSDL_REF: cf4c07a6c8ae3c75e058d460763587307d5683cb
+
 concurrency:
   group: build-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.ref != format('refs/heads/{0}', github.event.repository.default_branch) }}
@@ -21,19 +25,41 @@ jobs:
       - uses: actions/checkout@v6
       - uses: Ziyang-Bai/setup-ndless@v1
         with:
-          ndless-ref: 37d61aa22762171ffc9b0abf2565f13d09aec70f
+          ndless-ref: ${{ env.NDLESS_REF }}
+      - name: Build nSDL from the corresponding source archive
+        run: |
+          curl -fsSL --retry 3 "https://codeload.github.com/Vogtinator/nSDL/tar.gz/$NSDL_REF" -o nSDL.tar.gz
+          tar -xzf nSDL.tar.gz
+          make -C "nSDL-$NSDL_REF" -f Makefile.nsp -j"$(nproc)"
       - name: Build and test
-        run: make -j"$(nproc)" nBOX.tns test-settings
+        run: make -j"$(nproc)" NSDL="nSDL-$NSDL_REF" nBOX.tns nBOX-X.tns test-settings test-dbx-paging
+      - name: Package corresponding sources
+        if: vars.BINARY_DISTRIBUTION_APPROVED == 'true'
+        run: |
+          git archive --prefix=nBOX/ --format=tar.gz -o nBOX-source.tar.gz "$GITHUB_SHA"
+          curl -fsSL --retry 3 "https://codeload.github.com/ndless-nspire/Ndless/tar.gz/$NDLESS_REF" -o Ndless.tar.gz
+          tar -tzf Ndless.tar.gz "Ndless-$NDLESS_REF/ndless-sdk/libndls/lcd_blit.cpp"
+          test -s nBOX.tns && test -s nBOX-X.tns
       - uses: actions/upload-artifact@v7
+        if: vars.BINARY_DISTRIBUTION_APPROVED == 'true'
         with:
           name: nBOX
-          path: nBOX.tns
+          path: |
+            nBOX.tns
+            nBOX-X.tns
+            nBOX-source.tar.gz
+            Ndless.tar.gz
+            nSDL.tar.gz
+            COPYING
+            THIRD_PARTY.md
+            licenses/
           if-no-files-found: error
           retention-days: 14
 
   nightly:
     needs: nspire
     if: >-
+      vars.BINARY_DISTRIBUTION_APPROVED == 'true' &&
       (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
       github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: ubuntu-24.04
@@ -63,7 +89,8 @@ jobs:
               --latest=false --title Nightly
           fi
 
-          gh release upload nightly nBOX.tns --clobber
+          gh release upload nightly nBOX.tns nBOX-X.tns nBOX-source.tar.gz Ndless.tar.gz nSDL.tar.gz \
+            COPYING THIRD_PARTY.md licenses/* --clobber
 
           tag="$(gh api "repos/$GH_REPO/git/matching-refs/tags/nightly" \
             --jq '.[] | select(.ref == "refs/tags/nightly") | .object.sha')"
@@ -76,4 +103,4 @@ jobs:
           fi
 
           gh release edit nightly --draft=false --prerelease --latest=false --title Nightly \
-            --notes "[nBOX.tns](https://github.com/$GH_REPO/releases/download/nightly/nBOX.tns)"
+            --notes "[nBOX.tns](https://github.com/$GH_REPO/releases/download/nightly/nBOX.tns) · [nBOX-X.tns (experimental)](https://github.com/$GH_REPO/releases/download/nightly/nBOX-X.tns) · [Licenses and relinking](https://github.com/$GH_REPO/blob/$GITHUB_SHA/THIRD_PARTY.md)"

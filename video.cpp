@@ -6,29 +6,34 @@
 #include "render.h"
 #include "vga.h"
 #include "timer.h"
+#ifdef NBOX_X
+#include "logging.h"
+#include "paging.h"
+#endif
 #include <algorithm>
 #include <os.h>
 #include <stdlib.h>
 #include <string.h>
 
-alignas(4) static Bit16u screen[SCREEN_WIDTH * SCREEN_HEIGHT];
+alignas(4) static uint16_t screen[SCREEN_WIDTH * SCREEN_HEIGHT];
 int margin = 4;
 int osdMode, followMode;
 static Bitu usableWidth;
 static bool inPanel;
 static bool visor;
-static Bit32u sampleStart, guestStart, frames, fps, rate;
+static uint32_t sampleStart, guestStart;
+static unsigned frames, fps, rate;
 static unsigned ioFlags;
 static char osd[3][40];
-static Bit16u *surface, *view;
+static uint16_t *surface, *view;
 static Bitu width, height, viewWidth, viewHeight;
-static Bit16u cols[SCREEN_WIDTH + 1], rows[SCREEN_HEIGHT + 1];
+static uint16_t cols[SCREEN_WIDTH + 1], rows[SCREEN_HEIGHT + 1];
 static GFX_CallBack_t callback;
 static bool updating, text40;
 static bool zoom;
 static Bitu left, top, cropWidth, cropHeight;
 static char notice[40];
-static Bit32u noticeTime, noticeDuration;
+static uint32_t noticeTime, noticeDuration;
 
 void VideoInit()
 {
@@ -47,14 +52,22 @@ void VideoQuit()
     refresh_osscr();
 }
 
+#ifdef NBOX_X
+void GFX_SetTitle(int32_t cycles, int frameskip, Bits, bool paused)
+{
+    extern std::string RunningProgram;
+    const char *program = RunningProgram.c_str();
+#else
 void GFX_SetTitle(Bit32s cycles, Bits frameskip, bool paused)
 {
     extern const char *RunningProgram;
-    static Bit32s speed;
+    const char *program = RunningProgram;
+#endif
+    static int32_t speed;
     static Bits skip;
     if (cycles != -1) speed = cycles;
     if (frameskip != -1) skip = frameskip;
-    LOG_MSG("%s: cycles %ld, frameskip %ld%s", RunningProgram,
+    LOG_MSG("%s: cycles %ld, frameskip %ld%s", program,
             (long)speed, (long)skip, paused ? " PAUSED" : "");
 }
 
@@ -63,17 +76,19 @@ Bitu GFX_GetBestMode(Bitu flags)
     return (flags & GFX_CAN_16) ? GFX_CAN_16 | GFX_CAN_RANDOM : 0;
 }
 
-Bitu GFX_GetRGB(Bit8u red, Bit8u green, Bit8u blue)
+Bitu GFX_GetRGB(uint8_t red, uint8_t green, uint8_t blue)
 {
     return ((red & 0xf8) << 8) | ((green & 0xfc) << 3) | (blue >> 3);
 }
 
+#ifndef NBOX_X
 void GFX_SetPalette(Bitu start, Bitu count, GFX_PalEntry *entries)
 {
     // RGB565 has no hardware palette. DOSBox converts these on the next frame.
     for (Bitu i = 0; i < count; ++i)
         RENDER_SetPal(start + i, entries[i].r, entries[i].g, entries[i].b);
 }
+#endif
 
 static void layout()
 {
@@ -99,30 +114,30 @@ Bitu GFX_SetSize(Bitu w, Bitu h, Bitu flags, double, double, GFX_CallBack_t cb)
     layout();
     memset(screen, 0, sizeof screen);
 
-    void *p = realloc(surface, w * h * sizeof(Bit16u));
+    void *p = realloc(surface, w * h * sizeof(uint16_t));
     if (!p) E_Exit("Cannot allocate DOSBox video surface");
-    surface = static_cast<Bit16u *>(p);
+    surface = static_cast<uint16_t *>(p);
     for (Bitu y = 0; y <= viewHeight; ++y)
         rows[y] = text40 ? y - (y + 1) / 9 : (y * h + viewHeight / 2) / viewHeight;
     return flags & GFX_CAN_16;
 }
 
-bool GFX_StartUpdate(Bit8u *&pixels, Bitu &pitch)
+bool GFX_StartUpdate(uint8_t *&pixels, Bitu &pitch)
 {
     if (!callback || updating) return false;
     updating = true;
-    pixels = reinterpret_cast<Bit8u *>(surface);
-    pitch = width * sizeof(Bit16u);
+    pixels = reinterpret_cast<uint8_t *>(surface);
+    pitch = width * sizeof(uint16_t);
     return true;
 }
 
-static inline Bit16u average(Bit16u a, Bit16u b)
+static inline uint16_t average(uint16_t a, uint16_t b)
 {
     return (a & b) + (((a ^ b) & 0xf7de) >> 1);
 }
 
 // Fit each 40-pixel block into 39 columns without losing either outer edge.
-static void fitRow(Bit16u *dst, const Bit16u *src)
+static void fitRow(uint16_t *dst, const uint16_t *src)
 {
     for (Bitu x = 0; x < SCREEN_WIDTH; x += 40, src += 40, dst += 39) {
         memcpy(dst, src, 19 * sizeof(*dst));
@@ -133,14 +148,14 @@ static void fitRow(Bit16u *dst, const Bit16u *src)
 
 static void scaleRow(Bitu y)
 {
-    Bit16u *dst = view + y * SCREEN_WIDTH;
-    const Bit16u *src = surface + rows[y] * width;
+    uint16_t *dst = view + y * SCREEN_WIDTH;
+    const uint16_t *src = surface + rows[y] * width;
     if (margin == 4 && width == SCREEN_WIDTH && (text40 || height == viewHeight)) {
         fitRow(dst, src);
         return;
     }
     if (margin == 4 && width == SCREEN_WIDTH * 2 && height == viewHeight * 2) {
-        Bit16u line[SCREEN_WIDTH];
+        uint16_t line[SCREEN_WIDTH];
         for (Bitu x = 0; x < SCREEN_WIDTH; ++x, src += 2)
             line[x] = average(average(src[0], src[1]),
                               average(src[width], src[width + 1]));
@@ -148,10 +163,10 @@ static void scaleRow(Bitu y)
         return;
     }
     for (Bitu x = 0; x < viewWidth; ++x) {
-        Bit16u color = 0;
+        uint16_t color = 0;
         for (Bitu j = rows[y]; j == rows[y] || j < rows[y + 1]; ++j) {
-            const Bit16u *line = surface + j * width;
-            Bit16u pixel = line[cols[x]];
+            const uint16_t *line = surface + j * width;
+            uint16_t pixel = line[cols[x]];
             for (Bitu i = cols[x] + 1; i < cols[x + 1]; ++i)
                 pixel = average(pixel, line[i]);
             color = j == rows[y] ? pixel : average(color, pixel);
@@ -160,13 +175,13 @@ static void scaleRow(Bitu y)
     }
 }
 
-static void drawText(int x, int y, const char *text, Bit16u ink, Bit16u paper)
+static void drawText(int x, int y, const char *text, uint16_t ink, uint16_t paper)
 {
-    extern Bit8u int10_font_08[256 * 8];
+    extern uint8_t int10_font_08[256 * 8];
     for (; *text && x + 8 <= SCREEN_WIDTH - margin; ++text, x += 8) {
-        const Bit8u *glyph = int10_font_08 + (unsigned char)*text * 8;
+        const uint8_t *glyph = int10_font_08 + (unsigned char)*text * 8;
         for (int j = 0; j < 8; ++j) {
-            Bit16u *line = screen + (y + j) * SCREEN_WIDTH + x;
+            uint16_t *line = screen + (y + j) * SCREEN_WIDTH + x;
             for (int i = 0; i < 8; ++i)
                 line[i] = glyph[j] & (128 >> i) ? ink : paper;
         }
@@ -178,11 +193,11 @@ void PanelBegin()
     inPanel = true;
 }
 
-static constexpr Bit16u blue = 0x0015, white = 0xffff, yellow = 0xffe0, red = 0xa800;
-static constexpr Bit16u gray = 0xc618;
+static constexpr uint16_t blue = 0x0015, white = 0xffff, yellow = 0xffe0, red = 0xa800;
+static constexpr uint16_t gray = 0xc618;
 static constexpr int panelX = 12, panelY = 5, rowHeight = 11;
 
-static void panelRule(int y, int x, Bit16u color)
+static void panelRule(int y, int x, uint16_t color)
 {
     std::fill_n(screen + y * SCREEN_WIDTH + x, SCREEN_WIDTH - 2 * x, color);
 }
@@ -209,7 +224,7 @@ void PanelDialog(const char *title, const char *footer)
         panelRule(y, x, white);
         panelRule(SCREEN_HEIGHT - y - 1, x, white);
         for (int j = y; j < SCREEN_HEIGHT - y; ++j) {
-            Bit16u *line = screen + j * SCREEN_WIDTH;
+            uint16_t *line = screen + j * SCREEN_WIDTH;
             line[x] = line[SCREEN_WIDTH - x - 1] = white;
         }
     }
@@ -271,7 +286,7 @@ void SetupItem(int row, const char *name, const char *value, bool selected)
     if (selected)
         for (int j = y - 2; j < y + 10; ++j)
             std::fill_n(screen + j * SCREEN_WIDTH + 20, 280, blue);
-    const Bit16u paper = selected ? blue : gray;
+    const uint16_t paper = selected ? blue : gray;
     drawText(28, y, name, selected ? white : 0, paper);
     if (value) {
         char text[19];
@@ -287,17 +302,22 @@ void DiskActivity(bool write)
 
 static const char *coreName()
 {
+#ifdef NBOX_X
+    if (paging.enabled) return dynrec_paged_active ? "ARM+PG" : "normal";
+#endif
     if (cpudecoder == CPU_Core_Dynrec_Run || cpudecoder == CPU_Core_Dynrec_Trap_Run)
         return "ARM";
+#ifndef NBOX_X
     if (cpudecoder == CPU_Core_Simple_Run) return "simple";
     if (cpudecoder == CPU_Core_Full_Run) return "full";
     if (cpudecoder == CPU_Core_Prefetch_Run) return "prefetch";
+#endif
     return "normal";
 }
 
 static void updateOSD()
 {
-    snprintf(osd[0], sizeof osd[0], "%u FPS  %d cyc  %u%%  %uMB %s", fps, CPU_CycleMax,
+    snprintf(osd[0], sizeof osd[0], "%u FPS  %d cyc  %u%%  %uMB %s", fps, (int)CPU_CycleMax,
              rate, MEM_TotalPages() / 256, ioFlags == 3 ? "RW" : ioFlags == 2 ? "W" : ioFlags ? "R" : "");
     if (osdMode != OsdDetailed) return;
     snprintf(osd[1], sizeof osd[1], "%s %ux%u FS:%u Mouse:%d%%", coreName(),
@@ -312,7 +332,7 @@ static void present()
 {
     if (inPanel) return;
     const int lines = osdMode == OsdDetailed ? 3 : osdMode || notice[0] ? 1 : 0;
-    static Bit16u saved[4 * 8 * SCREEN_WIDTH];
+    static uint16_t saved[4 * 8 * SCREEN_WIDTH];
     const size_t bytes = (lines + visor) * 8 * SCREEN_WIDTH * sizeof(*screen);
     if (bytes) {
         memcpy(saved, screen, bytes);
@@ -369,19 +389,23 @@ void VideoFollowMouse(int x, int y, int maxX, int maxY)
     followPoint(x * (int)(width - 1) / maxX, y * (int)(height - 1) / maxY);
 }
 
-void VideoTick(Bit32u now)
+void VideoTick(uint32_t now)
 {
     static Bitu cursor;
     if (vga.mode == M_TEXT && vga.draw.cursor.enabled && vga.draw.address_add) {
         const Bitu pos = vga.config.cursor_start - vga.config.real_start;
         if (zoom && (followMode & FollowText) && pos != cursor) {
+#ifdef NBOX_X
+            const Bitu columns = vga.draw.address_add >> vga.config.addr_shift;
+#else
             const Bitu columns = vga.draw.address_add / 2;
+#endif
             if (columns && (pos / columns) * vga.draw.address_line_total < height)
                 followPoint((pos % columns) * width / columns, (pos / columns) * vga.draw.address_line_total);
         }
         cursor = pos;
     }
-    const Bit32u elapsed = now - sampleStart;
+    const uint32_t elapsed = now - sampleStart;
     bool refresh = false;
     if (elapsed >= 1000) {
         fps = frames * 1000 / elapsed;
@@ -394,6 +418,9 @@ void VideoTick(Bit32u now)
             refresh = true;
         }
         ioFlags = 0;
+#ifdef NBOX_X
+        dynrec_paged_active = false;
+#endif
     }
     if (notice[0] && now - noticeTime >= noticeDuration) {
         notice[0] = 0;
@@ -404,10 +431,10 @@ void VideoTick(Bit32u now)
 
 static void zoomRow(Bitu y)
 {
-    const Bit16u *src = surface + y * width;
+    const uint16_t *src = surface + y * width;
     src += left;
     const Bitu repeat = height <= SCREEN_HEIGHT ? 2 : 1;
-    Bit16u *dst = screen + margin + (y - top) * repeat * SCREEN_WIDTH;
+    uint16_t *dst = screen + margin + (y - top) * repeat * SCREEN_WIDTH;
     if (width <= SCREEN_WIDTH) {
         for (Bitu x = 0; x < cropWidth; ++x)
             dst[x * 2] = dst[x * 2 + 1] = src[x];
@@ -501,7 +528,7 @@ bool VideoPan(int dx, int dy)
     return true;
 }
 
-void GFX_EndUpdate(const Bit16u *changedLines)
+void GFX_EndUpdate(const uint16_t *changedLines)
 {
     if (!updating) return;
     updating = false;

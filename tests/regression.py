@@ -29,14 +29,18 @@ def prepare(work, source, media):
     shutil.copy(media / 'boot1.bin', work)
 
 
-def session(work, media, keys):
+def launch(work, media, keys):
     shutil.copy(media / 'flash.bin', work)
-    for name in ('frames', 'saved.conf'):
+    for name in ('frames', 'saved.conf', 'result'):
         (work / name).unlink(missing_ok=True)
-    # Open the last USB upload; after Ctrl+Esc wait for OS USB service to resume.
     subprocess.run(['headless/firebird-headless', '--boot1', 'boot1.bin', '--flash', 'flash.bin',
                     '--snapshot', 'start.snapshot'], cwd=work, timeout=90, check=True,
-                   input=('.E...' + keys + 'Qq....G').encode(), stdout=subprocess.DEVNULL)
+                   input=('.E...' + keys).encode(), stdout=subprocess.DEVNULL)
+
+
+def session(work, media, keys):
+    # After Ctrl+Esc wait for OS USB service to resume.
+    launch(work, media, keys + 'Qq....G')
     return (work / 'saved.conf').read_bytes().decode()
 
 
@@ -106,6 +110,24 @@ def test(work, media):
         assert not any(after[row:row+24] + after[row+616:row+640]), y
 
 
+def test_dbx(work, media):
+    for core in ('normal', 'dynamic'):
+        (work / 'input.conf').write_text(f'[dosbox]\nmemsize=2\n[cpu]\ncore={core}\n'
+                                         '[autoexec]\n@mount c .\n@c:\n@cls\n')
+        # Enter "echo 101>o" on the emulated keypad. Shift+period types '>'.
+        launch(work, media, '..echo 101S_soE..exitE.....R')
+        assert (work / 'result').read_text().strip() == '101', core
+
+    # Enable auto timing, change the starting budget, then reopen and switch back.
+    auto = session(work, media, 'DMd+v+D0dE')
+    config = configparser.ConfigParser(allow_no_value=True)
+    config.read_string(auto)
+    assert config['cpu'].getboolean('autocycles') and config['cpu'].getint('cycles') == 1100
+    (work / 'input.conf').write_text(auto)
+    config.read_string(session(work, media, 'DMd-D0dE'))
+    assert not config['cpu'].getboolean('autocycles') and config['cpu'].getint('cycles') == 1100
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('firebird', type=Path)
@@ -115,6 +137,11 @@ if __name__ == '__main__':
     with tempfile.TemporaryDirectory() as directory:
         work = Path(directory)
         prepare(work, args.firebird, args.media)
-        shutil.copy(args.binary, work / 'nBOX.tns')
-        test(work, args.media)
-    print('nBOX settings and zoom passed')
+        if args.binary.name == 'nBOX-X.tns':
+            shutil.copy(args.binary, work / 'nBOX-X.tns')
+            test_dbx(work, args.media)
+            print('nBOX-X DOS command and disk write passed')
+        else:
+            shutil.copy(args.binary, work / 'nBOX.tns')
+            test(work, args.media)
+            print('nBOX settings and zoom passed')

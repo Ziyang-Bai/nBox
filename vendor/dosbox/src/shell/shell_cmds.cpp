@@ -1,3 +1,5 @@
+/* Modified for nBOX on 2026-12-13. */
+
 /*
  *  Copyright (C) 2002-2010  The DOSBox Team
  *

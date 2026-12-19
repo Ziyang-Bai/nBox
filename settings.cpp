@@ -11,9 +11,10 @@
 using std::map;
 using std::string;
 
-const char configPath[] = "nBOX.conf.tns";
-static const char temp[] = "nBOX.conf.tmp.tns";
-static const char backup[] = "nBOX.conf.bak.tns";
+#define CONFIG_NAME NBOX_NAME ".conf"
+const char configPath[] = CONFIG_NAME ".tns";
+static const char temp[] = CONFIG_NAME ".tmp.tns";
+static const char backup[] = CONFIG_NAME ".bak.tns";
 
 struct Change {
     size_t length = 0;
@@ -113,12 +114,12 @@ static bool write_settings(const string &data, const map<size_t, Change> &change
 {
     struct stat info;
     if (stat(temp, &info) == 0 || errno != ENOENT || stat(backup, &info) == 0 || errno != ENOENT) {
-        error = "Check nBOX.conf.tmp.tns and nBOX.conf.bak.tns before saving.";
+        error = "Check " CONFIG_NAME ".tmp.tns and " CONFIG_NAME ".bak.tns before saving.";
         return false;
     }
     FILE *out = fopen(temp, "wb");
     if (!out) {
-        error = "Cannot create nBOX.conf.tmp.tns";
+        error = "Cannot create " CONFIG_NAME ".tmp.tns";
         return false;
     }
     size_t pos = 0;
@@ -136,7 +137,7 @@ static bool write_settings(const string &data, const map<size_t, Change> &change
     if (written) written = fwrite(data.data() + pos, 1, data.size() - pos, out) == data.size() - pos;
     if (fclose(out) || !written) {
         remove(temp);
-        error = "Cannot write nBOX.conf.tmp.tns";
+        error = "Cannot write " CONFIG_NAME ".tmp.tns";
         return false;
     }
     if (rename(temp, configPath) == 0) return true;
@@ -147,12 +148,12 @@ static bool write_settings(const string &data, const map<size_t, Change> &change
             return true;
         }
         if (rename(backup, configPath) != 0) {
-            error = "Save failed. Restore nBOX.conf.bak.tns as nBOX.conf.tns.";
+            error = "Save failed. Restore " CONFIG_NAME ".bak.tns as " CONFIG_NAME ".tns.";
             return false;
         }
     }
     remove(temp);
-    error = "Cannot replace nBOX.conf.tns";
+    error = "Cannot replace " CONFIG_NAME ".tns";
     return false;
 }
 
@@ -177,19 +178,19 @@ bool SaveSettings(const map<string, string> &values, string &error)
     }
     struct stat info;
     if (stat(configPath, &info) || S_ISDIR(info.st_mode)) {
-        error = "Cannot access nBOX.conf.tns";
+        error = "Cannot access " CONFIG_NAME ".tns";
         return false;
     }
     try {
         string data(info.st_size, '\0');
         FILE *in = fopen(configPath, "rb");
         if (!in) {
-            error = "Cannot open nBOX.conf.tns";
+            error = "Cannot open " CONFIG_NAME ".tns";
             return false;
         }
         bool read = data.empty() || fread(&data[0], 1, data.size(), in) == data.size();
         if (fclose(in) || !read) {
-            error = "Cannot read nBOX.conf.tns";
+            error = "Cannot read " CONFIG_NAME ".tns";
             return false;
         }
         map<size_t, Change> changes;
