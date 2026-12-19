@@ -1,5 +1,7 @@
 # nBOX
 
+[English](README.en.md) · 简体中文
+
 在安装了 [Ndless](https://ndless.me/) 的 TI-Nspire CX / CX II 上运行 DOS 游戏和程序。
 
 ![nBOX-X 启动画面](docs/screenshots/nBOX-X-start.png) ![nBOX-X 设置](docs/screenshots/nBOX-X-menu.png)
