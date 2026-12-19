@@ -1,6 +1,6 @@
 # nBOX 使用指南
 
-[安装和运行 DOS 程序](README.md#开始使用) · [磁盘镜像](#运行程序和加载镜像) · [Windows 3.1](#windows-31)
+[安装和运行 DOS 程序](../README.md#开始使用) · [磁盘镜像](#运行程序和加载镜像) · [Windows 3.1](#windows-31)
 
 ## 常用操作
 

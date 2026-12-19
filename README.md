@@ -24,7 +24,7 @@ GAME
 - **鼠标**：滑动触摸板，按中心或 `EE` 左击，按 `π` 右击。按住 `EE` 滑动可拖动。
 - **放大**：按 `Doc + Z` 切换，按住 `Doc` 用触摸板方向键移动视口。
 
-[常用按键](feasibility.md#常用操作) · [磁盘镜像](feasibility.md#运行程序和加载镜像) · [Windows 3.1](feasibility.md#windows-31)
+[常用按键](docs/guide.md#常用操作) · [磁盘镜像](docs/guide.md#运行程序和加载镜像) · [Windows 3.1](docs/guide.md#windows-31)
 
 ## 许可证
 

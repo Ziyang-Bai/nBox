@@ -2,6 +2,7 @@ CFLAGS = -Os -Wall -Wextra -marm -ffunction-sections -fdata-sections
 .DEFAULT_GOAL := nBOX.tns
 .DELETE_ON_ERROR:
 
+FRONTEND := main.o input.o video.o menu.o settings.o drives.o keys.o
 SDK := $(shell nspire-tools path)
 SDL_INCLUDE := $(if $(NSDL),$(NSDL)/include,$(SDK)/include/SDL)
 ifneq ($(NSDL),)
@@ -16,8 +17,8 @@ DBX_OBJ := $(patsubst $(DBX)/src/%.cpp,build/dbx/%.o,$(DBX_SRC))
 # The Ndless linker keeps ARM unwind tables. Drop unused code before generating them.
 DBX_FLAGS = -std=gnu++17 -Os -marm -flto -fno-strict-aliasing -ffunction-sections -fdata-sections \
 	-D__TINSPIRE__ -DNBOX_X -I$(DBX) -I$(DBX)/include -I$(DBX)/src -I$(DBX)/src/cpu \
-	-I$(DBX)/src/dos -I$(SDL_INCLUDE) -I.
-DBX_FRONT := $(addprefix build/dbx/frontend/,main.o input.o video.o menu.o settings.o drives.o keys.o)
+	-I$(DBX)/src/dos -I$(SDL_INCLUDE) -Isrc
+DBX_FRONT := $(addprefix build/dbx/frontend/,$(FRONTEND))
 -include $(DBX_OBJ:.o=.d) $(DBX_FRONT:.o=.d)
 
 .PHONY: dbx-core
@@ -31,7 +32,7 @@ build/dbx/%.o: $(DBX)/src/%.cpp Makefile
 	@mkdir -p $(@D)
 	nspire-g++ $(DBX_FLAGS) -MMD -MP -c $< -o $@
 
-build/dbx/frontend/%.o: %.cpp Makefile
+build/dbx/frontend/%.o: src/%.cpp Makefile
 	@mkdir -p $(@D)
 	nspire-g++ $(DBX_FLAGS) -MMD -MP -c $< -o $@
 
@@ -44,7 +45,7 @@ nBOX-X.tns: nBOX-X.elf
 
 DOSBOX := vendor/dosbox
 CXXFLAGS := -std=gnu++11 -O2 -marm -fno-strict-aliasing -ffunction-sections -fdata-sections \
-	-D__TINSPIRE__ -I. -I$(DOSBOX)/include -I$(DOSBOX)/src/dos -I$(SDL_INCLUDE) -MMD -MP
+	-D__TINSPIRE__ -Isrc -I$(DOSBOX) -I$(DOSBOX)/include -I$(DOSBOX)/src/dos -I$(SDL_INCLUDE) -MMD -MP
 SRC := dosbox cpu/callback cpu/core_full cpu/core_normal cpu/core_prefetch cpu/core_simple cpu/core_dynrec cpu/cpu \
 	cpu/flags cpu/modrm cpu/paging fpu/fpu gui/render gui/render_scalers gui/midi \
 	hardware/serialport/serialdummy hardware/serialport/serialport hardware/serialport/misc_util
@@ -62,7 +63,7 @@ SRC += misc/cross misc/messages misc/programs misc/setup misc/support \
 	shell/shell shell/shell_batch shell/shell_cmds shell/shell_misc
 
 CORE := $(addprefix build/,$(addsuffix .o,$(SRC)))
-OBJECTS := $(CORE) $(addprefix build/,main.o input.o video.o menu.o settings.o drives.o keys.o)
+OBJECTS := $(CORE) $(addprefix build/,$(FRONTEND))
 -include $(OBJECTS:.o=.d)
 
 .PHONY: FORCE
@@ -76,11 +77,11 @@ build/shell/shell.o build/dbx/shell/shell.o: build/revision.h
 build/shell/shell.o: CXXFLAGS += -include build/revision.h
 build/dbx/shell/shell.o: DBX_FLAGS += -include build/revision.h
 
-$(CORE): build/%.o: $(DOSBOX)/src/%.cpp Makefile config.h
+$(CORE): build/%.o: $(DOSBOX)/src/%.cpp Makefile $(DOSBOX)/config.h
 	@mkdir -p $(@D)
 	nspire-g++ $(CXXFLAGS) -c $< -o $@
 
-build/%.o: %.cpp Makefile config.h
+build/%.o: src/%.cpp Makefile $(DOSBOX)/config.h
 	@mkdir -p $(@D)
 	nspire-g++ $(CXXFLAGS) -c $< -o $@
 
@@ -94,10 +95,10 @@ nBOX.tns: nBOX.elf
 .PHONY: bench
 bench: nBOX-bench.tns nBOX-X-bench.tns
 
-nBOX-bench.elf: $(filter-out build/main.o,$(OBJECTS)) main.cpp tests/bench.cpp
+nBOX-bench.elf: $(filter-out build/main.o,$(OBJECTS)) src/main.cpp tests/bench.cpp
 	nspire-g++ $(filter-out -MMD -MP,$(CXXFLAGS)) -DNBOX_BENCH -Wl,--gc-sections $^ -o $@
 
-nBOX-X-bench.elf: main.cpp tests/bench.cpp $(filter-out build/dbx/frontend/main.o,$(DBX_FRONT)) build/dbx/libdosbox-x.a
+nBOX-X-bench.elf: src/main.cpp tests/bench.cpp $(filter-out build/dbx/frontend/main.o,$(DBX_FRONT)) build/dbx/libdosbox-x.a
 	nspire-g++ $(DBX_FLAGS) -flto=auto -DNBOX_BENCH -Wl,--gc-sections $^ -o $@
 
 .PHONY: test-dbx-paging
@@ -117,16 +118,16 @@ test: test-settings nBOX.tns
 test-settings:
 	@mkdir -p build
 	$(CXX) -std=gnu++11 -ffunction-sections -fdata-sections -Wl,--gc-sections \
-		-I. -I$(DOSBOX)/include tests/settings.cpp settings.cpp \
+		-Isrc -I$(DOSBOX) -I$(DOSBOX)/include tests/settings.cpp src/settings.cpp \
 		$(DOSBOX)/src/misc/setup.cpp $(DOSBOX)/src/misc/support.cpp -o build/test-settings
 	./build/test-settings
 
 memprobe.tns: memprobe.elf
-memprobe.elf: memprobe.c Makefile
+memprobe.elf: tools/memprobe.c Makefile
 	nspire-gcc $(CFLAGS) -Wl,--gc-sections -o $@ $<
 
 # Example: make memprobe-8192.tns reserves an extra 8 MiB in BSS.
-memprobe-%.elf: memprobe.c Makefile
+memprobe-%.elf: tools/memprobe.c Makefile
 	nspire-gcc $(CFLAGS) -DBSS_KIB=$* -Wl,--gc-sections -o $@ $<
 
 nBOX-bench.tns nBOX-X-bench.tns: ZEHN_FLAGS = --compress
