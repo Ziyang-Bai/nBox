@@ -77,5 +77,15 @@ jobs:
               -f ref=refs/tags/nightly -f "sha=$GITHUB_SHA"
           fi
 
+          download="https://github.com/$GH_REPO/releases/download/nightly"
           gh release edit nightly --draft=false --prerelease --latest=false --title Nightly \
-            --notes "[nBOX.tns](https://github.com/$GH_REPO/releases/download/nightly/nBOX.tns) · [nBOX-X.tns (experimental)](https://github.com/$GH_REPO/releases/download/nightly/nBOX-X.tns)"
+            --notes-file - <<EOF
+          Unstable nBOX builds from $GH_REPO@$GITHUB_SHA.
+
+          This prerelease is updated automatically after successful default-branch builds.
+
+          - [nBOX.tns]($download/nBOX.tns)
+          - [nBOX-X.tns]($download/nBOX-X.tns)
+
+          Source and build instructions: https://github.com/$GH_REPO/tree/$GITHUB_SHA
+          EOF
