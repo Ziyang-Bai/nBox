@@ -17,7 +17,7 @@ DOSBox-X 的 [CRC32 表](vendor/dosbox-x/src/dos/crc32.h)由 Gary S. Brown 提�
 
 ## 两版共用的运行库
 
-- **nSDL 1.1.1**：两版均静态链接 SDL，Copyright (C) 1997–2012 Sam Lantinga。TI-Nspire 移植由 Christoffer Rehn 完成，CI 使用 Fabian Vogt 维护的[分支源码](https://github.com/Vogtinator/nSDL/tree/cf4c07a6c8ae3c75e058d460763587307d5683cb)。该库及其使用受 [LGPL 2.1 或后续版本](licenses/LGPL-2.1.txt)约束。
+- **nSDL 1.1.1**：两版均静态链接 SDK 自带的 SDL，Copyright (C) 1997–2012 Sam Lantinga。TI-Nspire 移植由 Christoffer Rehn 完成，参见 Fabian Vogt 维护的[分支源码](https://github.com/Vogtinator/nSDL/tree/cf4c07a6c8ae3c75e058d460763587307d5683cb)。该库及其使用受 [LGPL 2.1 或后续版本](licenses/LGPL-2.1.txt)约束。
 - **Ndless SDK**：[运行库及 Zehn 加载器源码](https://github.com/ndless-nspire/Ndless/tree/37d61aa22762171ffc9b0abf2565f13d09aec70f/ndless-sdk)按[上游许可声明](https://github.com/ndless-nspire/Ndless/blob/37d61aa22762171ffc9b0abf2565f13d09aec70f/README.md#legal-stuff)提供。`libndls` 中 Olivier ARMAND、Goplat、hoffa、Fabian Vogt 等人的代码适用 [MPL 1.1](licenses/MPL-1.1.txt)。加载器使用 [zlib 1.2.11](https://github.com/madler/zlib/blob/cacf7f1d4e3d44d871b605da3b647f07d718623f/zlib.h)，Copyright (C) 1995–2017 Jean-loup Gailly and Mark Adler。
 - **工具链**：[newlib 4.5.0.20241231 许可与署名](licenses/COPYING.NEWLIB)；GCC 的 libgcc 和 libstdc++ 适用 [GCC 运行库例外](https://www.gnu.org/licenses/gcc-exception-3.1.html)。
 
@@ -36,5 +36,3 @@ make NSDL="$sdl" nBOX.tns nBOX-X.tns
 ## 再分发
 
 [Ndless 的显示实现](https://github.com/ndless-nspire/Ndless/blob/37d61aa22762171ffc9b0abf2565f13d09aec70f/ndless-sdk/libndls/lcd_blit.cpp)采用 MPL 1.1。[Mozilla FAQ 第 14 条](https://www.mozilla.org/en-US/MPL/2.0/FAQ/#mpl-and-lgpl)指出，单独按 MPL 1.1 授权的代码即使升级到 MPL 2.0，仍需另行解决 GPL 兼容性。公开二进制前，需确认所链接的 Ndless 运行库和随程序打包的加载器具有兼容授权或适用的链接例外，或替换受限实现。
-
-仓库变量 `BINARY_DISTRIBUTION_APPROVED` 默认关闭。授权核清后，发布时应在同一下载处提供 `nBOX-source.tar.gz`、`Ndless.tar.gz`、`nSDL.tar.gz`、本声明和许可全文。源码包中的 `Makefile` 和上述步骤用于重建和重新链接。
