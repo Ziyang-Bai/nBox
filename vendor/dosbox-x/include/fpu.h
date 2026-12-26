@@ -1,5 +1,3 @@
-/* Modified for nBOX-X on 2026-12-18 (formatting only). */
-
 /*
  *  Copyright (C) 2002-2021  The DOSBox Team
  *
@@ -173,7 +171,8 @@ bool FPU_UnmaskedExceptionPending();
 void FPU_RecordExceptionContext(Bitu escape, Bitu rm,
                                 bool has_data_pointer = false,
                                 PhysPt data_pointer = 0);
-void FPU_RecordExceptionContextFromDynCPU(uint32_t instruction_pointer_offset, uint16_t opcode);
+void FPU_RecordExceptionContextFromDynCPU(uint32_t instruction_pointer_offset,
+                                          uint16_t opcode);
 
 /* FPU exception flags */
 enum {

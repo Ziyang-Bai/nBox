@@ -1,5 +1,3 @@
-/* Modified for nBOX-X on 2026-12-18. */
-
 /*
  *  Copyright (C) 2002-2021  The DOSBox Team
  *
@@ -21,6 +19,7 @@
 
 #include "vga.h"
 
+extern uint32_t S3_LFB_BASE;
 
 #define BIOSMEM_SEG		0x40u
 
@@ -100,10 +99,16 @@
 #define BIOS_CHEIGHT uint8_t cheight=IS_EGAVGA_ARCH?real_readb(BIOSMEM_SEG,BIOSMEM_CHAR_HEIGHT):8;
 
 extern uint8_t int10_font_08[256 * 8];
+extern uint8_t int10_font_13[256 * 13];
 extern uint8_t int10_font_14[256 * 14];
 extern uint8_t int10_font_16[256 * 16];
+extern uint8_t int10_font_19[256 * 19];
+extern uint8_t int10_font_24[256 * 48];
 extern uint8_t int10_font_14_alternate[20 * 15 + 1];
 extern uint8_t int10_font_16_alternate[19 * 17 + 1];
+extern uint8_t int10_font_14_init[256 * 14];
+extern uint8_t int10_font_16_init[256 * 16];
+extern uint8_t int10_font_16_mcga[256 * 16];
 
 struct VideoModeBlock {
 	uint16_t	mode;
@@ -126,18 +131,35 @@ typedef struct {
 	struct {
 		RealPt font_8_first;
 		RealPt font_8_second;
+		RealPt font_13;
 		RealPt font_14;
 		RealPt font_16;
 		RealPt font_14_alternate;
 		RealPt font_16_alternate;
+		RealPt font_19;
 		RealPt static_state;
 		RealPt video_save_pointers;
 		RealPt video_dynamic_save_area;
 		RealPt video_parameter_table;
 		RealPt video_save_pointer_table;
 		RealPt video_dcc_table;
+		RealPt oemstring;
+		RealPt vesa_modes;
+		RealPt wait_retrace;
+		RealPt set_window;
+		RealPt pmode_interface;
+		uint16_t pmode_interface_size;
+		uint16_t pmode_interface_start;
+		uint16_t pmode_interface_window;
+		uint16_t pmode_interface_palette;
+		uint16_t vesa_alloc_modes;
 		uint16_t used;
 	} rom;
+	uint16_t vesa_setmode;
+	bool vesa_nolfb;
+	bool vesa_oldvbe;
+	bool vesa_oldvbe10;
+	bool vesa_vbe3;
 	uint8_t text_row;
 } Int10Data;
 
@@ -232,10 +254,23 @@ void INT10_GetPelMask(uint8_t & mask);
 void INT10_PerformGrayScaleSumming(uint16_t start_reg,uint16_t count);
 
 
+/* Vesa Group */
+uint8_t VESA_GetSVGAInformation(uint16_t seg,uint16_t off);
+uint8_t VESA_GetSVGAModeInformation(uint16_t mode,uint16_t seg,uint16_t off);
+uint8_t VESA_SetSVGAMode(uint16_t mode);
+uint8_t VESA_GetSVGAMode(uint16_t & mode);
+uint8_t VESA_SetCPUWindow(uint8_t window,uint16_t address);
+uint8_t VESA_GetCPUWindow(uint8_t window,uint16_t & address);
+uint8_t VESA_ScanLineLength(uint8_t subcall, uint16_t val, uint16_t & bytes,uint16_t & pixels,uint16_t & lines);
+uint8_t VESA_SetDisplayStart(uint16_t x,uint16_t y,bool wait);
+uint8_t VESA_GetDisplayStart(uint16_t & x,uint16_t & y);
+uint8_t VESA_SetPalette(PhysPt data,Bitu index,Bitu count,bool wait);
+uint8_t VESA_GetPalette(PhysPt data,Bitu index,Bitu count);
 
 /* Sub Groups */
 void INT10_SetupRomMemory(void);
 void INT10_SetupRomMemoryChecksum(void);
+void INT10_SetupVESA(void);
 
 /* EGA RIL */
 RealPt INT10_EGA_RIL_GetVersionPt(void);

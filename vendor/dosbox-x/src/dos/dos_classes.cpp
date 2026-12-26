@@ -1,5 +1,3 @@
-/* Modified for nBOX-X on 2026-12-18. */
-
 /*
  *  Copyright (C) 2002-2021  The DOSBox Team
  *
@@ -29,7 +27,22 @@
 #include "drives.h"
 #include "mem.h"
 
-static char storect[CTBUF];
+uint8_t sdriv[260], sattr[260], fattr;
+char sname[260][LFN_NAMELENGTH+1],storect[CTBUF];
+extern int lfn_filefind_handle;
+extern bool forcelfn;
+
+struct finddata {
+       uint8_t attr;
+       uint8_t fres1[19];
+       uint32_t mtime;
+       uint32_t mdate;
+       uint32_t hsize;
+       uint32_t size;
+       uint8_t fres2[8];
+       char lname[260];
+       char sname[14];
+} fd;
 
 void DOS_ParamBlock::Clear(void) {
 	memset(&exec,0,sizeof(exec));
@@ -452,7 +465,23 @@ uint16_t DOS_PSP::SetNumFiles(uint16_t fileNum) {
 }
 
 void DOS_DTA::SetupSearch(uint8_t _sdrive,uint8_t _sattr,const char * pattern) {
-	for (unsigned int i=0;i<11;i++) mem_writeb(pt+offsetof(sDTA,spname)+i,0);
+	unsigned int i;
+
+	if (lfn_filefind_handle<LFN_FILEFIND_NONE || forcelfn) {
+		sdriv[lfn_filefind_handle]=_sdrive;
+		sattr[lfn_filefind_handle]=_sattr;
+		for (i=0;i<LFN_NAMELENGTH;i++) {
+			if (pattern[i]==0) break;
+				sname[lfn_filefind_handle][i]=pattern[i];
+		}
+		while (i<=LFN_NAMELENGTH) sname[lfn_filefind_handle][i++]=0;
+	}
+
+	// Public LFN searches keep their state outside the caller's DTA
+	// Internal searches still use their private legacy DTA storage
+	if (lfn_filefind_handle<LFN_FILEFIND_MAX) return;
+
+    for (i=0;i<11;i++) mem_writeb(pt+offsetof(sDTA,spname)+i,0);
 	
 	sSave(sDTA,sdrive,_sdrive);
 	sSave(sDTA,sattr,_sattr);
@@ -469,42 +498,98 @@ void DOS_DTA::SetupSearch(uint8_t _sdrive,uint8_t _sattr,const char * pattern) {
 	}
 }
 
-void DOS_DTA::SetResult(const char *name,uint32_t size,uint16_t date,uint16_t time,uint8_t attr) {
-	MEM_BlockWrite(pt+offsetof(sDTA,name),name,strlen(name)+1);
-	sSave(sDTA,size,size);
-	sSave(sDTA,date,date);
-	sSave(sDTA,time,time);
-	sSave(sDTA,attr,attr);
+void DOS_DTA::SetResult(const char * _name, const char * _lname, uint32_t _size,uint32_t _hsize,uint16_t _date,uint16_t _time,uint8_t _attr) {
+	fd.size=_size;
+	fd.hsize=_hsize;
+	fd.mdate=_date;
+	fd.mtime=_time;
+	fd.attr=_attr;
+	strcpy(fd.lname,_lname);
+	strcpy(fd.sname,_name);
+	if (!strcmp(fd.lname,fd.sname)) fd.sname[0]=0;
+	if (lfn_filefind_handle>=LFN_FILEFIND_MAX) {
+		MEM_BlockWrite(pt+offsetof(sDTA,name),(void *)_name,strlen(_name)+1);
+		sSave(sDTA,size,_size);
+		sSave(sDTA,date,_date);
+		sSave(sDTA,time,_time);
+		sSave(sDTA,attr,_attr);
+	}
 }
 
+
 void DOS_DTA::GetResult(char * _name, char * _lname,uint32_t & _size,uint32_t & _hsize,uint16_t & _date,uint16_t & _time,uint8_t & _attr) {
-	MEM_BlockRead(pt+offsetof(sDTA,name),_name,DOS_NAMELENGTH_ASCII);
-	_name[DOS_NAMELENGTH_ASCII-1]=0;
-	strcpy(_lname,_name);
-	_size=sGet(sDTA,size);
-	_hsize=0;
-	_date=(uint16_t)sGet(sDTA,date);
-	_time=(uint16_t)sGet(sDTA,time);
-	_attr=(uint8_t)sGet(sDTA,attr);
+	strcpy(_lname,fd.lname);
+	if (fd.sname[0]!=0) strcpy(_name,fd.sname);
+	else if (strlen(fd.lname)<DOS_NAMELENGTH_ASCII) strcpy(_name,fd.lname);
+	_size = fd.size;
+	_hsize = fd.hsize;
+	_date = fd.mdate;
+	_time = fd.mtime;
+	_attr = fd.attr;
+	if (lfn_filefind_handle>=LFN_FILEFIND_MAX) {
+		MEM_BlockRead(pt+offsetof(sDTA,name),_name,DOS_NAMELENGTH_ASCII);
+		_size=sGet(sDTA,size);
+		_date=(uint16_t)sGet(sDTA,date);
+		_time=(uint16_t)sGet(sDTA,time);
+		_attr=(uint8_t)sGet(sDTA,attr);
+	}
+}
+
+#define	FIND_DATA_SIZE	(4+8+8+8+8+8+260+14)
+void set_dword(char *buff, uint32_t data);
+
+int DOS_DTA::GetFindData(int fmt, char * fdstr, int *c) {
+	memset(fdstr, 0, FIND_DATA_SIZE);
+	set_dword(fdstr, fd.attr);
+	if(fmt == 1) {
+		set_dword(&fdstr[20], ((uint32_t)fd.mdate << 16) | fd.mtime);
+	} else {
+		struct tm ftm = {0};
+		ftm.tm_year = ((fd.mdate >> 9) & 0x7f) + 80;
+		ftm.tm_mon = ((fd.mdate >> 5) & 0x0f) - 1;
+		ftm.tm_mday = (fd.mdate & 0x1f);
+		ftm.tm_hour = (fd.mtime >> 11) & 0x1f;
+		ftm.tm_min = (fd.mtime >> 5) & 0x3f;
+		ftm.tm_sec = (fd.mtime & 0x1f) * 2;
+		ftm.tm_isdst = -1;
+		// 116444736000000000LL = FILETIME 1970/01/01 00:00:00
+		long long ff = 116444736000000000LL + (long long)mktime(&ftm) * 10000000LL;
+		set_dword(&fdstr[20], (uint32_t)ff);
+		set_dword(&fdstr[24], (uint32_t)(ff >> 32));
+	}
+	set_dword(&fdstr[28], fd.hsize);
+	set_dword(&fdstr[32], fd.size);
+	strcpy(&fdstr[44], fd.lname);
+	strcpy(&fdstr[304], fd.sname);
+	if (!strcmp(fd.sname,"?")&&strlen(fd.lname))
+		*c=2;
+	else
+		*c=!strchr(fd.sname,'?')&&strchr(fd.lname,'?')?1:0;
+	return FIND_DATA_SIZE;
 }
 
 uint8_t DOS_DTA::GetSearchDrive(void) {
-	return (uint8_t)sGet(sDTA,sdrive);
+	return lfn_filefind_handle>=LFN_FILEFIND_MAX?(uint8_t)sGet(sDTA,sdrive):sdriv[lfn_filefind_handle];
 }
 
 uint8_t DOS_DTA::GetAttr(void) {
-	return (uint8_t)sGet(sDTA,sattr);
+	return lfn_filefind_handle>=LFN_FILEFIND_MAX?(uint8_t)sGet(sDTA,sattr):sattr[lfn_filefind_handle];
 }
 
-void DOS_DTA::GetSearchParams(uint8_t &attr,char *pattern) {
-	attr=GetAttr();
-	char temp[11];
-	MEM_BlockRead(pt+offsetof(sDTA,spname),temp,sizeof(temp));
-	memset(pattern,0,DOS_NAMELENGTH_ASCII);
-	memcpy(pattern,temp,8);
-	const size_t len = strlen(pattern);
-	pattern[len]='.';
-	memcpy(pattern+len+1,temp+8,3);
+void DOS_DTA::GetSearchParams(uint8_t & attr,char * pattern, bool lfn) {
+    if (lfn||(uselfn&&lfn_filefind_handle<LFN_FILEFIND_NONE)) {
+		attr=sattr[lfn_filefind_handle];
+        memcpy(pattern,sname[lfn_filefind_handle],LFN_NAMELENGTH);
+        pattern[LFN_NAMELENGTH]=0;
+    } else {
+		attr=(uint8_t)sGet(sDTA,sattr);
+        char temp[11];
+        MEM_BlockRead(pt+offsetof(sDTA,spname),temp,11);
+        for (int i=0;i<13;i++) pattern[i]=0;
+            memcpy(pattern,temp,8);
+            pattern[strlen(pattern)]='.';
+            memcpy(&pattern[strlen(pattern)],&temp[8],3);
+    }
 }
 
 DOS_FCB::DOS_FCB(uint16_t seg,uint16_t off,bool allow_extended) { 

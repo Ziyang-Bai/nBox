@@ -1,5 +1,4 @@
-/* Modified for nBOX-X on 2026-12-19. */
-
+/* Modified for nBOX-X on 2026-12-23. */
 /*
  *  Copyright (C) 2002-2021  The DOSBox Team
  *
@@ -23,6 +22,16 @@
 #define DOSBOX_CPU_H
 
 #include "regs.h"
+
+#define CPU_AUTODETERMINE_NONE		0x00
+#define CPU_AUTODETERMINE_CORE		0x01
+#define CPU_AUTODETERMINE_CYCLES	0x02
+
+#define CPU_AUTODETERMINE_SHIFT		0x02
+#define CPU_AUTODETERMINE_MASK		0x03
+
+#define CPU_CYCLES_LOWER_LIMIT		200
+
 
 /* NTS: MIXED is not EXPERIMENTAL. Do not enable EXPERIMENTAL level instructions in "auto" aka MIXED mode.
  *      For example, FISTTP is a Pentium 4 SSE3 instruction, which does not belong in MIXED mode, but users
@@ -52,13 +61,24 @@
 extern cpu_cycles_count_t CPU_Cycles;
 extern cpu_cycles_count_t CPU_CycleLeft;
 extern cpu_cycles_count_t CPU_CycleMax;
-extern bool CPU_CycleAutoAdjust;
+extern cpu_cycles_count_t CPU_OldCycleMax;
+extern cpu_cycles_count_t CPU_CyclePercUsed;
+extern cpu_cycles_count_t CPU_CycleLimit;
 extern cpu_cycles_count_t CPU_IODelayRemoved;
+extern cpu_cycles_count_t CPU_CyclesSet;
+extern unsigned char CPU_AutoDetermineMode;
+extern char core_mode[16];
 
+extern bool CPU_CycleAutoAdjust;
+extern bool CPU_SkipCycleAutoAdjust;
+
+extern bool enable_weitek;
 extern bool enable_sse2;
 
-inline constexpr unsigned char CPU_ArchitectureType = CPU_ARCHTYPE_486NEW;
-inline constexpr unsigned char FPU_ArchitectureType = FPU_ARCHTYPE_BEST;
+extern unsigned char CPU_ArchitectureType;
+extern unsigned char FPU_ArchitectureType;
+
+extern unsigned int CPU_PrefetchQueueSize;
 
 /* Some common Defines */
 /* A CPU Handler */
@@ -67,10 +87,38 @@ extern CPU_Decoder * cpudecoder;
 
 Bits CPU_Core_Normal_Run(void);
 Bits CPU_Core_Normal_Trap_Run(void);
+Bits CPU_Core_Simple_Run(void);
+Bits CPU_Core_Simple_Trap_Run(void);
+Bits CPU_Core_Full_Run(void);
+Bits CPU_Core_Dyn_X86_Run(void);
+Bits CPU_Core_Dyn_X86_Trap_Run(void);
+#ifdef NBOX_X
 extern bool dynrec_paged_active;
-void CPU_Core_Dynrec_Init(void);
+#endif
 Bits CPU_Core_Dynrec_Run(void);
 Bits CPU_Core_Dynrec_Trap_Run(void);
+Bits CPU_Core_Prefetch_Run(void);
+Bits CPU_Core_Prefetch_Trap_Run(void);
+
+Bits CPU_Core286_Normal_Run(void);
+Bits CPU_Core286_Normal_Trap_Run(void);
+
+Bits CPU_Core8086_Normal_Run(void);
+Bits CPU_Core8086_Normal_Trap_Run(void);
+
+Bits CPU_Core286_Prefetch_Run(void);
+
+Bits CPU_Core8086_Prefetch_Run(void);
+
+#if defined(C_HAVE_LINUX_KVM_X86)
+Bits CPU_Core_KVM_Run(void);
+Bits CPU_Core_KVM_Trap_Run(void);
+#endif
+
+void CPU_Enable_SkipAutoAdjust(void);
+void CPU_Disable_SkipAutoAdjust(void);
+void CPU_Reset_AutoAdjust(void);
+
 
 //CPU Stuff
 
@@ -169,6 +217,8 @@ void CPU_SetFlags(Bitu word,Bitu mask);
 bool FPU_CoprocessorException(void);
 bool FPU_WaitException(void);
 bool FPU_NumericException(void);
+bool FPU_NumericExceptionWithContext(uint32_t instruction_pointer_offset,
+                                     uint16_t opcode);
 bool MMX_CoprocessorException(void);
 
 #define EXCEPTION_DB            1
@@ -445,6 +495,10 @@ public:
         return true;
     }
 	
+	virtual void SaveState( std::ostream& stream );
+	virtual void LoadState( std::istream& stream );
+
+
 protected:
     LinearPt table_base;
     Bitu table_limit;
@@ -495,6 +549,9 @@ public:
 		ldt_value=value;
 		return true;
 	}
+
+	void SaveState( std::ostream& stream ) override;
+	void LoadState( std::istream& stream ) override;
 
 private:
 	LinearPt ldt_base;
@@ -578,6 +635,38 @@ static INLINE void CPU_SetFlagsw(const Bitu word) {
 
 Bitu CPU_ForceV86FakeIO_In(Bitu port,Bitu len);
 void CPU_ForceV86FakeIO_Out(Bitu port,Bitu val,Bitu len);
+
+/* dynamic core allocation in effect */
+enum dyncore_alloc_t {
+    DYNCOREALLOC_NONE=0,
+    DYNCOREALLOC_MALLOC,            /* allocated with malloc(), base pointer and size rounded up to page size */
+    DYNCOREALLOC_MMAP_ANON,         /* allocated with mmap() and MAP_ANONYMOUS|MAP_PRIVATE */
+    DYNCOREALLOC_SHM_MMAP,          /* allocated as a file in shared memory (i.e. /dev/shm) using shmget */
+    DYNCOREALLOC_MEMFD,             /* allocated with a Linux memfd handle */
+    DYNCOREALLOC_VIRTUALALLOC,      /* allocated with VirtualAlloc() (in Windows) */
+
+    DYNCOREALLOC_MAX
+};
+
+/* dynamic core method in effect */
+enum dyncore_method_t {
+    DYNCOREM_NONE=0,
+    DYNCOREM_RWX,                   /* map with all read/write/execute permissions at once */
+    DYNCOREM_MPROTECT_RW_RX,        /* map with read/execute, mprotect to read/write when changes needed, then mprotect back */
+    DYNCOREM_DUAL_RW_X,             /* map twice in process space: once with read/write permissions, once with execute permissions */
+
+    DYNCOREM_MAX
+};
+
+/* dynamic core considerations */
+#define DYNCOREF_W_XOR_X            (1u << 0u)          /* write-xor-execute policy in effect */
+#define DYNCOREF_IMPOSSIBLE         (1u << 1u)          /* system policy makes dynamic core generation impossible (for example, SELinux) */
+
+typedef unsigned int        dyncore_flags_t;
+
+extern dyncore_alloc_t      dyncore_alloc;
+extern dyncore_flags_t      dyncore_flags;
+extern dyncore_method_t     dyncore_method;
 
 int64_t CPU_RDTSC();
 void RDTSC_rebase();

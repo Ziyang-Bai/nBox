@@ -1,5 +1,4 @@
-/* Modified for nBOX-X on 2026-12-19. */
-
+/* Modified for nBOX-X on 2026-12-23. */
 /*
  *  Copyright (C) 2002-2021  The DOSBox Team
  *
@@ -20,9 +19,23 @@
 
 #include "config.h"
 
-#include <os.h>
-#include <new>
-#include "control.h"
+#if (C_DYNREC)
+#include <string.h>
+
+#if defined (WIN32)
+#include <windows.h>
+#include <winbase.h>
+#endif
+
+#if (C_HAVE_MPROTECT)
+#include <sys/mman.h>
+
+#include <limits.h>
+#ifndef PAGESIZE
+#define PAGESIZE 4096
+#endif
+#endif /* C_HAVE_MPROTECT */
+
 #include "callback.h"
 #include "regs.h"
 #include "mem.h"
@@ -36,11 +49,20 @@
 extern bool do_lds_wraparound;
 extern bool enable_fpu;
 
+#ifdef NBOX_X
+#include <os.h>
 #define CACHE_MAXSIZE (16*1024)
 #define CACHE_TOTAL (512*1024)
 #define CACHE_PAGES 48
 #define CACHE_BLOCKS 4096
 #define CACHE_ALIGN 32
+#else
+#define CACHE_MAXSIZE	(4096*3)
+#define CACHE_TOTAL		(1024*1024*8)
+#define CACHE_PAGES		(512)
+#define CACHE_BLOCKS	(128*1024)
+#define CACHE_ALIGN		(16)
+#endif
 #define DYN_HASH_SHIFT	(4)
 #define DYN_PAGE_HASH	(4096>>DYN_HASH_SHIFT)
 #define DYN_LINKS		(16)
@@ -93,6 +115,9 @@ enum BlockReturnDynRec {
 	BR_Cycles,
 	BR_Link1,BR_Link2,
 	BR_Opcode,
+#ifdef NBOX_X
+	BR_Memory,
+#endif
 #if (C_DEBUG)
 	BR_OpcodeFull,
 #endif
@@ -120,11 +145,97 @@ static struct {
 
 #include "core_dynrec/cache.h"
 
-#define ARMV4LE 4
-#define ARMV7LE 5
+#define X86			0x01
+#define X86_64		0x02
+#define MIPSEL		0x03
+#define ARMV4LE		0x04
+#define ARMV7LE		0x05
+#define ARMV8LE		0x07
+
+#if !defined(C_TARGETCPU)
+# if defined(_MSC_VER) && defined(_M_AMD64)
+#  define C_TARGETCPU X86_64
+# elif defined(_MSC_VER) && defined(_M_ARM)
+#  define C_TARGETCPU ARMV7LE
+# elif defined(_MSC_VER) && defined(_M_ARM64)
+#  define C_TARGETCPU ARMV8LE
+# endif
+#endif
+
+#if C_TARGETCPU == X86_64
+#include "core_dynrec/risc_x64.h"
+#elif C_TARGETCPU == X86
+#include "core_dynrec/risc_x86.h"
+#elif C_TARGETCPU == MIPSEL
+#include "core_dynrec/risc_mipsel32.h"
+#elif (C_TARGETCPU == ARMV4LE) || (C_TARGETCPU == ARMV7LE)
+#ifdef _MSC_VER
+#pragma message("warning: Using ARMV4 or ARMV7")
+#else
+#warning Using ARMV4 or ARMV7
+#endif
+#ifdef NBOX_X
+// The SDK defines __THUMB_INTERWORK__ even when the target is ARM mode.
 #include "core_dynrec/risc_armv4le-common.h"
 #include "core_dynrec/risc_armv4le-o3.h"
+#else
+#include "core_dynrec/risc_armv4le.h"
+#endif
+#elif C_TARGETCPU == ARMV8LE
+#include "core_dynrec/risc_armv8le.h"
+#endif
+
 #include "core_dynrec/decoder.h"
+
+/* Dynarec on Windows ARM32 works, but only on Windows 10.
+ * Windows RT 8.x only runs ARMv7 Thumb-2 code, which we don't have a backend for
+ * Attempting to use dynarec on RT will result in an instant crash. 
+ * So we need to detect the Windows version before enabling dynarec. */
+#if defined(WIN32) && defined(_M_ARM)
+bool IsWin10OrGreater() {
+    HMODULE handle = GetModuleHandleW(L"ntdll.dll");
+    if (handle) {
+        typedef LONG(WINAPI* RtlGetVersionPtr)(RTL_OSVERSIONINFOW*);
+        RtlGetVersionPtr getVersionPtr = (RtlGetVersionPtr)GetProcAddress(handle, "RtlGetVersion");
+        if (getVersionPtr != NULL) {
+            RTL_OSVERSIONINFOW info = { 0 };
+            info.dwOSVersionInfoSize = sizeof(info);
+            if (getVersionPtr(&info) == 0) { /* STATUS_SUCCESS == 0 */
+                if (info.dwMajorVersion >= 10)
+                    return true;
+            }
+        }
+    }
+    return false;
+}
+
+static bool is_win10 = false;
+static bool winrt_warning = true;
+#endif
+
+
+#ifdef NBOX_X
+static struct {
+	unsigned hits, misses, compiled, links, paged_links;
+	unsigned cold, edge, opcode, memory, smc, special, faults, disabled;
+} jit_stats;
+
+void NBOX_JitStats(char *text, size_t size) {
+	const uint64_t lookups=uint64_t(jit_stats.hits)+jit_stats.misses;
+	snprintf(text,size,
+	         "JIT cache hit rate %u%%\n"
+	         "Hit %u Build %u\n"
+	         "Link %u Paged %u\n"
+	         "Cold %u Edge %u\n"
+	         "Opcode %u Mem %u\n"
+	         "SMC %u Special %u\n"
+	         "Fault %u PG off %u",
+	         lookups ? unsigned(100ull*jit_stats.hits/lookups) : 0,
+	         jit_stats.hits,jit_stats.compiled,jit_stats.links,jit_stats.paged_links,
+	         jit_stats.cold,jit_stats.edge,jit_stats.opcode,jit_stats.memory,
+	         jit_stats.smc,jit_stats.special,jit_stats.faults,jit_stats.disabled);
+}
+#endif
 
 CacheBlockDynRec * LinkBlocks(BlockReturnDynRec ret) {
 	CacheBlockDynRec * block=NULL;
@@ -134,9 +245,22 @@ CacheBlockDynRec * LinkBlocks(BlockReturnDynRec ret) {
 	if (temp_handler->flags & PFLAG_HASCODE) {
 		// see if the target is an already translated block
 		block=temp_handler->FindCacheBlock(temp_ip & 4095);
+#ifdef NBOX_X
+		if (block) ++jit_stats.hits;
+		else ++jit_stats.misses;
+#endif
 		if (!block) return NULL;
 
-		// found it, link the current block to
+#ifdef NBOX_X
+		if (paging.enabled) {
+			// Other edges may use this TLB hit, but must recheck it next time.
+			const auto &source=cache.block.running->page;
+			if (source.handler!=temp_handler || !(source.local_links & (1u<<(ret==BR_Link2))))
+				return block;
+			++jit_stats.paged_links;
+		}
+		++jit_stats.links;
+#endif
 		cache.block.running->LinkTo(ret==BR_Link2,block);
 		return block;
 	}
@@ -155,10 +279,13 @@ CacheBlockDynRec * LinkBlocks(BlockReturnDynRec ret) {
 	execution process, or returning from the core etc.
 */
 
+extern bool use_dynamic_core_with_paging;
+extern int dynamic_core_cache_block_size;
+
+#ifdef NBOX_X
 bool dynrec_paged_active = false;
 
-// Compiling cold Windows startup code evicts loops and flushes the ARM I-cache.
-// These samples only decide when to compile; the TLB still resolves every entry.
+// Delay compilation of cold startup code; every hit still checks the TLB.
 static bool paged_hotspot(PhysPt ip) {
 	static uint32_t samples[2048];
 	uint32_t &sample=samples[(ip^(ip>>11))&2047];
@@ -169,50 +296,122 @@ static bool paged_hotspot(PhysPt ip) {
 	return false;
 }
 
+static Bits run_interpreted_slice() {
+	if (CPU_Cycles>16) {
+		CPU_CycleLeft+=CPU_Cycles-16;
+		CPU_Cycles=16;
+	}
+	dosbox_allow_nonrecursive_page_fault=true;
+	return CPU_Core_Normal_Run();
+}
+
+#endif
+static bool paging_warning = true;
+
 Bits CPU_Core_Dynrec_Run(void) {
+    if (CPU_Cycles <= 0)
+	    return CBRET_NONE;
+
+#if defined(WIN32) && defined(_M_ARM)
+    if (!is_win10) {
+        if (winrt_warning) {
+            LOG_MSG("Dynamic core warning: Windows RT 8.x requires ARMv7 Thumb-2 dynarec core, which is not supported yet.");
+            winrt_warning = false;
+        }
+        return CPU_Core_Normal_Run();
+    }
+#endif
+
+    /* Dynamic core is NOT compatible with the way page faults
+     * in the guest are handled in this emulator. Do not use
+     * dynamic core if paging is enabled. Do not comment this
+     * out, even if it happens to work for a minute, a half
+     * hour, a day, because it will turn around and cause
+     * Windows 95 to crash when you've become most comfortable
+     * with the idea that it works. This code cannot handle
+     * the sudden context switch of a page fault and it never
+     * will. Don't do it. You have been warned. */
+    if (paging.enabled && !use_dynamic_core_with_paging) {
+#ifdef NBOX_X
+        ++jit_stats.disabled;
+#endif
+        if (paging_warning) {
+            LOG_MSG("Dynamic core warning: The guest OS/Application has just switched on 80386 paging, which is not supported by the dynamic core. The normal core will be used until paging is switched off again.");
+            paging_warning = false;
+        }
+
+        return CPU_Core_Normal_Run();
+    }
+
 	while (CPU_Cycles > 0) {
 		dosbox_allow_nonrecursive_page_fault = false;
 		// Determine the linear address of CS:EIP
 		PhysPt ip_point=SegPhys(cs)+reg_eip;
-		if (paging.enabled && !paged_hotspot(ip_point)) {
-			if (CPU_Cycles>16) {
-				CPU_CycleLeft+=CPU_Cycles-16;
-				CPU_Cycles=16;
-			}
-			dosbox_allow_nonrecursive_page_fault = true;
-			return CPU_Core_Normal_Run();
+#ifdef NBOX_X
+		// CR0 can enable paging inside the preceding block.
+		if (paging.enabled && !use_dynamic_core_with_paging) return CBRET_NONE;
+		if ((ip_point & 4095) > 4096-15) {
+			++jit_stats.edge;
+			return run_interpreted_slice();
 		}
-		if ((ip_point & 4095) > 4096 - 15) {
-			dosbox_allow_nonrecursive_page_fault = true;
-			return CPU_Core_Normal_Run();
-		}
+#endif
 		#if C_HEAVY_DEBUG
 			if (DEBUG_HeavyIsBreakpoint()) return (Bits)debugCallback;
 		#endif
 
 		CodePageHandlerDynRec * chandler=nullptr;
-		// see if the current page is present and contains code
-		if (GCC_UNLIKELY(MakeCodePage(ip_point,chandler))) {
-			// page not present, throw the exception
-			CPU_Exception(cpu.exception.which,cpu.exception.error);
-			continue;
+		CacheBlockDynRec * block=nullptr;
+#ifdef NBOX_X
+		if (paging.enabled) {
+			// A live translation is already hot, even after a sample collision.
+			const auto &entry=paging.tlb.lookup(ip_point>>12);
+			if (entry.read && (entry.readhandler->flags & PFLAG_HASCODE)) {
+				chandler=static_cast<CodePageHandlerDynRec *>(entry.readhandler);
+				block=chandler->FindCacheBlock(ip_point&4095);
+			}
+			if (!block && !paged_hotspot(ip_point)) {
+				++jit_stats.cold;
+				return run_interpreted_slice();
+			}
 		}
+#endif
+		if (!chandler) {
+			// see if the current page is present and contains code
+			if (GCC_UNLIKELY(MakeCodePage(ip_point,chandler))) {
+#ifdef NBOX_X
+				++jit_stats.faults;
+#endif
+				CPU_Exception(cpu.exception.which,cpu.exception.error);
+				continue;
+			}
 
-		// page doesn't contain code or is special
-		if (GCC_UNLIKELY(!chandler)) {
-			dosbox_allow_nonrecursive_page_fault = true;
-			return CPU_Core_Normal_Run();
+			// page doesn't contain code or is special
+			if (GCC_UNLIKELY(!chandler)) {
+#ifdef NBOX_X
+				++jit_stats.special;
+#endif
+				dosbox_allow_nonrecursive_page_fault = true;
+				return CPU_Core_Normal_Run();
+			}
+			block=chandler->FindCacheBlock(ip_point&4095);
 		}
-
-		// find correct Dynamic Block to run
-		CacheBlockDynRec * block=chandler->FindCacheBlock(ip_point&4095);
+#ifdef NBOX_X
+		if (block) ++jit_stats.hits;
+		else ++jit_stats.misses;
+#endif
 		if (!block) {
 			// no block found, thus translate the instruction stream
 			// unless the instruction is known to be modified
 			if (!chandler->invalidation_map || (chandler->invalidation_map[ip_point&4095]<4)) {
 				// translate up to 32 instructions
+#ifdef NBOX_X
+				++jit_stats.compiled;
+#endif
 				block=CreateCacheBlock(chandler,ip_point,32);
 			} else {
+#ifdef NBOX_X
+				++jit_stats.smc;
+#endif
 				dosbox_allow_nonrecursive_page_fault = true;
 				// let the normal core handle this instruction to avoid zero-sized blocks
 				cpu_cycles_count_t old_cycles=CPU_Cycles;
@@ -232,7 +431,17 @@ run_block:
 		cache.block.running=nullptr;
 		// now we're ready to run the dynamic code block
 //		BlockReturnDynRec ret=((BlockReturnDynRec (*)(void))(block->cache.start))();
-		BlockReturnDynRec ret=core_dynrec.runcode(block->cache.start);
+		BlockReturnDynRec ret=core_dynrec.runcode(block->cache.xstart);
+
+        if (sizeof(CPU_Cycles) > 4) {
+            // HACK: All dynrec cores for each processor assume CPU_Cycles is 32-bit wide.
+            //       The purpose of this hack is to sign-extend the lower 32 bits so that
+            //       when CPU_Cycles goes negative it doesn't suddenly appear as a very
+            //       large integer value.
+            //
+            //       This hack is needed for dynrec to work on x86_64 targets.
+            CPU_Cycles = (Bits)((int32_t)CPU_Cycles);
+        }
 
 		switch (ret) {
 		case BR_Iret:
@@ -262,6 +471,10 @@ run_block:
 			break;
 
 		case BR_Cycles:
+#ifdef NBOX_X
+			// A linked loop can spend the whole slice in generated code.
+			if (paging.enabled) dynrec_paged_active=true;
+#endif
 			// cycles went negative, return from the core to handle
 			// external events, schedule the pic...
 #if C_DEBUG
@@ -281,12 +494,25 @@ run_block:
 			cpu.exception.which=0;
 			// fallthrough, let the normal core handle the block-modifying instruction
 		case BR_Opcode:
+#ifdef NBOX_X
+		case BR_Memory:
+			if (ret==BR_Memory) ++jit_stats.memory;
+			else if (ret==BR_SMCBlock) ++jit_stats.smc;
+			else ++jit_stats.opcode;
+#endif
 #if (C_DEBUG)
 		case BR_OpcodeFull:
 #endif
 			// some instruction has been encountered that could not be translated
 			// (thus it is not part of the code block), the normal core will
 			// handle this instruction
+#ifdef NBOX_X
+			if (paging.enabled) {
+				// Both exits charged the instruction that the interpreter will retry.
+				++CPU_Cycles;
+				return run_interpreted_slice();
+			}
+#endif
 			CPU_CycleLeft+=CPU_Cycles;
 			CPU_Cycles=1;
 			dosbox_allow_nonrecursive_page_fault = true;
@@ -294,13 +520,11 @@ run_block:
 
 		case BR_Link1:
 		case BR_Link2:
-			// CR3 and page permissions can change between visits to this edge.
-			if (paging.enabled) {
-				dynrec_paged_active=true;
-			} else {
-				block=LinkBlocks(ret);
-				if (block) goto run_block;
-			}
+#ifdef NBOX_X
+			if (paging.enabled) dynrec_paged_active=true;
+#endif
+			block=LinkBlocks(ret);
+			if (block) goto run_block;
 			break;
 
 		case BR_Trap:
@@ -342,7 +566,21 @@ Bits CPU_Core_Dynrec_Trap_Run(void) {
 }
 
 void CPU_Core_Dynrec_Init(void) {
-	AddExitFunction(AddExitFunctionFuncPair(cache_close));
-	cache_init();
-	cpudecoder = CPU_Core_Dynrec_Run;
+#if defined(WIN32) && defined(_M_ARM)
+    is_win10 = IsWin10OrGreater();
+#endif
 }
+
+void CPU_Core_Dynrec_Cache_Init(bool enable_cache) {
+	// Initialize code cache and dynamic blocks
+	cache_init(enable_cache);
+}
+
+void CPU_Core_Dynrec_Cache_Close(void) {
+	cache_close();
+}
+
+void CPU_Core_Dynrec_Cache_Reset(void) {
+	cache_reset();
+}
+#endif

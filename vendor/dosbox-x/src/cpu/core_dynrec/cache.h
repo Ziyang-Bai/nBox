@@ -1,5 +1,4 @@
-/* Modified for nBOX-X on 2026-12-19. */
-
+/* Modified for nBOX-X on 2026-12-23. */
 /*
  *  Copyright (C) 2002-2021  The DOSBox Team
  *
@@ -38,11 +37,15 @@ public:
 	}
 	struct {
 		uint16_t start,end;		// where in the page is the original code
+#ifdef NBOX_X
 		bool big, paged, flat;
+		uint8_t local_links;
+#endif
 		CodePageHandlerDynRec * handler;			// page containing this code
 	} page;
 	struct {
 		uint8_t * start;			// where in the cache are we
+		uint8_t * xstart;			// where in the cache are we, executable mapping (because so much of the risc generation points at this pointer!)
 		Bitu size;
 		CacheBlockDynRec * next;
 		// writemap masking maskpointer/start/length
@@ -122,7 +125,11 @@ public:
 		bool is_current_block=false;	// if the current block is modified, it has to be exited as soon as possible
 
 		uint32_t ip_point=SegPhys(cs)+reg_eip;
+#ifdef NBOX_X
+		ip_point=((MEM_ResolvePage(PAGING_GetPhysicalPageNumber(ip_point))-phys_page)<<12)+(ip_point&0xfff);
+#else
 		ip_point=(uint32_t)((PAGING_GetPhysicalPage(ip_point)-(phys_page<<12))+(ip_point&0xfff));
+#endif
 		while (index>=0) {
 			Bitu map=0;
 			// see if there is still some code in the range
@@ -316,14 +323,17 @@ public:
 
     // add a cache block to this page and note it in the hash map
 	void AddCacheBlock(CacheBlockDynRec * block) {
+#ifdef NBOX_X
+		block->page.big=cpu.code.big;
+		block->page.paged=paging.enabled;
+		block->page.flat=FlatDataSegments();
+		block->page.local_links=0;
+#endif
 		Bitu index=1u+(Bitu)(block->page.start>>(uint16_t)DYN_HASH_SHIFT);
 		block->hash.next=hash_map[index];	// link to old block at index from the new block
 		block->hash.index=index;
 		hash_map[index]=block;				// put new block at hash position
 		block->page.handler=this;
-		block->page.big=cpu.code.big;
-		block->page.paged=paging.enabled;
-		block->page.flat=FlatDataSegments();
 		active_blocks++;
 	}
 	// there's a block whose code started in a different page
@@ -396,17 +406,23 @@ public:
 		Release();	// now can release this page
 	}
 
+#ifdef NBOX_X
 	static bool FlatDataSegments() {
 		return paging.enabled && SegLimit(ds)==UINT32_MAX && SegLimit(ss)==UINT32_MAX;
 	}
 
+#endif
 	CacheBlockDynRec * FindCacheBlock(Bitu start) {
 		CacheBlockDynRec * block=hash_map[1+(start>>DYN_HASH_SHIFT)];
 		// see if there's a cache block present at the start address
 		while (block) {
+#ifdef NBOX_X
 			if (block->page.start==start && block->page.big==cpu.code.big &&
 			    block->page.paged==paging.enabled && block->page.flat==FlatDataSegments())
 				return block;
+#else
+			if (block->page.start==start) return block;	// found
+#endif
 			block=block->hash.next;
 		}
 		return nullptr;	// none found
@@ -501,6 +517,7 @@ void CacheBlockDynRec::Clear(void) {
 	}
 }
 
+static INLINE void *cache_rwtox(void *x);
 
 static CacheBlockDynRec * cache_openblock(void) {
 	CacheBlockDynRec * block=cache.block.active;
@@ -555,6 +572,7 @@ static void cache_closeblock(void) {
 			newblock->cache.start=block->cache.start+new_size;
 			newblock->cache.size=block->cache.size-new_size;
 			newblock->cache.next=block->cache.next;
+			newblock->cache.xstart=(uint8_t*)cache_rwtox(newblock->cache.start);
 			block->cache.next=newblock;
 			block->cache.size=new_size;
 		}
@@ -613,45 +631,195 @@ static INLINE void cache_addq(uint64_t val) {
 static void dyn_return(BlockReturnDynRec retcode,bool ret_exception);
 static void dyn_run_code(void);
 
-static void cache_close(Section *) {
+static bool cache_initialized = false;
+
+#include "cpu/dynamic_alloc_common.h"
+
+static void cache_ensure_allocation(void) {
+	if (cache_code_start_ptr==NULL) {
+        cache_dynamic_common_alloc(PAGESIZE_TEMP+CACHE_TOTAL+CACHE_MAXSIZE); /* link stubs, code and last block overflow */
+ 
+		cache_code_link_blocks=cache_code;
+		cache_code+=PAGESIZE_TEMP;
+	}
+}
+
+static void cache_reset(void) {
+	if (cache_initialized) {
+#ifdef NBOX_X
+		while (cache.used_pages) cache.used_pages->ClearRelease();
+#else
+		for (;;) {
+			if (cache.used_pages) {
+				CodePageHandlerDynRec * cpage=cache.used_pages;
+				CodePageHandlerDynRec * npage=cache.used_pages->next;
+				cpage->ClearRelease();
+				delete cpage;
+				cache.used_pages=npage;
+			} else break;
+		}
+
+#endif
+		if (cache_blocks == NULL) {
+			cache_blocks=(CacheBlockDynRec*)malloc(CACHE_BLOCKS*sizeof(CacheBlockDynRec));
+			if(!cache_blocks) E_Exit("Allocating cache_blocks has failed");
+		}
+		memset(cache_blocks,0,sizeof(CacheBlockDynRec)*CACHE_BLOCKS);
+		cache.block.free=&cache_blocks[0];
+		for (Bits i=0;i<CACHE_BLOCKS-1;i++) {
+			cache_blocks[i].link[0].to=(CacheBlockDynRec *)1;
+			cache_blocks[i].link[1].to=(CacheBlockDynRec *)1;
+			cache_blocks[i].cache.next=&cache_blocks[i+1];
+		}
+
+		cache_remap_rw();
+
+		cache_ensure_allocation();
+
+		CacheBlockDynRec * block=cache_getblock();
+		cache.block.first=block;
+		cache.block.active=block;
+		block->cache.start=&cache_code[0];
+		block->cache.xstart=(uint8_t*)cache_rwtox(block->cache.start);
+		block->cache.size=CACHE_TOTAL;
+		block->cache.next=nullptr;								//Last block in the list
+
+		/* Setup the default blocks for block linkage returns */
+		cache.pos=&cache_code_link_blocks[0];
+		link_blocks[0].cache.start=cache.pos;
+		link_blocks[0].cache.xstart=(uint8_t*)cache_rwtox(link_blocks[0].cache.start);
+		dyn_return(BR_Link1,false);
+		cache.pos=&cache_code_link_blocks[32];
+		link_blocks[1].cache.start=cache.pos;
+		link_blocks[1].cache.xstart=(uint8_t*)cache_rwtox(link_blocks[1].cache.start);
+		dyn_return(BR_Link2,false);
+#ifdef NBOX_X
+		clear_cache();
+#else
+		cache.free_pages=nullptr;
+		cache.last_page=nullptr;
+		cache.used_pages=nullptr;
+		/* Setup the code pages */
+		for (Bitu i=0;i<CACHE_PAGES;i++) {
+			CodePageHandlerDynRec * newpage=new CodePageHandlerDynRec();
+			newpage->next=cache.free_pages;
+			cache.free_pages=newpage;
+		}
+
+#endif
+		cache_remap_rx();
+	}
+}
+
+
+static void cache_init(bool enable) {
+	if (enable) {
+		Bits i;
+		// see if cache is already initialized
+		if (cache_initialized) return;
+		cache_initialized = true;
+		if (cache_blocks == NULL) {
+			// allocate the cache blocks memory
+			cache_blocks=(CacheBlockDynRec*)malloc(CACHE_BLOCKS*sizeof(CacheBlockDynRec));
+            if (!cache_blocks)
+                E_Exit("Allocating cache_blocks has failed");
+            else
+                memset(cache_blocks, 0, sizeof(CacheBlockDynRec) * CACHE_BLOCKS);
+			cache.block.free=&cache_blocks[0];
+			// initialize the cache blocks
+            if (cache_blocks != NULL) {
+                for (i = 0; i < CACHE_BLOCKS - 1; i++) {
+                    cache_blocks[i].link[0].to = (CacheBlockDynRec*)1;
+                    cache_blocks[i].link[1].to = (CacheBlockDynRec*)1;
+                    cache_blocks[i].cache.next = &cache_blocks[i + 1];
+                }
+            }
+		}
+
+		if (cache_code_start_ptr==NULL) {
+			cache_ensure_allocation();
+
+			CacheBlockDynRec * block=cache_getblock();
+			cache.block.first=block;
+			cache.block.active=block;
+			block->cache.start=&cache_code[0];
+			block->cache.xstart=(uint8_t*)cache_rwtox(block->cache.start);
+			block->cache.size=CACHE_TOTAL;
+			block->cache.next=nullptr;						// last block in the list
+		}
+		// setup the default blocks for block linkage returns
+		cache.pos=&cache_code_link_blocks[0];
+		link_blocks[0].cache.start=cache.pos;
+		link_blocks[0].cache.xstart=(uint8_t*)cache_rwtox(link_blocks[0].cache.start);
+		// link code that returns with a special return code
+		dyn_return(BR_Link1,false);
+		cache.pos=&cache_code_link_blocks[32];
+		link_blocks[1].cache.start=cache.pos;
+		link_blocks[1].cache.xstart=(uint8_t*)cache_rwtox(link_blocks[1].cache.start);
+		// link code that returns with a special return code
+		dyn_return(BR_Link2,false);
+
+		cache.pos=&cache_code_link_blocks[64];
+		*(void**)(&core_dynrec.runcode) = (void*)cache_rwtox(cache.pos);
+//		link_blocks[1].cache.start=cache.pos;
+		dyn_run_code();
+#ifdef NBOX_X
+		clear_cache();
+		if (core_dynrec.runcode(link_blocks[0].cache.xstart) != BR_Link1)
+			E_Exit("ARM code cache self-test failed");
+#endif
+
+		cache.free_pages=nullptr;
+		cache.last_page=nullptr;
+		cache.used_pages=nullptr;
+		// setup the code pages
+		for (i=0;i<CACHE_PAGES;i++) {
+			CodePageHandlerDynRec * newpage=new CodePageHandlerDynRec();
+			newpage->next=cache.free_pages;
+			cache.free_pages=newpage;
+		}
+	}
+}
+
+static void cache_close(void) {
+#ifdef NBOX_X
 	while (cache.used_pages) cache.used_pages->ClearRelease();
 	while (cache.free_pages) {
-		auto *page = cache.free_pages;
-		cache.free_pages = page->next;
+		auto *page=cache.free_pages;
+		cache.free_pages=page->next;
 		free(page->invalidation_map);
 		delete page;
 	}
 	free(cache_blocks);
 	free(cache_code_start_ptr);
-}
-
-static void cache_init() {
-	// Ndless uses a single executable mapping. Reserve the first page for entry and link stubs.
-	cache_code_start_ptr = (uint8_t *)malloc(CACHE_TOTAL + CACHE_MAXSIZE + 4096 + CACHE_ALIGN - 1);
-	cache_blocks = (CacheBlockDynRec *)calloc(CACHE_BLOCKS, sizeof(CacheBlockDynRec));
-	if (!cache_code_start_ptr || !cache_blocks) E_Exit("Not enough memory for ARM code cache");
-	cache_code_link_blocks = (uint8_t *)((uintptr_t(cache_code_start_ptr) + CACHE_ALIGN - 1) & ~(CACHE_ALIGN - 1));
-	cache_code = cache_code_link_blocks + 4096;
-	for (Bitu i = 0; i + 1 < CACHE_BLOCKS; ++i)
-		cache_blocks[i].cache.next = &cache_blocks[i + 1];
-	cache.block.free = cache_blocks;
-	auto *block = cache_getblock();
-	cache.block.first = cache.block.active = block;
-	block->cache.start = cache_code;
-	block->cache.size = CACHE_TOTAL;
-	for (Bitu i = 0; i < CACHE_PAGES; ++i) {
-		auto *page = new CodePageHandlerDynRec();
-		page->next = cache.free_pages;
-		cache.free_pages = page;
+	cache_blocks=nullptr;
+	cache_code_start_ptr=cache_code=cache_code_link_blocks=nullptr;
+	cache_exec_ptr=cache_code_init=nullptr;
+	cache_map_size=0;
+	cache={};
+	cache_initialized=false;
+	dynrec_paged_active=false;
+#endif
+/*	for (;;) {
+		if (cache.used_pages) {
+			CodePageHandler * cpage=cache.used_pages;
+			CodePageHandler * npage=cache.used_pages->next;
+			cpage->ClearRelease();
+			delete cpage;
+			cache.used_pages=npage;
+		} else break;
 	}
-	cache.pos = link_blocks[0].cache.start = cache_code_link_blocks;
-	dyn_return(BR_Link1, false);
-	cache.pos = link_blocks[1].cache.start = cache_code_link_blocks + 32;
-	dyn_return(BR_Link2, false);
-	cache.pos = cache_code_link_blocks + 64;
-	core_dynrec.runcode = reinterpret_cast<decltype(core_dynrec.runcode)>(cache.pos);
-	dyn_run_code();
-	clear_cache();
-	if (core_dynrec.runcode(link_blocks[0].cache.start) != BR_Link1)
-		E_Exit("ARM code cache self-test failed");
+	if (cache_blocks != NULL) {
+		free(cache_blocks);
+		cache_blocks = NULL;
+	}
+	if (cache_code_start_ptr != NULL) {
+		### care: under windows VirtualFree() has to be used if
+		###       VirtualAlloc was used for memory allocation
+		free(cache_code_start_ptr);
+		cache_code_start_ptr = NULL;
+	}
+	cache_code = NULL;
+	cache_code_link_blocks = NULL;
+	cache_initialized = false; */
 }

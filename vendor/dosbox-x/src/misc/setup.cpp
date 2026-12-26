@@ -1,5 +1,3 @@
-/* Modified for nBOX-X on 2026-12-18. */
-
 /*
  *  Copyright (C) 2002-2021  The DOSBox Team
  *
@@ -19,6 +17,10 @@
  */
 
 
+/* Modified for nBOX-X on 2026-12-23. */
+#ifdef __TINSPIRE__
+#include "nspire_path.h"
+#endif
 #include "dosbox.h"
 #include "cross.h"
 #include "logging.h"
@@ -36,7 +38,144 @@
 #include <limits>
 #include <limits.h>
 
+#if defined(_WIN32)
+#include <direct.h>  // _mkdir
+#include <sys/stat.h>
+#include <sys/types.h>
+#define mkdir(dir, mode) _mkdir(dir)
+#define PATH_SEPARATOR '\\'
+#else
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <libgen.h>  // dirname
+#define PATH_SEPARATOR '/'
+#endif
 
+#ifndef PATH_MAX
+    #if defined(WIN32)
+        #define PATH_MAX MAX_PATH
+    #else
+        #define PATH_MAX 4096 /* LINUX sets to 4096, while this varies from 260 to 4096 depending on platforms */
+    #endif
+#endif
+
+static int get_dirname(const char* path, char* dirbuf, size_t size);
+static int dir_exists(const char* path);
+static int mkdir_recursive(const char* path);
+FILE* fopen_with_mkdir(const char* filepath, const char* mode);
+
+// Extract directory part from path (simple implementation)
+static int get_dirname(const char* path, char* dirbuf, size_t size) {
+    // Use '\\' on Windows and '/' on Linux/macOS
+    const char sep = PATH_SEPARATOR;
+    size_t len = strlen(path);
+    if(len == 0) return -1;
+
+    // Remove trailing separators
+    while(len > 0 && (path[len - 1] == sep || path[len - 1] == '/' || path[len - 1] == '\\')) {
+        len--;
+    }
+    if(len == 0) return -1;
+
+    // Find the last separator
+    size_t pos = len;
+    while(pos > 0) {
+        if(path[pos - 1] == sep || path[pos - 1] == '/' || path[pos - 1] == '\\') break;
+        pos--;
+    }
+    if(pos == 0) return -1; // No separator found (only filename)
+
+    size_t copy_len = (pos - 1 < size - 1) ? pos - 1 : size - 1;
+    memcpy(dirbuf, path, copy_len);
+    dirbuf[copy_len] = '\0';
+    return 0;
+}
+
+// Check if directory exists
+static int dir_exists(const char* path) {
+#if defined(_WIN32)
+    struct _stat info;
+    if(_stat(path, &info) != 0) return 0;
+    return (info.st_mode & _S_IFDIR) != 0;
+#else
+    struct stat info;
+    if(stat(path, &info) != 0) return 0;
+    return S_ISDIR(info.st_mode);
+#endif
+}
+
+// Create directories recursively
+int mkdir_recursive(const char* path) {
+    if(!path || *path == '\0') return -1;
+
+    size_t path_len = strlen(path);
+    char* tmp = static_cast<char*>(malloc(path_len + 1));
+    if(!tmp) return -1;
+
+    strcpy(tmp, path);
+
+    // Remove trailing separators
+    size_t len = strlen(tmp);
+    while(len > 0 && (tmp[len - 1] == '/' || tmp[len - 1] == '\\')) {
+        tmp[--len] = '\0';
+    }
+
+    for(size_t i = 1; i < len; ++i) {
+        if(tmp[i] == '/' || tmp[i] == '\\') {
+            char saved = tmp[i];
+            tmp[i] = '\0';
+
+            if(!dir_exists(tmp)) {
+                if(mkdir(tmp, 0755) != 0 && errno != EEXIST) {
+                    free(tmp);
+                    return -1;
+                }
+            }
+
+            tmp[i] = saved;
+        }
+    }
+
+    if(!dir_exists(tmp)) {
+        if(mkdir(tmp, 0755) != 0 && errno != EEXIST) {
+            free(tmp);
+            return -1;
+        }
+    }
+
+    free(tmp);
+    return 0;
+}
+
+// Open file after creating directories if needed
+FILE* fopen_with_mkdir(const char* filepath, const char* mode) {
+    size_t len = strlen(filepath);
+    char* dirbuf = (char*)malloc(len + 1);
+    if(!dirbuf) {
+        LOG_MSG("SETUP: Can't allocate buffer to create directory");
+        return NULL;
+    }
+
+    if(get_dirname(filepath, dirbuf, len + 1) == 0) {
+        if(!dir_exists(dirbuf)) {
+            if(mkdir_recursive(dirbuf) != 0) {
+                LOG_MSG("SETUP: mkdir_recursive failed: %s\n", strerror(errno));
+                free(dirbuf);
+                return NULL;
+            }
+        }
+    }
+
+    free(dirbuf);
+    return fopen(filepath, mode);
+}
+
+
+#if defined(_MSC_VER)
+# pragma warning(disable:4244) /* const fmath::local::uint64_t to double possible loss of data */
+# pragma warning(disable:4267) /* ... possible loss of data */
+# pragma warning(disable:4305) /* truncation from double to float */
+#endif
 
 /* functions to call when DOSBox-X is exiting. */
 std::list<Function_wrapper> exitfunctions;
@@ -45,7 +184,7 @@ std::list<Function_wrapper> exitfunctions;
 std::list<Function_wrapper> vm_event_functions[VM_EVENT_MAX];
 
 using namespace std;
-
+static std::string current_config_dir; // Set by parseconfigfile so Prop_path can use it to construct the realpath
 void Value::destroy() {
     if (type == V_STRING) delete _string;
     _string = NULL;
@@ -398,7 +537,25 @@ bool Prop_string::CheckValue(Value const& in, bool warn) {
     return false;
 }
 
+bool Prop_path::SetValue(std::string const& input) {
+    //Special version to merge realpath with it
 
+    Value val(input,Value::V_STRING);
+    bool retval = SetVal(val,false,true);
+
+    if (input.empty()) {
+        realpath.clear();
+        return false;
+    }
+    std::string workcopy(input);
+    Cross::ResolveHomedir(workcopy); //Parse ~ and friends
+    //Prepend config directory in it exists. Check for absolute paths later
+    if ( current_config_dir.empty()) realpath = workcopy;
+    else realpath = current_config_dir + CROSS_FILESPLIT + workcopy;
+    //Absolute paths
+    if (Cross::IsPathAbsolute(workcopy)) realpath = workcopy;
+    return retval;
+}
     
 bool Prop_bool::SetValue(std::string const& input) {
     Value val;
@@ -568,7 +725,11 @@ Prop_string* Section_prop::Add_string(string const& _propname, Property::Changea
     return test;
 }
 
-
+Prop_path* Section_prop::Add_path(string const& _propname, Property::Changeable::Value when, char const * const _value) {
+    Prop_path* test=new Prop_path(_propname,when,_value);
+    properties.push_back(test);
+    return test;
+}
 
 Prop_bool* Section_prop::Add_bool(string const& _propname, Property::Changeable::Value when, bool _value) {
     Prop_bool* test=new Prop_bool(_propname,when,_value);
@@ -621,7 +782,15 @@ double Section_prop::Get_double(string const& _propname) const {
     return 0.0;
 }
 
-
+Prop_path* Section_prop::Get_path(string const& _propname) const {
+    for(const_it tel=properties.begin();tel!=properties.end();++tel) {
+        if ((*tel)->propname==_propname) {
+            Prop_path* val = dynamic_cast<Prop_path*>((*tel));
+            if (val) return val; else return NULL;
+        }
+    }
+    return NULL;
+}
 
 Prop_multival* Section_prop::Get_multival(string const& _propname) const {
     for(const_it tel = properties.begin();tel != properties.end();++tel){
@@ -758,16 +927,177 @@ string Section_line::GetPropValue(string const& /* _property*/) const {
     return NO_SUCH_PROPERTY;
 }
 
-bool Config::PrintConfig(const char *path, int everything, bool norem) const {
-    FILE *out = fopen(path, "w");
-    if (!out) return false;
-    for (Section *section : sectionlist) {
-        fprintf(out, "[%s]\n", section->GetName());
-        section->PrintData(out, everything < 0 ? 1 : everything, norem);
-        fputc('\n', out);
+#define HELPLINE_SIZE 256
+bool Config::PrintConfig(char const * const configfilename,int everything,bool norem) const {
+    char temp[50];
+    char helpline[HELPLINE_SIZE] = { 0 };
+#ifdef __TINSPIRE__
+    // The Ndless O_RDWR path opens with r+ even when O_TRUNC is set.
+    FILE* outfile = fopen_with_mkdir(NspireDocumentPath(configfilename).c_str(), "w");
+#else
+    FILE* outfile = fopen_with_mkdir(configfilename, "w+t");
+#endif
+    if (outfile == NULL) return false;
+
+    /* Print start of configfile and add a return to improve readability. */
+    if (!norem) {
+        fprintf(outfile,MSG_Get("CONFIGFILE_INTRO"),VERSION);
+        fprintf(outfile,"\n");
     }
-    const bool ok = !ferror(out);
-    return fclose(out) == 0 && ok;
+    for (const_it tel = sectionlist.begin(); tel != sectionlist.end(); ++tel){
+        /* Print out the Section header */
+        safe_strncpy(temp,(*tel)->GetName(),sizeof(temp));
+        lowcase(temp);
+
+        Section_prop *sec = dynamic_cast<Section_prop *>(*tel);
+        if (sec) {
+            int mods=0;
+            Property *p;
+            size_t i = 0, maxwidth = 0;
+            while ((p = sec->Get_prop(int(i++)))) {
+                if (!(everything>0 || (everything==-1 && (p->basic() || p->modified())) || (!everything && ((p->propname == "rem" && (!strcmp(temp, "4dos") || !strcmp(temp, "config"))) || p->modified()))))
+                    continue;
+
+                size_t w = strlen(p->propname.c_str());
+                if (w > maxwidth) maxwidth = w;
+                mods++;
+            }
+
+            if (!everything && mods == 0) {
+                /* nothing to print */
+                continue;
+            }
+
+            fprintf(outfile,"[%s]\n",temp);
+
+            i=0;
+            char prefix[80];
+            int intmaxwidth = (maxwidth > 60) ? 60 : static_cast<int>(maxwidth);
+            std::vector<std::string> advopts;
+            advopts.clear();
+            if (!norem)
+            while ((p = sec->Get_prop(int(i++)))) {
+                std::string help = p->Get_help();
+                if (!(everything==1 || (everything==-1 && (p->basic() || p->modified())) || (!everything && ((p->propname == "rem" && (!strcmp(temp, "4dos") || !strcmp(temp, "config"))) || p->modified())))) {
+                    if ((everything==-1 || everything==2) && !p->basic() && !p->modified() && help.size())
+                        advopts.push_back(p->propname);
+                    if (everything!=2) continue;
+                }
+
+                std::string pre=everything==2&&!p->basic()?"#DOSBOX-X-ADV:":"";
+                snprintf(prefix,80, "\n%s#%*s     ", pre.c_str(), intmaxwidth, "");
+                std::string::size_type pos = std::string::npos;
+                while ((pos = help.find('\n', pos+1)) != std::string::npos) {
+                    help.replace(pos, 1, prefix);
+                }
+
+                std::vector<Value> values = p->GetValues();
+
+                if (help != "" || !values.empty()) {
+                    fprintf(outfile, "%s# %*s: %s", pre.c_str(), intmaxwidth, p->propname.c_str(), help.c_str());
+
+                    if (!values.empty()) {
+                        fprintf(outfile, "%s%s:", prefix, MSG_Get("CONFIG_SUGGESTED_VALUES"));
+                        std::vector<Value>::const_iterator it = values.begin();
+                        while (it != values.end()) {
+                            if ((*it).ToString() != "%u" && (strcmp(temp, "config") || p->propname != "numlock" || (*it).ToString() != "")) { //Hack hack hack. else we need to modify GetValues, but that one is const...
+                                if (it != values.begin()) fputs(",", outfile);
+                                fprintf(outfile, " %s", (*it).ToString().c_str());
+                            }
+                            ++it;
+                        }
+                        fprintf(outfile,".");
+                    }
+                    fprintf(outfile, "\n");
+                }
+            }
+            if ((everything==-1 || everything==2) && !advopts.empty()) {
+                fprintf(outfile, everything==2?"#DOSBOX-X-ADV-SEE:#\n#DOSBOX-X-ADV-SEE:# %s:\n#DOSBOX-X-ADV-SEE:# ->":"#\n# %s:\n# ->", MSG_Get("CONFIG_ADVANCED_OPTION"));
+                for (std::vector<std::string>::iterator advopt = advopts.begin(); advopt != advopts.end(); ++advopt)
+                    fprintf(outfile, " %s%c", advopt->c_str(), advopt+1 >= advopts.end()?'\n':';');
+                fprintf(outfile, everything==2?"#DOSBOX-X-ADV-SEE:#\n":"#\n");
+            }
+        } else {
+            fprintf(outfile,"[%s]\n",temp);
+
+            if (!norem) {
+                upcase(temp);
+                strcat(temp,"_CONFIGFILE_HELP");
+                const char * helpstr = MSG_Get(temp);
+                const char * linestart = helpstr;
+                char * helpwrite = helpline;
+                while (*helpstr && helpstr - linestart < HELPLINE_SIZE - 2) {
+                    *helpwrite++ = *helpstr;
+                    if (*helpstr == '\n') {
+                        *helpwrite = 0;
+                        fprintf(outfile,"# %s",helpline);
+                        helpwrite = helpline;
+                        linestart = ++helpstr;
+                    } else helpstr++;
+                }
+            }
+        }
+
+        (*tel)->PrintData(outfile,everything,norem);
+		if (!strcmp(temp, "config")||!strcmp(temp, "4dos")) {
+			const char * extra = sec->data.c_str();
+			bool used1=false, used2=false;
+			char linestr[CROSS_LEN+1], *lin=linestr;
+			if (extra&&strlen(extra)) {
+				std::istringstream in(extra);
+				char cmdstr[CROSS_LEN], valstr[CROSS_LEN], *cmd=cmdstr, *val=valstr, *p;
+				if (in)	for (std::string line; std::getline(in, line); ) {
+					if (line.length()>CROSS_LEN) {
+						strncpy(linestr, line.c_str(), CROSS_LEN);
+						linestr[CROSS_LEN]=0;
+					} else
+						strcpy(linestr, line.c_str());
+					p=strchr(linestr, '=');
+					if (p!=NULL) {
+						*p=0;
+						strcpy(cmd, linestr);
+						cmd=trim(cmd);
+						strcpy(val, p+1);
+						val=trim(val);
+						lowcase(cmd);
+						if (!strcmp(temp, "4dos")||!strncmp(cmd, "set ", 4)||!strcmp(cmd, "install")||!strcmp(cmd, "installhigh")||!strcmp(cmd, "device")||!strcmp(cmd, "devicehigh")) {
+							(!strncmp(cmd, "set ", 4)?used1:used2)=true;
+							if (!((!strcmp(cmd, "install")||!strcmp(cmd, "installhigh")||!strcmp(cmd, "device")||!strcmp(cmd, "devicehigh"))&&!strlen(val)&&!everything))
+                                fprintf(outfile, strcmp(temp, "4dos")?"%-11s = %s\n":"%-14s = %s\n", cmd, val);
+						}
+					}
+				}
+			}
+			if (!strcmp(temp, "config")) {
+				if (everything&&!used1) {
+					fprintf(outfile, "%-11s = %s\n", "set path", "Z:\\;Z:\\SYSTEM;Z:\\BIN;Z:\\DOS;Z:\\4DOS;Z:\\DEBUG;Z:\\TEXTUTIL");
+					fprintf(outfile, "%-11s = %s\n", "set prompt", "$P$G");
+					fprintf(outfile, "%-11s = %s\n", "set temp", "");
+				}
+				if (everything&&!used2) {
+					fprintf(outfile, "%-11s = %s\n", "install", "");
+					fprintf(outfile, "%-11s = %s\n", "installhigh", "");
+					fprintf(outfile, "%-11s = %s\n", "device", "");
+					fprintf(outfile, "%-11s = %s\n", "devicehigh", "");
+				}
+				if (extra&&strlen(extra)) {
+					std::istringstream rem(extra);
+					if (everything&&rem) for (std::string line; std::getline(rem, line); ) {
+						if (line.length()>CROSS_LEN) {
+							strncpy(linestr, line.c_str(), CROSS_LEN);
+							linestr[CROSS_LEN]=0;
+						} else
+							strcpy(linestr, line.c_str());
+						if (!strncasecmp(trim(lin), "rem ", 4)&&*trim(trim(lin)+4)!='='&&!norem)
+							fprintf(outfile, "%s\n", trim(lin));
+					}
+				}
+			}
+		}
+        fprintf(outfile,"\n");      /* Always an empty line between sections */
+    }
+    const bool written = !ferror(outfile);
+    return fclose(outfile) == 0 && written;
 }
 
 
@@ -852,11 +1182,6 @@ void DispatchVMEvent(enum vm_event event) {
 }
 
 Config::~Config() {
-    while (!exitfunctions.empty()) {
-        SectionFunction fn = exitfunctions.front().function;
-        exitfunctions.pop_front();
-        fn(nullptr);
-    }
     std::list<Section*>::iterator it; // FIXME: You guys do realize C++ STL provides reverse_iterator?
 
     while ((it=sectionlist.end()) != sectionlist.begin()) {
@@ -897,23 +1222,88 @@ Section* Config::GetSectionFromProperty(char const * const prop) const{
 }
 
 
-bool Config::ParseConfigFile(const char *path) {
-    ifstream in(path);
-    if (!in) return false;
-    configfiles.emplace_back(path);
-    Section *current = nullptr;
-    string line;
-    while (getline(in, line)) {
-        trim(line);
-        if (line.empty() || line[0] == '#') continue;
-        if (line[0] == '[') {
-            const auto pos = line.find(']');
-            if (pos != string::npos) current = GetSection(line.substr(1, pos - 1));
-        } else if (current) {
-            current->HandleInputline(line);
+bool Config::ParseConfigFile(char const * configfilename) {
+#ifdef __TINSPIRE__
+    const std::string document = NspireDocumentPath(configfilename);
+    struct stat info;
+    if (document != configfilename && stat(document.c_str(), &info) == 0)
+        configfilename = document.c_str();
+#endif
+    LOG(LOG_MISC,LOG_DEBUG)("CONFIG: Attempting to load config file #%zu from %s",configfiles.size(),configfilename);
+
+    //static bool first_configfile = true;
+    if (strlen(configfilename) >= PATH_MAX) {
+        LOG_MSG("Warning: config file path %u characters is too long: %s", (unsigned int)strlen(configfilename), configfilename);
+    }
+    ifstream in(configfilename);
+    if (!in) {
+        LOG(LOG_MISC,LOG_NORMAL)("CONFIG: Failed Loading %s as a config file", configfilename);
+        return false;
+    }
+    const char * settings_type;
+    settings_type = (configfiles.size() == 0)? "primary":"additional";
+    configfiles.emplace_back(configfilename);
+
+    LOG(LOG_MISC,LOG_NORMAL)("CONFIG: Loading %s settings from config file %s", settings_type,configfilename);
+
+    //Get directory from configfilename, used with relative paths.
+    current_config_dir=configfilename;
+    std::string::size_type pos = current_config_dir.rfind(CROSS_FILESPLIT);
+    if (pos == std::string::npos) pos = 0; //No directory then erase string
+    current_config_dir.erase(pos);
+
+    string gegevens;
+    Section* currentsection = NULL;
+    Section* testsec = NULL;
+    while (getline(in,gegevens)) {
+        if (gegevens.size()>10&&gegevens.substr(0,10)=="#DOSBOX-X:") gegevens=gegevens.substr(10);
+        if (gegevens.size()>13&&gegevens.substr(0,14)=="#DOSBOX-X-ADV:") gegevens=gegevens.substr(14);
+
+        /* strip leading/trailing whitespace */
+        trim(gegevens);
+        if (!gegevens.size()) continue;
+
+        switch(gegevens[0]) {
+        case '\0':
+        case '#':
+        case ' ':
+        case '\n':
+            continue;
+            break;
+        case '[':
+        {
+            string::size_type loc = gegevens.find(']');
+            if (loc == string::npos) continue;
+            gegevens.erase(loc);
+            testsec = GetSection(gegevens.substr(1));
+            currentsection = testsec; /* NTS: If we don't recognize the section we WANT currentsection == NULL so it has no effect */
+            testsec = NULL;
+        }
+            break;
+        case '%':
+            if (strcasecmp(currentsection->GetName(), "autoexec")) continue;
+        default:
+            try {
+                if (currentsection) {
+					bool savedata=!strcasecmp(currentsection->GetName(), "pc98")||!strcasecmp(currentsection->GetName(), "ttf")||!strcasecmp(currentsection->GetName(), "4dos")||!strcasecmp(currentsection->GetName(), "config");
+					if (!currentsection->HandleInputline(gegevens)&&strcasecmp(currentsection->GetName(), "autoexec")) savedata=true;
+					if (savedata) {
+						Section_prop *section = static_cast<Section_prop *>(currentsection);
+						if (section!=NULL&&!(!strcasecmp(currentsection->GetName(), "4dos")&&(!strncasecmp(gegevens.c_str(), "rem=", 4)||!strncasecmp(gegevens.c_str(), "rem ", 4)))) {
+							if (!section->data.empty()) section->data += "\n";
+							section->data += gegevens;
+						}
+					}
+				}
+            } catch(const char* message) {
+                message = nullptr;
+                //EXIT with message
+            }
+            break;
         }
     }
-    return !in.bad();
+    current_config_dir.clear();//So internal changes don't use the path information
+    return true;
 }
 
 void Config::ParseEnv(char ** envp) {

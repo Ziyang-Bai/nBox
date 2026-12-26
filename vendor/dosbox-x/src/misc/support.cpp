@@ -1,5 +1,3 @@
-/* Modified for nBOX-X on 2026-12-18. */
-
 /*
  *  Copyright (C) 2002-2021  The DOSBox Team
  *
@@ -31,7 +29,15 @@
 #include <string>
   
 #include "dosbox.h"
+#include "debug.h"
+#include "logging.h"
+#include "dos_inc.h"
 #include "support.h"
+#include "video.h"
+#include "menu.h"
+#include "SDL.h"
+
+extern bool gbk, isDBCSCP(), isKanji1(uint8_t chr), shiftjis_lead_byte(int c);
 
 void upcase(std::string &str) {
 	int (*tf)(int) = std::toupper;
@@ -55,8 +61,94 @@ void trim(std::string &str) {
 	str.erase(0, empty_pfx);
 }
 
-bool check_last_split_char(const char *name, size_t len, char split) {
-    return len && name[len - 1] == split;
+char *strchr_dbcs(char *str, char ch) {
+    bool lead = false;
+    int lastpos = -1;
+    if ((ch == '\\' && (IS_PC98_ARCH || isDBCSCP())) || (ch == '|' && (IS_PC98_ARCH || (isDBCSCP() && !((dos.loaded_codepage == 936 || IS_PDOSV) && !gbk))))) {
+        for (size_t i=0; i<strlen(str); i++) {
+            if (lead) lead = false;
+            else if ((IS_PC98_ARCH && shiftjis_lead_byte(str[i])) || (isDBCSCP() && isKanji1(str[i]))) lead = true;
+            else if (str[i] == ch) {lastpos = i;break;}
+        }
+        return lastpos>-1 ? str + lastpos : NULL;
+    } else
+        return strchr(str, ch);
+}
+
+char *strrchr_dbcs(char *str, char ch) {
+    bool lead = false;
+    int lastpos = -1;
+    if ((ch == '\\' && (IS_PC98_ARCH || isDBCSCP())) || (ch == '|' && (IS_PC98_ARCH || (isDBCSCP() && !((dos.loaded_codepage == 936 || IS_PDOSV) && !gbk))))) {
+        for (size_t i=0; i<strlen(str); i++) {
+            if (lead) lead = false;
+            else if ((IS_PC98_ARCH && shiftjis_lead_byte(str[i])) || (isDBCSCP() && isKanji1(str[i]))) lead = true;
+            else if (str[i] == ch) lastpos = i;
+        }
+        return lastpos>-1 ? str + lastpos : NULL;
+    } else
+        return strrchr(str, ch);
+}
+
+char *strtok_dbcs(char *s, const char *d) {
+    if (!IS_PC98_ARCH && !isDBCSCP()) return strtok(s, d);
+    static char* input = NULL;
+    if (s != NULL) input = s;
+    if (input == NULL) return NULL;
+    char* result = new char[strlen(input) + 1];
+    int i = 0;
+    bool lead = false;
+    for (; input[i] != '\0'; i++) {
+        if (!lead && ((IS_PC98_ARCH && shiftjis_lead_byte(input[i])) || (isDBCSCP() && isKanji1(input[i])))) {
+            result[i] = input[i];
+            lead = true;
+        } else if (input[i] != d[0] || lead) {
+            result[i] = input[i];
+            lead = false;
+        } else {
+            result[i] = '\0';
+            input = input + i + 1;
+            return result;
+        }
+    }
+    result[i] = '\0';
+    input = NULL;
+    return result;
+}
+
+bool check_last_split_char(const char *name, size_t len, char split)
+{
+	bool tail = false;
+	if((IS_PC98_ARCH || isDBCSCP()) && split == '\\') {
+		bool lead = false;
+		for(size_t pos = 0 ; pos < len ; pos++) {
+			if(lead) lead = false;
+        	else if ((IS_PC98_ARCH && shiftjis_lead_byte(name[pos])) || (isDBCSCP() && isKanji1(name[pos]))) lead = true;
+			else if(pos == len - 1 && name[pos] == split) tail = true;
+		}
+	} else if(len > 0) {
+		if(name[len - 1] == split) tail = true;
+	}
+	return tail;
+}
+
+/* 
+	Ripped some source from freedos for this one.
+
+*/
+
+
+/*
+ * replaces all instances of character o with character c
+ */
+
+void strreplace_dbcs(char * str,char o,char n) {
+    bool lead = false;
+	while (*str) {
+        if (lead) lead = false;
+        else if ((IS_PC98_ARCH && shiftjis_lead_byte(*str)) || (isDBCSCP() && isKanji1(*str))) lead = true;
+		else if (*str==o) *str=n;
+		str++;
+	}
 }
 
 void strreplace(char * str,char o,char n) {
@@ -385,13 +477,44 @@ int utf16le_decode(const char **ptr,const char *fence) {
     return (int)ret;
 }
 
+#if C_DEBUG
+#include <curses.h>
+#endif
+#if defined(WIN32)
+void DOSBox_ConsolePauseWait();
+#endif
+bool sdl_wait_on_error();
 
-
-void E_Exit(const char *format, ...) {
-    static char message[1024];
-    va_list args;
-    va_start(args, format);
-    vsnprintf(message, sizeof(message), format, args);
-    va_end(args);
-    throw static_cast<const char *>(message);
+/* Modified for nBOX-X on 2026-12-23. */
+static char buf[1024];           //greater scope as else it doesn't always gets thrown right (linux/gcc2.95)
+void E_Exit(const char * format,...) {
+#if C_DEBUG && C_HEAVY_DEBUG
+ 	DEBUG_HeavyWriteLogInstruction();
+#endif
+	va_list msg;
+	va_start(msg,format);
+	vsnprintf(buf,sizeof(buf),format,msg);
+	va_end(msg);
+	buf[sizeof(buf) - 1] = '\0';
+#ifdef __TINSPIRE__
+	throw (const char*)buf;
+#else
+	strcat(buf,"\n");
+	LOG_MSG("E_Exit: %s\n",buf);
+#if defined(WIN32)
+	/* Most Windows users DON'T run DOSBox-X from the command line! */
+	MessageBox(GetHWND(), buf, "E_Exit", MB_OK | MB_ICONEXCLAMATION);
+#endif
+#if C_DEBUG
+	endwin();
+#endif
+	fprintf(stderr, "E_Exit: %s\n", buf);
+	SDL_Quit();
+	if (sdl_wait_on_error()) {
+#if defined(WIN32)
+        DOSBox_ConsolePauseWait();
+#endif
+    }
+	exit(1);
+#endif
 }

@@ -1429,7 +1429,7 @@ void DOS_SetupPrograms(void) {
 		"Center or EE: left click. Pi: right.\n"
 		"Hold EE and slide to drag.\n"
 		"Doc+Menu: settings, disks & keyboard\n"
-		"Doc+H: OSD    Doc+K: special keys\n\n"
+		"Doc+H: OSD    Scratchpad: special keys\n\n"
 		"\033[1;32mRun a game from the nBOX folder\033[0m\n"
 		"  MOUNT C .   Mount this folder once\n"
 		"  C:          Switch to drive C\n"

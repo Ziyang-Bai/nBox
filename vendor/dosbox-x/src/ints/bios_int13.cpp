@@ -1,5 +1,3 @@
-/* Modified for nBOX-X on 2026-12-18. */
-
 /*
  *  Copyright (C) 2026  The DOSBox-X Team
  *
@@ -23,14 +21,20 @@
 
 #include "dosbox.h"
 
+/* Modified for nBOX-X on 2026-12-23. */
 #include "bios.h"
 #include "bios_disk.h"
 #include "callback.h"
 #include "cpu.h"
+#include "dos/drives.h"
+#include "ide.h"
 #include "int13.h"
 #include "mem.h"
 #include "regs.h"
 
+extern bool int13_disk_change_detect_enable;
+extern bool int13_extensions_enable;
+extern bool int13_enable_48bitLBA;
 extern PhysPt floppyparm0;
 
 static Bitu call_int13 = 0;
@@ -113,10 +117,23 @@ static bool ReadDiskAddressPacket(uint16_t segment, uint16_t offset, DiskAddress
         return false;
     }
 
-    return packet.sector_count != 0 && packet.sector_count - 1u <= UINT32_MAX - packet.sector;
+    return true;
 }
 
+void IDE_ResetDiskByBIOS(unsigned char disk);
+void IDE_EmuINT13DiskReadByBIOS(unsigned char disk,unsigned int cyl,unsigned int head,unsigned sect);
+bool IDE_GetPhysGeometry(unsigned char disk,uint32_t &heads,uint32_t &cyl,uint32_t &sect,uint32_t &size, uint64_t &LBA);
+void IDE_EmuINT13DiskReadByBIOS_LBA(unsigned char disk,uint64_t lba);
+
 void diskio_delay(Bits value/*bytes*/, int type = -1);
+
+/* For El Torito "No emulation" INT 13 services */
+unsigned char INT13_ElTorito_NoEmuDriveNumber = 0;
+CDROM_Interface * INT13_ElTorito_cdrom = NULL;
+signed char INT13_ElTorito_IDEInterface = -1; /* (controller * 2) + (is_slave?1:0) */
+char INT13_ElTorito_NoEmuCDROMDrive = 0;
+
+bool GetMSCDEXDrive(unsigned char drive_letter, CDROM_Interface **_cdrom);
 
 /* Bytes/sector for a floppy transfer as a real BIOS would use it: taken from the disk
  * base table pointed to by INT 1Eh (offset +3, sector-size code 0=128,1=256,2=512,3=1024,...)
@@ -130,7 +147,9 @@ static uint32_t floppyDPT_sector_size(void) {
     return 512;
 }
 
-constexpr auto int13_sector_size = 512u;
+constexpr auto int13_max_sector_size = 128u << 6u;
+constexpr auto int13_edd_sector_size = 512u;
+constexpr auto int13_cdrom_sector_size = 2048u;
 
 static void INT13_SetTransferredSectorCount(uint16_t dap_segment,
                                              uint16_t dap_offset,
@@ -140,18 +159,75 @@ static void INT13_SetTransferredSectorCount(uint16_t dap_segment,
     real_writew(dap_segment, dap_offset + 2, sector_count);
 }
 
-static Bitu INT13_ExtendedReadSectors(uint8_t drivenum, bool verify)
+static Bitu INT13_ReadElToritoSectors(const DiskAddressPacket &packet,
+                                      uint16_t dap_segment,
+                                      uint16_t dap_offset)
 {
-    const auto dap_segment = SegValue(ds);
-    const auto dap_offset = reg_si;
-    DiskAddressPacket packet = {};
-    if (!ReadDiskAddressPacket(dap_segment, dap_offset, packet)) {
+    if (!INT13_ElTorito_cdrom) {
         last_status = Int13Status::BadCommand;
         reg_ah = 0x01;
         CALLBACK_SCF(true);
         return CBRET_NONE;
     }
 
+    auto *const cdrom = INT13_ElTorito_cdrom;
+    std::array<uint8_t, int13_cdrom_sector_size> sector_buffer = {};
+    auto buffer_offset = packet.buffer_offset;
+
+    for (uint32_t sector_index = 0; sector_index < packet.sector_count; ++sector_index) {
+        diskio_delay(int13_edd_sector_size);
+        if (killRead || !cdrom->ReadSectorsHost(sector_buffer.data(),
+                                                false,
+                                                packet.sector + sector_index,
+                                                1)) {
+            INT13_SetTransferredSectorCount(dap_segment,
+                                            dap_offset,
+                                            static_cast<uint16_t>(sector_index));
+            killRead = false;
+            last_status = Int13Status::SectorNotFound;
+            LOG(LOG_BIOS,LOG_DEBUG)("INT 13h: El Torito read failed at LBA %u", packet.sector + sector_index);
+            reg_ah = static_cast<uint8_t>(last_status);
+            CALLBACK_SCF(true);
+            cdrom->Release();
+            return CBRET_NONE;
+        }
+
+        for (const auto byte : sector_buffer)
+            real_writeb(packet.buffer_segment, buffer_offset++, byte);
+    }
+
+    last_status = Int13Status::NoError;
+    reg_ah = 0x00;
+    CALLBACK_SCF(false);
+    return CBRET_NONE;
+}
+
+static Bitu INT13_ExtendedReadSectors(uint8_t drivenum, bool any_images)
+{
+    const auto dap_segment = SegValue(ds);
+    const auto dap_offset = reg_si;
+    DiskAddressPacket packet = {};
+    if (!ReadDiskAddressPacket(dap_segment, dap_offset, packet) ||
+        packet.sector_count == 0) {
+        last_status = Int13Status::BadCommand;
+        reg_ah = 0x01;
+        CALLBACK_SCF(true);
+        return CBRET_NONE;
+    }
+
+    if (INT13_ElTorito_NoEmuDriveNumber != 0 &&
+        INT13_ElTorito_NoEmuDriveNumber == reg_dl)
+        return INT13_ReadElToritoSectors(packet, dap_segment, dap_offset);
+
+    if (!any_images) {
+        // Inherit the Earth cdrom uses this as a disk test.
+        if ((reg_dl & 0x80) && reg_dh == 0 && (reg_cl & 0x3f) == 1) {
+            last_status = Int13Status::NoError;
+            reg_ah = 0;
+            CALLBACK_SCF(false);
+            return CBRET_NONE;
+        }
+    }
 
     if (driveInactive(drivenum)) {
         reg_ah = 0xff;
@@ -160,8 +236,8 @@ static Bitu INT13_ExtendedReadSectors(uint8_t drivenum, bool verify)
     }
 
     auto *const disk = imageDiskList[drivenum];
-    std::array<uint8_t, int13_sector_size> sector_buffer;
-    if (disk->getSectSize() != sector_buffer.size()) {
+    std::array<uint8_t, int13_max_sector_size> sector_buffer = {};
+    if (disk->getSectSize() > sector_buffer.size()) {
         LOG(LOG_BIOS,LOG_WARN)("INT 13h: Extended read failed because drive 0x%02x has %u-byte sectors",
                                reg_dl,
                                disk->getSectSize());
@@ -173,16 +249,25 @@ static Bitu INT13_ExtendedReadSectors(uint8_t drivenum, bool verify)
 
     auto buffer_offset = packet.buffer_offset;
     for (uint32_t sector_index = 0; sector_index < packet.sector_count; ++sector_index) {
+        sector_buffer.fill(0);
         last_status = disk->Read_AbsoluteSector(packet.sector + sector_index,
                                                 sector_buffer.data());
 
-        diskio_delay(int13_sector_size, drivenum < 2 ? 0 : -1);
+        if (drivenum < 2) diskio_delay(int13_edd_sector_size, 0); // Floppy
+        else              diskio_delay(int13_edd_sector_size);
+
+        IDE_EmuINT13DiskReadByBIOS_LBA(reg_dl, packet.sector + sector_index);
 
         const auto data_transferred = last_status == Int13Status::NoError ||
                                       last_status == Int13Status::DataError;
-        if (!verify && !killRead && data_transferred) {
-            for (const auto byte : sector_buffer)
-                real_writeb(packet.buffer_segment, buffer_offset++, byte);
+        if (!killRead && data_transferred) {
+#ifdef NBOX_X
+            DiskActivity(false);
+#endif
+            for (auto byte = sector_buffer.cbegin();
+                 byte != sector_buffer.cbegin() + int13_edd_sector_size;
+                 ++byte)
+                real_writeb(packet.buffer_segment, buffer_offset++, *byte);
         }
 
         if (last_status != Int13Status::NoError || killRead) {
@@ -209,13 +294,35 @@ static Bitu INT13_ExtendedReadSectors(uint8_t drivenum, bool verify)
     return CBRET_NONE;
 }
 
-static Bitu INT13_ReadSectors(uint8_t drivenum, bool verify)
+static Bitu INT13_ReadSectors(uint8_t drivenum)
 {
     if (reg_al == 0) {
         last_status = Int13Status::BadCommand;
         reg_ah = 0x01;
         CALLBACK_SCF(true);
         return CBRET_NONE;
+    }
+
+    if (drivenum >= MAX_DISK_IMAGES || imageDiskList[drivenum] == NULL) {
+        if (drivenum >= DOS_DRIVES || !Drives[drivenum] || Drives[drivenum]->isRemovable()) {
+            last_status = Int13Status::BadCommand;
+            reg_ah = 0x01;
+            CALLBACK_SCF(true);
+            return CBRET_NONE;
+        }
+
+        // Inherit the Earth cdrom and Amberstar use this as a disk test.
+        if ((reg_dl & 0x80) && reg_dh == 0 && (reg_cl & 0x3f) == 1) {
+            if (reg_ch == 0) {
+                // Write MBR data for the Amberstar installer.
+                real_writeb(SegValue(es), reg_bx + 0x1be, 0x80);
+                real_writeb(SegValue(es), reg_bx + 0x1c2, 0x06);
+            }
+            last_status = Int13Status::NoError;
+            reg_ah = 0;
+            CALLBACK_SCF(false);
+            return CBRET_NONE;
+        }
     }
 
     if (driveInactive(drivenum)) {
@@ -225,8 +332,8 @@ static Bitu INT13_ReadSectors(uint8_t drivenum, bool verify)
     }
 
     auto *const disk = imageDiskList[drivenum];
-    std::array<uint8_t, int13_sector_size> sector_buffer;
-    if (disk->getSectSize() != sector_buffer.size()) {
+    std::array<uint8_t, int13_max_sector_size> sector_buffer = {};
+    if (disk->getSectSize() > sector_buffer.size()) {
         LOG(LOG_BIOS,LOG_WARN)("INT 13h: Read failed because drive 0x%02x has %u-byte sectors",
                                reg_dl,
                                disk->getSectSize());
@@ -252,16 +359,14 @@ static Bitu INT13_ReadSectors(uint8_t drivenum, bool verify)
                                         : static_cast<uint32_t>(reg_ch);
     const auto first_sector = is_hard_drive ? static_cast<uint32_t>(reg_cl & 0x3f)
                                             : static_cast<uint32_t>(reg_cl);
-    if (!is_hard_drive && floppyDPT_sector_size() != int13_sector_size) {
-        last_status = Int13Status::SectorNotFound;
-        reg_ah = static_cast<uint8_t>(last_status);
-        CALLBACK_SCF(true);
-        return CBRET_NONE;
-    }
+    const auto transfer_size = is_hard_drive ? 512u : floppyDPT_sector_size();
     const auto buffer_segment = SegValue(es);
     auto buffer_offset = reg_bx;
 
     for (Bitu sector_index = 0; sector_index < reg_al; ++sector_index) {
+        // A DPT sector may be smaller or larger than the mounted image sector.
+        // Zeroing first ensures that larger guest transfers are padded.
+        sector_buffer.fill(0);
         last_status = disk->Read_Sector(
             static_cast<uint32_t>(reg_dh),
             cylinder,
@@ -269,14 +374,26 @@ static Bitu INT13_ReadSectors(uint8_t drivenum, bool verify)
             sector_buffer.data()
         );
 
-        if (drivenum < 2) diskio_delay(512, 0); // Floppy
+        if (disk->class_id == imageDisk::ID_EL_TORITO_FLOPPY) diskio_delay(512);
+        else if (drivenum < 2) diskio_delay(512, 0); // Floppy
         else diskio_delay(512);
 
+        /* IDE emulation: simulate the state change after a real BIOS INT 13h read. */
+        IDE_EmuINT13DiskReadByBIOS(
+            reg_dl,
+            cylinder,
+            static_cast<uint32_t>(reg_dh),
+            first_sector + sector_index
+        );
+
         /* Real controllers transfer data for CRC-error sectors. */
-        if (!verify && !killRead && (last_status == Int13Status::NoError ||
-                                     last_status == Int13Status::DataError)) {
-            for (const auto byte : sector_buffer)
-                real_writeb(buffer_segment, buffer_offset++, byte);
+        if (!killRead && (last_status == Int13Status::NoError ||
+                          last_status == Int13Status::DataError)) {
+#ifdef NBOX_X
+            DiskActivity(false);
+#endif
+            for (uint32_t byte_index = 0; byte_index < transfer_size; ++byte_index)
+                real_writeb(buffer_segment, buffer_offset++, sector_buffer[byte_index]);
         }
 
         if (last_status != Int13Status::NoError || killRead) {
@@ -302,7 +419,7 @@ static Bitu INT13_ReadSectors(uint8_t drivenum, bool verify)
 
 static Bitu INT13_DiskHandler(void) {
     uint16_t segat, bufptr;
-    uint8_t sectbuf[int13_sector_size];
+    uint8_t sectbuf[2048/*CD-ROM support*/];
     uint8_t  drivenum;
     Bitu  i,t;
     uint32_t rd_cyl = 0, rd_sect = 0, secsz = 512;
@@ -319,6 +436,15 @@ static Bitu INT13_DiskHandler(void) {
 
     // unconditionally enable the interrupt flag
     CALLBACK_SIF(true);
+
+    /* map out functions 0x40-0x48 if not emulating INT 13h extensions */
+    if (!int13_extensions_enable && reg_ah >= 0x40 && reg_ah <= 0x48) {
+        LOG(LOG_BIOS,LOG_WARN)("INT 13h: Guest requested disabled extensions (AH=0x%02x); set 'int 13 extensions=1' to enable them",
+                               reg_ah);
+        reg_ah=0xff;
+        CALLBACK_SCF(true);
+        return CBRET_NONE;
+    }
 
     // NOTE: the 0xff error code returned in some cases is questionable; 0x01 seems more correct
     switch(reg_ah) {
@@ -341,6 +467,7 @@ static Bitu INT13_DiskHandler(void) {
                 return CBRET_NONE;
             }
             if (machine!=MCH_PCJR && reg_dl<0x80) reg_ip++;
+            if (reg_dl >= 0x80) IDE_ResetDiskByBIOS(reg_dl);
             last_status = Int13Status::NoError;
             CALLBACK_SCF(false);
         }
@@ -355,9 +482,8 @@ static Bitu INT13_DiskHandler(void) {
             CALLBACK_SCF(false);
         }
         break;
-    case 0x02: /* Read sectors */
-    case 0x04: /* Verify sectors */
-        return INT13_ReadSectors(drivenum, reg_ah == 0x04);
+    case 0x2: /* Read sectors */
+        return INT13_ReadSectors(drivenum);
     case 0x3: /* Write sectors */
         
         if(driveInactive(drivenum) || !imageDiskList[drivenum]) {
@@ -366,7 +492,11 @@ static Bitu INT13_DiskHandler(void) {
             return CBRET_NONE;
         }
 
-        if (reg_al == 0 || imageDiskList[drivenum]->sector_size != sizeof(sectbuf)) {
+        /* INT 13h is limited to 512 bytes/sector (as far as I know).
+         * The sector buffer in this function is limited to 512 bytes/sector,
+         * so this is also a protection against overrunning the stack if you
+         * mount a PC-98 disk image (1024 bytes/sector) and try to read it with INT 13h. */
+        if (imageDiskList[drivenum]->sector_size > sizeof(sectbuf)) {
             LOG(LOG_BIOS,LOG_WARN)("INT 13h: Write failed because drive 0x%02x has %u-byte sectors",
                                    reg_dl,
                                    imageDiskList[drivenum]->sector_size);
@@ -384,11 +514,11 @@ static Bitu INT13_DiskHandler(void) {
         bufptr = reg_bx;
         /* Floppies transfer the bytes/sector given by the INT 1Eh disk base table; hard disks use the image sector size. */
         secsz = (reg_dl & 0x80) ? imageDiskList[drivenum]->getSectSize() : floppyDPT_sector_size();
-        if (secsz != imageDiskList[drivenum]->getSectSize()) {
-            last_status = Int13Status::SectorNotFound;
-            reg_ah = (uint8_t)last_status;
-            CALLBACK_SCF(true);
-            return CBRET_NONE;
+        if (secsz > sizeof(sectbuf)) {
+            LOG(LOG_BIOS,LOG_WARN)("INT 13h: DPT bytes/sector %u exceeds buffer, clamping to %u",
+                                   static_cast<unsigned int>(secsz),
+                                   static_cast<unsigned int>(sizeof(sectbuf)));
+            secsz = sizeof(sectbuf);
         }
         for(i=0;i<reg_al;i++) {
             for(t=0;t<secsz;t++) {
@@ -407,9 +537,79 @@ static Bitu INT13_DiskHandler(void) {
                 CALLBACK_SCF(true);
                 return CBRET_NONE;
             }
+#ifdef NBOX_X
+            DiskActivity(true);
+#endif
         }
         reg_ah = 0x00;
         CALLBACK_SCF(false);
+        break;
+    case 0x04: /* Verify sectors */
+        if (reg_al==0) {
+            reg_ah = 0x01;
+            CALLBACK_SCF(true);
+            return CBRET_NONE;
+        }
+        if(driveInactive(drivenum)) {
+            reg_ah = (uint8_t)last_status;
+            return CBRET_NONE;
+        }
+
+        /* TODO: Finish coding this section */
+        /*
+        segat = SegValue(es);
+        bufptr = reg_bx;
+        for(i=0;i<reg_al;i++) {
+            last_status = imageDiskList[drivenum]->Read_Sector((uint32_t)reg_dh, rd_cyl, rd_sect+i, sectbuf);
+            if(last_status != 0x00) {
+                LOG(LOG_BIOS,LOG_DEBUG)("INT 13h: Verify failed on drive 0x%02x", reg_dl);
+                CALLBACK_SCF(true);
+                return CBRET_NONE;
+            }
+            for(t=0;t<512;t++) {
+                real_writeb(segat,bufptr,sectbuf[t]);
+                bufptr++;
+            }
+        }*/
+        reg_ah = 0x00;
+        //Qbix: The following codes don't match my specs. al should be number of sector verified
+        //reg_al = 0x10; /* CRC verify failed */
+        //reg_al = 0x00; /* CRC verify succeeded */
+        CALLBACK_SCF(false);
+          
+        break;
+    case 0x05: /* Format track */
+        /* ignore it. I just fucking want FORMAT.COM to write the FAT structure for God's sake */
+        LOG(LOG_BIOS,LOG_WARN)("INT 13h: Format track is ignored");
+        if (driveInactive(drivenum)) {
+            reg_ah = 0xff;
+            CALLBACK_SCF(true);
+            return CBRET_NONE;
+        }
+        CALLBACK_SCF(false);
+        reg_ah = 0x00;
+        break;
+    case 0x06: /* Format track set bad sector flags */
+        /* ignore it. I just fucking want FORMAT.COM to write the FAT structure for God's sake */
+        LOG(LOG_BIOS,LOG_WARN)("INT 13h: Format track bad-sector flags are ignored (AH=06h)");
+        if (driveInactive(drivenum)) {
+            reg_ah = 0xff;
+            CALLBACK_SCF(true);
+            return CBRET_NONE;
+        }
+        CALLBACK_SCF(false);
+        reg_ah = 0x00;
+        break;
+    case 0x07: /* Format track set bad sector flags */
+        /* ignore it. I just fucking want FORMAT.COM to write the FAT structure for God's sake */
+        LOG(LOG_BIOS,LOG_WARN)("INT 13h: Format track bad-sector flags are ignored (AH=07h)");
+        if (driveInactive(drivenum)) {
+            reg_ah = 0xff;
+            CALLBACK_SCF(true);
+            return CBRET_NONE;
+        }
+        CALLBACK_SCF(false);
+        reg_ah = 0x00;
         break;
     case 0x08: /* Get drive parameters */
         if(driveInactive(drivenum)) {
@@ -499,20 +699,46 @@ static Bitu INT13_DiskHandler(void) {
     case 0x15: /* Get disk type */
         /* Korean Powerdolls uses this to detect harddrives */
         LOG(LOG_BIOS,LOG_DEBUG)("INT 13h: Get disk type requested for drive 0x%02x", reg_dl);
-        if (driveInactive(drivenum)) {
-            last_status = Int13Status::DriveParamFailed;
-            reg_ah = (uint8_t)last_status;
-            return CBRET_NONE;
+        if (any_images) {
+            if(driveInactive(drivenum)) {
+                last_status = Int13Status::DriveParamFailed;
+                reg_ah = (uint8_t)last_status;
+                CALLBACK_SCF(true);
+                return CBRET_NONE;
+            }
+            imageDiskList[drivenum]->Get_Geometry(&tmpheads, &tmpcyl, &tmpsect, &tmpsize);
+            uint64_t largesize = tmpheads*tmpcyl*tmpsect*tmpsize;
+            largesize/=512;
+            uint32_t ts = static_cast<uint32_t>(largesize);
+            reg_ah = (drivenum < 2)?(int13_disk_change_detect_enable?2:1):3; //With 2 for floppy MSDOS starts calling int 13 ah 16
+            if(reg_ah == 3) {
+                reg_cx = static_cast<uint16_t>(ts >>16);
+                reg_dx = static_cast<uint16_t>(ts & 0xffff);
+            }
+            CALLBACK_SCF(false);
+        } else {
+            if (drivenum <DOS_DRIVES && (Drives[drivenum] || drivenum <2)) {
+                if (drivenum <2) {
+                    //TODO use actual size (using 1.44 for now).
+                    reg_ah = (int13_disk_change_detect_enable?2:1); // type
+//                  reg_cx = 0;
+//                  reg_dx = 2880; //Only set size for harddrives.
+                } else {
+                    //TODO use actual size (using 105 mb for now).
+                    reg_ah = 0x3; // type
+                    reg_cx = 3;
+                    reg_dx = 0x4800;
+                }
+                CALLBACK_SCF(false);
+            } else { 
+                LOG(LOG_BIOS,LOG_DEBUG)("INT 13h: Get disk type requested for unavailable drive 0x%02x", reg_dl);
+                reg_ah=0xff;
+                CALLBACK_SCF(true);
+            }
         }
-        reg_ah = (drivenum < 2) ? 2 : 3;
-        if (reg_ah == 3) {
-            LBA = imageDiskList[drivenum]->getLBA();
-            reg_cx = static_cast<uint16_t>(LBA >> 16);
-            reg_dx = static_cast<uint16_t>(LBA);
-        }
-        CALLBACK_SCF(false);
         break;
     case 0x16: /* Detect disk change (apparently added to XT BIOSes in 1986 according to RBIL) */
+	if (int13_disk_change_detect_enable) {
 		LOG(LOG_BIOS,LOG_DEBUG)("INT 13h: Detect disk change requested for drive 0x%02x", reg_dl);
 		if(driveInactive(drivenum)) {
 			last_status = Int13Status::Timeout;
@@ -537,6 +763,11 @@ static Bitu INT13_DiskHandler(void) {
 			reg_ah = (uint8_t)last_status;
 			CALLBACK_SCF(true);
 		}
+	}
+	else {
+		reg_ah=0xff; // not supported
+		CALLBACK_SCF(true);
+	}
 	break;
     case 0x17: /* Set disk type for format */
         /* Pirates! needs this to load */
@@ -556,9 +787,8 @@ static Bitu INT13_DiskHandler(void) {
         LOG(LOG_BIOS,LOG_DEBUG)("INT 13h: Extensions are unavailable for drive 0x%02x (BX=0x%04x)", reg_dl, reg_bx);
         CALLBACK_SCF(true);
         break;
-    case 0x42: /* Extended read */
-    case 0x44: /* Extended verify */
-        return INT13_ExtendedReadSectors(drivenum, reg_ah == 0x44);
+    case 0x42: /* Extended Read Sectors From Drive */
+        return INT13_ExtendedReadSectors(drivenum, any_images);
     case 0x43: { /* Extended Write Sectors to Drive */
         if(driveInactive(drivenum)) {
             reg_ah = 0xff;
@@ -568,7 +798,7 @@ static Bitu INT13_DiskHandler(void) {
 
         DiskAddressPacket packet = {};
         if (!ReadDiskAddressPacket(SegValue(ds), reg_si, packet) ||
-            imageDiskList[drivenum]->getSectSize() != sizeof(sectbuf)) {
+            packet.sector_count == 0) {
             reg_ah = 0x01;
             CALLBACK_SCF(true);
             return CBRET_NONE;
@@ -576,7 +806,7 @@ static Bitu INT13_DiskHandler(void) {
 
         bufptr = packet.buffer_offset;
         for(i=0;i<packet.sector_count;i++) {
-            for(t=0;t<sizeof(sectbuf);t++) {
+            for(t=0;t<imageDiskList[drivenum]->getSectSize();t++) {
                 sectbuf[t] = real_readb(packet.buffer_segment,bufptr);
                 bufptr++;
             }
@@ -588,16 +818,28 @@ static Bitu INT13_DiskHandler(void) {
 
             last_status = imageDiskList[drivenum]->Write_AbsoluteSector(packet.sector+i, &sectbuf[0]);
             if(last_status != Int13Status::NoError) {
-                INT13_SetTransferredSectorCount(SegValue(ds), reg_si, (uint16_t)i);
                 reg_ah = (uint8_t)last_status;
                 CALLBACK_SCF(true);
                 return CBRET_NONE;
             }
+#ifdef NBOX_X
+            DiskActivity(true);
+#endif
         }
         reg_ah = 0x00;
         CALLBACK_SCF(false);
         break;
     }
+    case 0x44: /* Extended Verify Sectors [http://www.ctyme.com/intr/rb-0711.htm] */
+        if(driveInactive(drivenum)) {
+            reg_ah = 0xff;
+            CALLBACK_SCF(true);
+            return CBRET_NONE;
+        }
+        /* Just signal success, we don't actually verify anything */
+        reg_ah = 0x00;
+        CALLBACK_SCF(false);
+        break;
     case 0x48: { /* get drive parameters */
         uint16_t bufsz;
 
@@ -615,19 +857,21 @@ static Bitu INT13_DiskHandler(void) {
             CALLBACK_SCF(true);
             return CBRET_NONE;
         }
-        if (bufsz >= 0x1E) bufsz = 0x1E;
+        if (bufsz > 0x1E) bufsz = 0x1E;
         else bufsz = 0x1A;
 
         tmpheads = tmpcyl = tmpsect = tmpsize = 0;
-        imageDiskList[drivenum]->Get_Geometry(&tmpheads, &tmpcyl, &tmpsect, &tmpsize);
-        LBA = imageDiskList[drivenum]->getLBA();
+        if(!IDE_GetPhysGeometry(drivenum, tmpheads, tmpcyl, tmpsect, tmpsize, LBA)) {
+            imageDiskList[drivenum]->Get_Geometry(&tmpheads, &tmpcyl, &tmpsect, &tmpsize);
+            LBA = imageDiskList[drivenum]->getLBA();
+        }
         real_writew(segat,bufptr+0x00,bufsz);
         real_writew(segat,bufptr+0x02,0x0003);  /* C/H/S valid, DMA boundary errors handled */
         real_writed(segat,bufptr+0x04,tmpcyl);
         real_writed(segat,bufptr+0x08,tmpheads);
         real_writed(segat,bufptr+0x0C,tmpsect);
-        real_writed(segat,bufptr+0x10, (uint32_t)LBA);
-        real_writed(segat,bufptr+0x14, (uint32_t)(LBA >> 32));
+        real_writed(segat,bufptr+0x10, int13_enable_48bitLBA?(uint32_t)(LBA & 0xFFFFFFFF): (uint32_t)(LBA > 0x0FFFFFFF?0x0FFFFFFF:LBA)); /* LBA lower 32bit */
+        real_writed(segat,bufptr+0x14, int13_enable_48bitLBA?(uint32_t)(LBA >> 32):0); /* LBA upper 32bit */
         real_writew(segat,bufptr+0x18,512);
         if (bufsz >= 0x1E)
             real_writed(segat,bufptr+0x1A,0xFFFFFFFF); /* no EDD information available */
@@ -635,10 +879,48 @@ static Bitu INT13_DiskHandler(void) {
         reg_ah = 0x00;
         CALLBACK_SCF(false);
         } break;
+    case 0x4B: /* Terminate disk emulation or get emulation status */
+        /* NTS: Windows XP CD-ROM boot requires this call to work or else setup cannot find its own files. */
+        if (reg_dl == 0x7F || (INT13_ElTorito_NoEmuDriveNumber != 0 && INT13_ElTorito_NoEmuDriveNumber == reg_dl)) {
+            if (reg_al <= 1) {
+                PhysPt p = (SegValue(ds) << 4) + reg_si;
+                phys_writeb(p + 0x00,0x13);
+                phys_writeb(p + 0x01,(0/*no emulation*/) + ((INT13_ElTorito_IDEInterface >= 0) ? 0x40 : 0));
+                phys_writeb(p + 0x02,INT13_ElTorito_NoEmuDriveNumber);
+                if (INT13_ElTorito_IDEInterface >= 0) {
+                        phys_writeb(p + 0x03,(unsigned char)(INT13_ElTorito_IDEInterface >> 1)); /* which IDE controller */
+                        phys_writew(p + 0x08,INT13_ElTorito_IDEInterface & 1);/* bit 0: IDE master/slave */
+                }
+                else {
+                        phys_writeb(p + 0x03,0);
+                        phys_writew(p + 0x08,0);
+                }
+                phys_writed(p + 0x04,0);
+                phys_writew(p + 0x0A,0);
+                phys_writew(p + 0x0C,0);
+                phys_writew(p + 0x0E,0);
+                phys_writeb(p + 0x10,0);
+                phys_writeb(p + 0x11,0);
+                phys_writeb(p + 0x12,0);
+                reg_ah = 0x00;
+                CALLBACK_SCF(false);
+                break;
+            }
+            else {
+                reg_ah=0xff;
+                CALLBACK_SCF(true);
+                return CBRET_NONE;
+            }
+        }
+        else {
+            reg_ah=0xff;
+            CALLBACK_SCF(true);
+            return CBRET_NONE;
+        }
+        break;
     default:
         LOG(LOG_BIOS,LOG_WARN)("INT 13h: Unsupported function AH=0x%02x requested for drive 0x%02x", reg_ah, reg_dl);
-        last_status = Int13Status::BadCommand;
-        reg_ah = (uint8_t)last_status;
+        reg_ah=0xff;
         CALLBACK_SCF(true);
     }
     return CBRET_NONE;

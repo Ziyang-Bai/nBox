@@ -1,5 +1,3 @@
-/* Modified for nBOX-X on 2026-12-18. */
-
 /*
  *  Copyright (C) 2002-2021  The DOSBox Team
  *
@@ -35,7 +33,10 @@
 #include <strings.h>
 #endif
 
-
+char *strchr_dbcs(char *str, char ch);
+char *strrchr_dbcs(char *str, char ch);
+char *strtok_dbcs(char *s, const char *d);
+void strreplace_dbcs(char * str,char o,char n);
 void strreplace(char * str,char o,char n);
 char *ltrim(char *str);
 char *rtrim(char *str);

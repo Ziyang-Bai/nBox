@@ -1,5 +1,3 @@
-/* Modified for nBOX-X on 2026-12-18. */
-
 /*
  *  Copyright (C) 2002-2021  The DOSBox Team
  *
@@ -69,8 +67,42 @@ class DmaChannel {
 		bool request;
 		DMA_CallBack callback;
 
+		// additional PC-98 proprietary feature:
+		//  auto "bank" increment on DMA wraparound.
+		//
+		//  I/O port 29h:
+		//    bits [7:4] = 0
+		//    bits [3:2] = increment mode   0=64KB wraparound (no incr)  1=1MB boundary wrap   2=invalid   3=16MB boundary wrap
+		//    bits [1:0] = which DMA channel to set
+		//
+		//  This value is set by:
+		//    0 = 0x00
+		//    1 = 0x0F
+		//    2 = 0xF0 (probably why it's invalid)
+		//    3 = 0xFF
+		//
+		// TODO: Does this setting stick or does it reset after normal legacy programming?
+		// TODO: When the bank auto increments does it increment the actual register or just
+		//       an internal copy?
+		uint8_t page_bank_increment_wraparound = 0u;
+
 		// user data for emulation
 		uint64_t userData = 0;
+
+		void page_bank_increment(void) { // to be called on DMA wraparound
+			if (page_bank_increment_wraparound != 0u) {
+				// FIXME: Improve this.
+				// Currently this code assumes that the auto increment in PC-98 modifies the
+				// register value (and therefore visible to the guest). Change this code if
+				// that model is wrong.
+				const uint8_t add =
+					increment ? 0x01u : 0xFFu;
+				const uint8_t nv =
+					( pagenum        & (~page_bank_increment_wraparound)) +
+					((pagenum + add) & ( page_bank_increment_wraparound));
+				SetPage(nv);
+			}
+		}
 
 		DmaChannel(uint8_t num, bool dma16);
 		void DoCallBack(DMAEvent event) {
@@ -113,6 +145,9 @@ class DmaChannel {
 		}
 		Bitu Read(Bitu want, uint8_t * buffer);
 		Bitu Write(Bitu want, uint8_t * buffer);
+
+		void SaveState( std::ostream& stream );
+		void LoadState( std::istream& stream );
 };
 
 class DmaController {
@@ -121,8 +156,8 @@ class DmaController {
 		bool flipflop;
 		DmaChannel* DmaChannels[4] = {};
 	public:
-		IO_ReadHandleObject DMA_ReadHandler[0x11];
-		IO_WriteHandleObject DMA_WriteHandler[0x11];
+		IO_ReadHandleObject DMA_ReadHandler[0x15];
+		IO_WriteHandleObject DMA_WriteHandler[0x15];
 		DmaController(uint8_t num) {
 			flipflop = false;
 			ctrlnum = num;		/* first or second DMA controller */
@@ -141,6 +176,9 @@ class DmaController {
 		}
 		void WriteControllerReg(Bitu reg,Bitu val,Bitu len);
 		Bitu ReadControllerReg(Bitu reg,Bitu len);
+
+		void SaveState( std::ostream& stream );
+		void LoadState( std::istream& stream );
 };
 
 DmaChannel * GetDMAChannel(uint8_t chan);

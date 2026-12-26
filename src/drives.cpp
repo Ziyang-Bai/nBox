@@ -6,9 +6,22 @@
 #include <strings.h>
 #include <stdint.h>
 #include "bios_disk.h"
+#ifdef NBOX_X
+#include "shell.h"
+#include "transfer.h"
+#include <cerrno>
+#include <os.h>
+
+void runMount(const char *);
+void runImgmount(const char *);
+void runImgmake(const char *);
+void MenuUnmountDrive(char);
+bool MSCDEX_HasDrive(char);
+#endif
 namespace {
 
-enum Medium { Folder, Floppy, HardDisk, CD, Other };
+enum Medium { Folder, Floppy, HardDisk, CD, Other, NewImage };
+enum BrowseMode { Mount, Import, Export };
 const char *const names[] = {"Folder", "Floppy", "HDD", "ISO", "System"};
 #ifdef NBOX_X
 const bool &booted = dos_kernel_disabled;
@@ -29,15 +42,23 @@ struct Entry {
 
 static Medium image_type(const char *name)
 {
+#ifdef NBOX_X
+    const char *ext = ImageExtension(name);
+    if (!ext) return Other;
+    if (IsCDImageExtension(ext)) return CD;
+    if (!strcasecmp(ext, ".vhd") || !strcasecmp(ext, ".hdi") || !strcasecmp(ext, ".qcow2")) return HardDisk;
+    if (!strcasecmp(ext, ".d88") || !strcasecmp(ext, ".nfd") || !strcasecmp(ext, ".vfd") ||
+        !strcasecmp(ext, ".td0") || !strcasecmp(ext, ".img") || !strcasecmp(ext, ".ima") ||
+        !strcasecmp(ext, ".dsk")) return Floppy;
+#else
     size_t len = strlen(name);
     if (len >= 4 && !strcasecmp(name + len - 4, ".tns")) len -= 4;
     if (len < 4) return Other;
     const char *ext = name + len - 4;
-#ifndef NBOX_X
     if (!strncasecmp(ext, ".iso", 4)) return CD;
-#endif
     if (!strncasecmp(ext, ".img", 4) || !strncasecmp(ext, ".ima", 4) ||
         !strncasecmp(ext, ".dsk", 4)) return Floppy;
+#endif
     return Other;
 }
 
@@ -85,8 +106,7 @@ static bool confirm(int drive, const std::string &path, Medium type, bool &readO
             PanelKeycap(access, 12, readOnly ? "\x11  Read only   \x10" : "\x11 Read / write \x10", true);
         }
         if (!readOnly) PanelLine(access + 1, "DOS can modify the original files.");
-        PanelFooter(type == CD ? "" : "\x1b\x1a or +/- Change access",
-                    "Enter Mount               Esc Cancel");
+        PanelFooter("Enter Mount");
         int key = PanelKey();
         if (key == P_BACK) return false;
         if (key == P_OK) return true;
@@ -104,30 +124,73 @@ static bool same_image(const std::string &path, const imageDisk *disk)
     return !strcasecmp((start_directory() + name).c_str(), path.c_str());
 }
 
+} // namespace
+
+const char *MountedImageError(const std::string &path)
+{
+    for (int i = 0; i < DOS_DRIVES; i++) {
+        fatDrive *fat = dynamic_cast<fatDrive *>(Drives[i]);
+        if (fat && same_image(path, fat->loadedDisk)) return "Image already mounted. Unmount it first.";
+    }
+    for (imageDisk *disk : imageDiskList)
+        if (same_image(path, disk)) return "Image already mounted in the BIOS.";
+    return nullptr;
+}
+
+namespace {
+
+static bool drive_busy(int drive)
+{
+#ifdef NBOX_X
+    for (Bitu i = 0; i < DOS_FILES; ++i)
+        if (Files[i] && Files[i]->GetDrive() == drive) return true;
+    for (auto *batch = first_shell ? first_shell->bf : nullptr; batch; batch = batch->prev)
+        if (batch->filename.size() >= 2 && toupper(batch->filename[0]) == 'A' + drive) return true;
+    return false;
+#else
+    return DriveManager::InUse(drive);
+#endif
+}
+
 static const char *mount(int drive, const std::string &path, Medium type, bool readOnly)
 {
-    const uint8_t media = drive < 2 ? 0xf0 : 0xf8;
     if (type == Floppy || type == HardDisk) {
-        for (int i = 0; i < DOS_DRIVES; i++) {
-            fatDrive *fat = dynamic_cast<fatDrive *>(Drives[i]);
-            if (fat && same_image(path, fat->loadedDisk)) return "Image already mounted. Unmount it first.";
-        }
-        for (imageDisk *disk : imageDiskList)
-            if (same_image(path, disk)) return "Image already mounted in the BIOS.";
+        if (const char *error = MountedImageError(path)) return error;
     }
+#ifdef NBOX_X
+    if (path.find('"') != std::string::npos) return "Invalid path.";
+    const char letter = 'A' + drive;
+    std::string args(1, booted ? '0' + drive : letter);
+    if (type == Other) {
+        if (booted) runImgmount((args + " -u").c_str());
+        else MenuUnmountDrive(letter);
+        return (booted ? imageDiskList[drive] != nullptr : Drives[drive] != nullptr) ? unmount_error : nullptr;
+    }
+    DOS_Drive *old = booted ? nullptr : Drives[drive];
+    imageDisk *raw = booted ? imageDiskList[drive] : nullptr;
+    const auto *cd = dynamic_cast<isoDrive *>(old);
+    if (old && type == CD && !cd)
+        return "IMGMOUNT can only replace a CD with a CD. Eject this drive first.";
+    if (cd) {
+        if (MSCDEX_HasDrive(letter - 1) && MSCDEX_HasDrive(letter + 1))
+            return "Remove the first or last CD drive first.";
+        if (type != CD && (DOS_GetDefaultDrive() == drive || DOS_PSP(dos.psp()).GetParent() != dos.psp()))
+            return "Exit the program and switch drives before replacing a CD with a fixed disk.";
+    }
+    args += " \"" + path + "\"";
+    if (drive < 2) args += " -t floppy";
+    if (type == CD) args += " -t iso";
+    if (readOnly) args += " -ro";
+    if (old || raw) args += " -replace";
+    if (type == Folder) runMount(args.c_str());
+    else runImgmount(args.c_str());
+    if (booted ? !imageDiskList[drive] || imageDiskList[drive] == raw : !Drives[drive] || Drives[drive] == old)
+        return "Cannot mount drive.";
+    return nullptr;
+#else
+    const uint8_t media = drive < 2 ? 0xf0 : 0xf8;
     if (booted) {
         imageDisk *disk = nullptr;
-#ifdef NBOX_X
-        if (type != Other) {
-            disk = imageDisk::Open(path.c_str(), readOnly);
-            if (!disk) return "Cannot open floppy image.";
-            if (!disk->active || disk->hardDrive) {
-                delete disk;
-                return "Unsupported floppy image size.";
-            }
-        }
-        SetBIOSDisk(drive, disk);
-#else
         if (type != Other) {
             FILE *file = fopen_wrap(path.c_str(), readOnly ? "rb" : "rb+");
             if (!file) return "Cannot open floppy image.";
@@ -146,19 +209,16 @@ static const char *mount(int drive, const std::string &path, Medium type, bool r
         imageDiskList[drive] = disk;
         if (old && old != imageDiskList[1 - drive] && !DriveManager::ImageInUse(old)) delete old;
         updateDPT();
-#endif
         return nullptr;
     }
     if (type == Other) {
         if (DriveManager::UnmountDrive(drive)) return unmount_error;
         return nullptr;
     }
-#ifndef NBOX_X
     if (drive >= 2 && Drives[drive] && Drives[drive]->isRemote() && type != CD &&
         (DOS_GetDefaultDrive() == drive || DOS_PSP(dos.psp()).GetParent() != dos.psp()))
         return "Exit the program and switch drives before replacing a CD with a fixed disk.";
 
-#endif
     std::unique_ptr<DOS_Drive> disk;
     if (type == Folder) {
         if (path.size() + DOS_PATHLENGTH + 2 >= CROSS_LEN) return "Folder path too long for DOSBox.";
@@ -166,10 +226,6 @@ static const char *mount(int drive, const std::string &path, Medium type, bool r
         else disk.reset(new localDrive(path.c_str(), 512, 127, 16383, 4031, media));
         char label[12];
         snprintf(label, sizeof(label), "%c_%s", 'A' + drive, drive < 2 ? "FLOPPY" : "DRIVE");
-#ifdef NBOX_X
-        disk->readonly = readOnly;
-        disk->SetLabel(label, false, true);
-#else
         disk->readOnly = readOnly;
         disk->dirCache.SetLabel(label, false, true);
     } else if (type == CD) {
@@ -178,8 +234,6 @@ static const char *mount(int drive, const std::string &path, Medium type, bool r
         if (error == 1) return "CD drive letters must be consecutive.";
         if (error == 4) return "Too many CD drives.";
         if (error) return "Cannot open image. Select an ISO 9660 data CD.";
-
-#endif
     } else {
         fatDrive *fat = new fatDrive(path.c_str(), 0, 0, 0, 0, readOnly);
         disk.reset(fat);
@@ -191,9 +245,56 @@ static const char *mount(int drive, const std::string &path, Medium type, bool r
     if (DriveManager::MountDrive(drive, disk.get(), media)) return unmount_error;
     disk.release();
     return nullptr;
+#endif
 }
 
-static void browse(int drive)
+#ifdef NBOX_X
+static void create_image(int drive, const std::string &dir)
+{
+    char name[32];
+    struct stat info;
+    std::string path;
+    for (unsigned id = 1; ; ++id) {
+        snprintf(name, sizeof(name), "DISK%u.IMG.tns", id);
+        path = dir + name;
+        if (path.size() >= CROSS_LEN) {
+            PanelMessage("Path too long.");
+            return;
+        }
+        if (stat(path.c_str(), &info) == 0) continue;
+        if (errno == ENOENT) break;
+        PanelMessage("Cannot check the image name.");
+        return;
+    }
+    unsigned mib = 8;
+    for (;;) {
+        PanelPage();
+        PanelDivider(1, "New FAT16 hard disk");
+        PanelLine(3, tail(dir.c_str(), 36));
+        PanelLine(4, path.c_str() + dir.size());
+        PanelLine(6, "Size");
+        char size[20];
+        snprintf(size, sizeof(size), "\x11 %2u MiB \x10", mib);
+        PanelKeycap(6, 15, size, true);
+        snprintf(name, sizeof(name), "Mount as %c: (read / write)", 'A' + drive);
+        PanelLine(8, name);
+        PanelFooter("Enter Create");
+        int key = PanelKey();
+        if (key == P_BACK) return;
+        if (key == P_OK) break;
+        if (key == P_RIGHT || key == P_PLUS) mib = mib == 64 ? 4 : mib * 2;
+        if (key == P_LEFT || key == P_MINUS) mib = mib == 4 ? 64 : mib / 2;
+    }
+    PanelDialog("Creating FAT16 image", "Please wait");
+    std::string args = "\"" + path + "\" -t hd -chs " + std::to_string(mib * 4) + ",16,32 -fat 16";
+    runImgmake(args.c_str());
+    if (stat(path.c_str(), &info) || info.st_size != mib * 1024 * 1024)
+        PanelMessage("Cannot create image. Check free space.");
+    else if (const char *reason = mount(drive, path, HardDisk, false)) PanelMessage(reason);
+}
+#endif
+
+static void browse(int drive, BrowseMode mode = Mount)
 {
     static std::string dir = start_directory();
     char line[38];
@@ -205,7 +306,14 @@ static void browse(int drive)
             return;
         }
         std::vector<Entry> entries;
-        if (!booted) entries.push_back({"[Mount this folder]", Folder});
+        if (!booted) {
+            const char *label = mode == Import ? "[Import this folder]" :
+                                mode == Export ? "[Export here]" : "[Mount this folder]";
+            entries.push_back({label, Folder});
+#ifdef NBOX_X
+            if (mode == Mount && drive >= 2) entries.push_back({"[New FAT16 image]", NewImage});
+#endif
+        }
         if (dir.size() > sizeof(root) - 1) entries.push_back({"..", Folder});
         size_t first = entries.size();
         char name[CROSS_LEN];
@@ -220,6 +328,7 @@ static void browse(int drive)
 
 #endif
             if (!strcmp(name, ".") || !strcmp(name, "..")) continue;
+            if (mode != Mount && !folder) continue;
             Medium type = folder ? Folder : image_type(name);
             if (type != Other && (!booted || type != CD)) entries.push_back({name, type});
         }
@@ -245,7 +354,7 @@ static void browse(int drive)
                 snprintf(line, sizeof(line), "%s%.35s", i < (int)first ? "" : prefix, e.name.c_str());
                 PanelLine(2 + i - top, line, i == pos);
             }
-            PanelFooter("\x1b\x1a Page      \x18\x19 Select", "Enter Open                  Esc Back");
+            PanelFooter("\x1b\x1a Page");
             int key = PanelKey();
             if (key == P_BACK) return;
             if (key != P_OK) {
@@ -257,6 +366,24 @@ static void browse(int drive)
                 dir.erase(dir.rfind('/', dir.size() - 2) + 1);
                 break;
             }
+#ifdef NBOX_X
+            if (e.type == NewImage) {
+                create_image(drive, dir);
+                return;
+            }
+            if (mode != Mount && pos == 0) {
+                const bool importing = mode == Import;
+                snprintf(line, sizeof(line), importing ? "Copy folder into %c:\\?" : "Copy %c:\\ to this folder?", 'A' + drive);
+                PanelDialog(line, "Enter: Copy    Esc: Back");
+                if (PanelKey() != P_OK) continue;
+                PanelDialog(importing ? "Importing files" : "Exporting files", "Please wait");
+                auto &fat = static_cast<fatDrive &>(*Drives[drive]);
+                std::string result;
+                bool ok = importing ? ImportFolder(fat, dir, result) : ExportFolder(fat, dir, result);
+                PanelMessage(ok && result.empty() ? "Copy complete." : result.c_str());
+                return;
+            }
+#endif
             std::string path = pos < (int)first ? dir : dir + e.name;
             if (path.size() + 1 >= CROSS_LEN) {
                 PanelMessage("Path too long.");
@@ -292,6 +419,75 @@ static void browse(int drive)
     }
 }
 
+#ifdef NBOX_X
+static void drive_options(int drive)
+{
+    DOS_Drive *disk = Drives[drive];
+    auto *fat = dynamic_cast<fatDrive *>(disk);
+    auto *local = dynamic_cast<localDrive *>(disk);
+    if (!fat && drive != 2) {
+        PanelMessage("Mount a FAT image to copy files.");
+        return;
+    }
+    auto *config = static_cast<Section_prop *>(control->GetSection("drives"));
+    int pos = 0;
+    for (;;) {
+        PanelPage();
+        char title[24];
+        snprintf(title, sizeof(title), "Drive %c:", 'A' + drive);
+        PanelDivider(1, title);
+        int count = 0;
+        auto item = [&](const char *label) {
+            PanelLine(3 + count, label, pos == count);
+            return count++;
+        };
+        int importFiles = fat && !disk->readonly ? item("Import folder into image") : -1;
+        int exportFiles = fat ? item("Export image files") : -1;
+        int save = drive == 2 && (fat || local) ? item("Save C: for startup") : -1;
+        if (drive == 2) {
+            const char *path = config->Get_string("c");
+            if (*path) item("Clear startup drive");
+            PanelDivider(9, "Startup C:");
+            PanelLine(11, *path ? tail(path, 36) : "Not set");
+            if (*path) PanelLine(12, config->Get_bool("readonly") ? "Read only" : "Read / write");
+        }
+        if (!count) {
+            PanelMessage("Mount a folder or image as C: first.");
+            return;
+        }
+        PanelFooter();
+        int key = PanelKey();
+        if (key == P_BACK) return;
+        if (key != P_OK) {
+            move(key, pos, count);
+            continue;
+        }
+        if (pos == importFiles || pos == exportFiles) {
+            if (drive_busy(drive) || DOS_PSP(dos.psp()).GetParent() != dos.psp()) {
+                PanelMessage("Exit the running program and close files first.");
+                return;
+            }
+            browse(drive, pos == importFiles ? Import : Export);
+            return;
+        }
+        const bool remember = pos == save;
+        PanelDialog(remember ? "Mount C: on startup?" : "Clear startup drive?", "Enter: Yes    Esc: No");
+        if (PanelKey() != P_OK) continue;
+        std::string path;
+        if (remember) path = fat ? image_name(fat->loadedDisk) : local->getBasedir();
+        const char *access = remember && !disk->readonly ? "false" : "true";
+        std::string error;
+        if (!SaveSettings({{"drives.c", path}, {"drives.readonly", access}}, error)) {
+            PanelMessage(error.c_str());
+            return;
+        }
+        config->HandleInputline("c=" + path);
+        config->HandleInputline(std::string("readonly=") + access);
+        return;
+    }
+}
+#endif
+
 static void manage()
 {
     static int drive;
@@ -307,7 +503,7 @@ static void manage()
             imageDisk *image = fat ? fat->loadedDisk : i < 2 ? imageDiskList[i] : nullptr;
             const char *info = image ? image_name(image) : disk ? disk->GetInfo() : "";
 #ifdef NBOX_X
-            bool readOnly = image ? image->readOnly : disk && disk->readonly;
+            bool readOnly = image ? image->writeProtected : disk && (disk->readonly || dynamic_cast<isoDrive *>(disk));
 #else
             bool readOnly = image ? image->readOnly : disk && (disk->readOnly || dynamic_cast<Virtual_Drive *>(disk));
 
@@ -316,10 +512,20 @@ static void manage()
             else snprintf(line, sizeof(line), "%c: --", 'A' + i);
             PanelLine(i - top, line, i == drive);
         }
-        PanelFooter("\x1b\x1a Page      \x18\x19 Select      Esc Back",
-                    "Enter Mount / Swap      Del Unmount");
+#ifdef NBOX_X
+        if (!booted)
+            PanelFooter("Tab Options    Del Eject");
+        else
+#endif
+            PanelFooter("Del Eject");
         int key = PanelKey();
         if (key == P_BACK) return;
+#ifdef NBOX_X
+        if (!booted && key == P_TAB) {
+            drive_options(drive);
+            continue;
+        }
+#endif
         if (key != P_OK && key != P_DEL) {
             move(key, drive, count);
             continue;
@@ -334,7 +540,7 @@ static void manage()
                 PanelMessage("BIOS drive in use. Remove the raw image with IMGMOUNT -u 0 or 1.");
                 continue;
             }
-            if (disk && DriveManager::InUse(drive)) {
+            if (disk && drive_busy(drive)) {
                 PanelMessage("Drive busy. Close open files and batch programs first.");
                 continue;
             }
@@ -360,6 +566,57 @@ static void manage()
 }
 
 } // namespace
+
+#ifdef NBOX_X
+void SelectMachine()
+{
+    const std::string base = start_directory() + "VMs/";
+    std::unique_ptr<dir_information, decltype(&close_directory)> dir(open_directory(base.c_str()), close_directory);
+    if (!dir) return;
+    std::vector<std::string> machines = {"[Default]"};
+    char name[CROSS_LEN], shortName[CROSS_LEN];
+    bool folder;
+    for (bool more = read_directory_first(dir.get(), name, shortName, folder); more;
+         more = read_directory_next(dir.get(), name, shortName, folder)) {
+        if (folder && strcmp(name, ".") && strcmp(name, "..")) machines.emplace_back(name);
+    }
+    if (machines.size() == 1) return;
+    dir.reset();
+    std::sort(machines.begin() + 1, machines.end());
+    WaitForKeyRelease();
+    int pos = 0;
+    for (;;) {
+        PanelPage();
+        PanelDivider(0, "Boot Manager");
+        const int first = pos / rows * rows;
+        for (int i = first; i < first + rows && i < (int)machines.size(); ++i)
+            PanelLine(2 + i - first, tail(machines[i].c_str(), 36), i == pos);
+        PanelFooter("Esc Default");
+        const int key = PanelKey();
+        if (key == P_BACK || (key == P_OK && !pos)) break;
+        if (key == P_OK) {
+            if (!NU_Set_Current_Dir((base + machines[pos]).c_str())) break;
+            PanelMessage("Cannot open machine folder.");
+        } else move(key, pos, machines.size());
+    }
+    WaitForKeyRelease();
+}
+
+const char *RestoreDriveC()
+{
+    auto *config = static_cast<Section_prop *>(control->GetSection("drives"));
+    std::string path = config->Get_string("c");
+    if (path.empty() || control->SecureMode()) return nullptr;
+    struct stat info;
+    if (path.size() >= CROSS_LEN || stat(path.c_str(), &info))
+        return "Saved C: not found.";
+    bool folder = S_ISDIR(info.st_mode);
+    if (folder && path.back() != '/') path += '/';
+    if (!folder && image_type(path.c_str()) == Floppy && info.st_size <= 2880 * 1024)
+        return "C: needs a hard disk image.";
+    return mount(2, path, folder ? Folder : HardDisk, config->Get_bool("readonly"));
+}
+#endif
 
 void DrivesMenu()
 {

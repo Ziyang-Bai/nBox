@@ -1,5 +1,3 @@
-/* Modified for nBOX-X on 2026-12-18. */
-
 /*
  *  Copyright (C) 2002-2021  The DOSBox Team
  *
@@ -28,6 +26,7 @@
 #include "pic.h"
 #include "paging.h"
 #include "setup.h"
+#include "control.h"
 
 #ifdef _MSC_VER
 # define MIN(a,b) ((a) < (b) ? (a) : (b))
@@ -49,13 +48,22 @@ const char *DMAActorStr(const DMAActor a) {
 	return "?";
 }
 
+bool has_pcibus_enable(void);
+
 DmaController *DmaControllers[2]={NULL};
 unsigned char dma_extra_page_registers[16]={0}; /* 0x80-0x8F */
+bool enable_dma_extra_page_registers = true;
+bool dma_page_register_writeonly = false;
 
 #define EMM_PAGEFRAME4K	((0xE000*16)/4096)
 uint32_t ems_board_mapping[LINK_START];
 
 static uint32_t dma_wrapping = 0xffff;
+
+bool enable_1st_dma = true;
+bool enable_2nd_dma = true;
+bool allow_decrement_mode = true;
+int isadma128k = -1;
 
 static void UpdateEMSMapping(void) {
 	/* if EMS is not present, this will result in a 1:1 mapping */
@@ -159,7 +167,38 @@ bool SecondDMAControllerAvailable(void) {
 	else return false;
 }
 
+static uint8_t pc98_port_29h = 0;
+
 static void DMA_Write_Port(Bitu port,Bitu val,Bitu /*iolen*/) {
+    if (IS_PC98_ARCH) {
+        // I/O port translation
+        if (port < 0x20u)
+            port >>= 1u;
+        else if (port < 0x28) {/* "bank" registers at 21h, 23h, 25h, 27h */
+            switch ((port>>1u)&3u) {
+                case 0:/* 21h DMA channel 1 */  port=0x83; break;
+                case 1:/* 23h DMA channel 2 */  port=0x81; break;
+                case 2:/* 25h DMA channel 3 */  port=0x82; break;
+                case 3:/* 27h DMA channel 0 */  port=0x87; break;
+                default: abort(); break;
+            }
+        }
+        else if (port == 0x29) { /* auto bank increment */
+            pc98_port_29h = (uint8_t)val;
+            DmaControllers[0]->GetChannel(val & 3)->page_bank_increment_wraparound =
+                ((val & 0x08) ? 0xF0 : 0x00) +
+                ((val & 0x04) ? 0x0F : 0x00);
+#if 0
+            LOG_MSG("DMA channel %u page auto increment mask %x",
+                (unsigned int)(val&3u),
+                DmaControllers[0]->GetChannel(val & 3)->page_bank_increment_wraparound);
+#endif
+        }
+        else {
+            abort();
+        }
+    }
+
 	if (port<0x10) {
 		/* write to the first DMA controller (channels 0-3) */
 		DmaControllers[0]->WriteControllerReg(port,val,1);
@@ -179,11 +218,36 @@ static void DMA_Write_Port(Bitu port,Bitu val,Bitu /*iolen*/) {
 			case 0x8a:GetDMAChannel(7)->SetPage((uint8_t)val);break;
 			case 0x8b:GetDMAChannel(5)->SetPage((uint8_t)val);break;
 			case 0x8f:GetDMAChannel(4)->SetPage((uint8_t)val);break;
+			default:
+				  if (!enable_dma_extra_page_registers)
+					  LOG(LOG_DMACONTROL,LOG_NORMAL)("Trying to write undefined DMA page register %x",(int)port);
+				  break;
 		}
 	}
 }
 
 static Bitu DMA_Read_Port(Bitu port,Bitu iolen) {
+    if (IS_PC98_ARCH) {
+        // I/O port translation
+        if (port < 0x20u)
+            port >>= 1u;
+        else if (port < 0x28) {/* "bank" registers at 21h, 23h, 25h, 27h */
+            switch ((port>>1u)&3u) {
+                case 0:/* 21h DMA channel 1 */  port=0x83; break;
+                case 1:/* 23h DMA channel 2 */  port=0x81; break;
+                case 2:/* 25h DMA channel 3 */  port=0x82; break;
+                case 3:/* 27h DMA channel 0 */  port=0x87; break;
+                default: abort(); break;
+            }
+        }
+        else if (port == 0x29) { /* auto bank increment */
+            return pc98_port_29h;
+        }
+        else {
+            abort();
+        }
+    }
+
 	if (port<0x10) {
 		/* read from the first DMA controller (channels 0-3) */
 		return DmaControllers[0]->ReadControllerReg(port,iolen);
@@ -191,6 +255,11 @@ static Bitu DMA_Read_Port(Bitu port,Bitu iolen) {
 		/* read from the second DMA controller (channels 4-7) */
 		return DmaControllers[1]->ReadControllerReg((port-0xc0) >> 1,iolen);
 	} else {
+		/* if we're emulating PC/XT DMA controller behavior, then the page registers
+		 * are write-only and cannot be read */
+		if (dma_page_register_writeonly)
+			return ~0UL;
+
 		switch (port) {
 			/* read DMA page register */
 			case 0x81:return GetDMAChannel(2)->pagenum;
@@ -202,7 +271,11 @@ static Bitu DMA_Read_Port(Bitu port,Bitu iolen) {
 			case 0x8b:return GetDMAChannel(5)->pagenum;
 			case 0x8f:return GetDMAChannel(4)->pagenum;
 			default:
-				return dma_extra_page_registers[port&0xF];
+				  if (enable_dma_extra_page_registers)
+					return dma_extra_page_registers[port&0xF];
+ 
+				  LOG(LOG_DMACONTROL,LOG_NORMAL)("Trying to read undefined DMA page register %x",(int)port);
+				  break;
 		}
 	}
 
@@ -253,7 +326,7 @@ void DmaController::WriteControllerReg(Bitu reg,Bitu val,Bitu /*len*/) {
 		UpdateEMSMapping();
 		chan=GetChannel(val & 3);
 		chan->autoinit=(val & 0x10) > 0;
-		chan->increment=(val & 0x20) == 0; /* 0=increment 1=decrement */
+		chan->increment=(!allow_decrement_mode) || ((val & 0x20) == 0); /* 0=increment 1=decrement */
         chan->transfer_mode=((val >> 2) & 3);
 		//TODO Maybe other bits? Like bits 6-7 to select demand/single/block/cascade mode? */
 		break;
@@ -347,7 +420,10 @@ DmaChannel::DmaChannel(uint8_t num, bool dma16) {
 	DMA16 = dma16 ? 0x1 : 0x0;
 	transfer_mode = 0;
 
-	Set128KMode(true);
+	if (isadma128k >= 0)
+		Set128KMode(isadma128k > 0); // user's choice
+	else
+		Set128KMode(true); // most hardware seems to implement the 128K case
 
 	LOG(LOG_DMACONTROL,LOG_DEBUG)("DMA channel %u. DMA16_PAGESHIFT=%u DMA16_ADDRMASK=0x%lx",
 			(unsigned int)channum,(unsigned int)DMA16_PAGESHIFT,(unsigned long)DMA16_ADDRMASK);
@@ -375,7 +451,11 @@ Bitu DmaChannel::Read(Bitu want, uint8_t * buffer) {
     /* You cannot read a DMA channel configured for writing (to memory) */
     if (transfer_mode != DMAT_READ) {
         LOG(LOG_DMACONTROL,LOG_WARN)("BUG: Attempted DMA channel read when DMA channel is configured by guest for writing (to memory)");
-        return 0;
+        std::string psp_name;
+        DOS_MCB psp_mcb(dos.psp()-1);
+        psp_name = psp_mcb.GetFileName();
+        if (psp_name != "DIAGNOSE") // Wengier: Hack for Creative DIAGNOSE.EXE tool for now until the DMA recording function is implemented
+            return 0;
     }
 
     /* WARNING: "want" is expressed in DMA transfer units.
@@ -418,6 +498,18 @@ Bitu DmaChannel::Read(Bitu want, uint8_t * buffer) {
         currcnt -= (uint16_t)cando;
         want -= cando;
         done += cando;
+
+        if (IS_PC98_ARCH) {
+            /* check wraparound, to emulate auto bank increment.
+             * do not check DMA16 because PC-98 does not have 16-bit DMA channels.
+             *
+             * The PC-98 port of Sim City 2000 needs this to properly play digitized speech,
+             * especially "reticulating splines". */
+            if ((( increment) && (curraddr & 0xFFFFu) == 0u) ||
+                ((!increment) && (curraddr & 0xFFFFu) == 0xFFFFu)) {
+                page_bank_increment();
+            }
+        }
 
         if (currcnt == 0xFFFF) {
             ReachedTC();
@@ -519,6 +611,18 @@ Bitu DmaChannel::Write(Bitu want, uint8_t * buffer) {
         want -= cando;
         done += cando;
 
+        if (IS_PC98_ARCH) {
+            /* check wraparound, to emulate auto bank increment.
+             * do not check DMA16 because PC-98 does not have 16-bit DMA channels.
+             *
+             * The PC-98 port of Sim City 2000 needs this to properly play digitized speech,
+             * especially "reticulating splines". */
+            if ((( increment) && (curraddr & 0xFFFFu) == 0u) ||
+                ((!increment) && (curraddr & 0xFFFFu) == 0xFFFFu)) {
+                page_bank_increment();
+            }
+        }
+
         if (currcnt == 0xFFFF) {
             ReachedTC();
             if (autoinit) {
@@ -590,24 +694,88 @@ void DMA_Reset(Section* /*sec*/) {
 	// LOG
 	LOG(LOG_MISC,LOG_DEBUG)("DMA_Reset(): reinitializing DMA controller(s)");
 
+	Section_prop * section=static_cast<Section_prop *>(control->GetSection("dosbox"));
+	assert(section != NULL);
+
 	DMA_SetWrapping(0xffff);
-	DmaControllers[0] = new DmaController(0);
-	DmaControllers[1] = new DmaController(1);
+
+	/* NTS: parsing on reset means a reboot of the VM (and possibly other conditions) can permit
+	 *      the user to change DMA emulation settings and have them take effect on VM reboot. */
+	enable_2nd_dma = section->Get_bool("enable 2nd dma controller");
+	enable_1st_dma = enable_2nd_dma || section->Get_bool("enable 1st dma controller");
+	enable_dma_extra_page_registers = section->Get_bool("enable dma extra page registers");
+	dma_page_register_writeonly = section->Get_bool("dma page registers write-only");
+	allow_decrement_mode = section->Get_bool("allow dma address decrement");
+
+    if (IS_PC98_ARCH) // DMA 4-7 do not exist on PC-98
+        enable_2nd_dma = false;
+
+    if (machine == MCH_PCJR) {
+        LOG(LOG_MISC,LOG_DEBUG)("DMA is disabled in PCjr mode");
+        enable_1st_dma = false;
+        enable_2nd_dma = false;
+        return;
+    }
+
+    {
+        std::string s = section->Get_string("enable 128k capable 16-bit dma");
+
+        if (s == "true" || s == "1")
+            isadma128k = 1;
+        else if (s == "false" || s == "0")
+            isadma128k = 0;
+        else
+            isadma128k = -1;
+    }
+
+	if (enable_1st_dma)
+		DmaControllers[0] = new DmaController(0);
+	else
+		DmaControllers[0] = NULL;
+
+	if (enable_2nd_dma)
+		DmaControllers[1] = new DmaController(1);
+	else
+		DmaControllers[1] = NULL;
 
 	for (i=0;i<0x10;i++) {
 		Bitu mask = IO_MB;
 		if (i < 8) mask |= IO_MW;
 
-		DmaControllers[0]->DMA_WriteHandler[i].Install(i,DMA_Write_Port,mask);
-		DmaControllers[0]->DMA_ReadHandler[i].Install(i,DMA_Read_Port,mask);
-		DmaControllers[1]->DMA_WriteHandler[i].Install(0xc0u+i*2u,DMA_Write_Port,mask);
-		DmaControllers[1]->DMA_ReadHandler[i].Install(0xc0u+i*2u,DMA_Read_Port,mask);
+		if (enable_1st_dma) {
+			/* install handler for first DMA controller ports */
+			DmaControllers[0]->DMA_WriteHandler[i].Install(IS_PC98_ARCH ? ((i * 2u) + 1u) : i,DMA_Write_Port,mask);
+			DmaControllers[0]->DMA_ReadHandler[i].Install(IS_PC98_ARCH ? ((i * 2u) + 1u) : i,DMA_Read_Port,mask);
+		}
+		if (enable_2nd_dma) {
+            assert(!IS_PC98_ARCH);
+			/* install handler for second DMA controller ports */
+			DmaControllers[1]->DMA_WriteHandler[i].Install(0xc0u+i*2u,DMA_Write_Port,mask);
+			DmaControllers[1]->DMA_ReadHandler[i].Install(0xc0u+i*2u,DMA_Read_Port,mask);
+		}
 	}
 
-	DmaControllers[0]->DMA_WriteHandler[0x10].Install(0x80,DMA_Write_Port,IO_MB,8);
-	DmaControllers[0]->DMA_ReadHandler[0x10].Install(0x80,DMA_Read_Port,IO_MB,8);
-	DmaControllers[1]->DMA_WriteHandler[0x10].Install(0x88,DMA_Write_Port,IO_MB,8);
-	DmaControllers[1]->DMA_ReadHandler[0x10].Install(0x88,DMA_Read_Port,IO_MB,8);
+	if (enable_1st_dma) {
+        if (IS_PC98_ARCH) {
+            /* install handlers for ports 0x21-0x29 odd */
+            for (i=0;i < 5;i++) {
+                DmaControllers[0]->DMA_WriteHandler[0x10+i].Install(0x21+(i*2u),DMA_Write_Port,IO_MB,1);
+                DmaControllers[0]->DMA_ReadHandler[0x10+i].Install(0x21+(i*2u),DMA_Read_Port,IO_MB,1);
+            }
+        }
+        else {
+            /* install handlers for ports 0x81-0x83 (on the first DMA controller) */
+            DmaControllers[0]->DMA_WriteHandler[0x10].Install(0x80,DMA_Write_Port,IO_MB,8);
+            DmaControllers[0]->DMA_ReadHandler[0x10].Install(0x80,DMA_Read_Port,IO_MB,8);
+        }
+	}
+
+	if (enable_2nd_dma) {
+        assert(!IS_PC98_ARCH);
+        /* install handlers for ports 0x81-0x83 (on the second DMA controller) */
+		DmaControllers[1]->DMA_WriteHandler[0x10].Install(0x88,DMA_Write_Port,IO_MB,8);
+		DmaControllers[1]->DMA_ReadHandler[0x10].Install(0x88,DMA_Read_Port,IO_MB,8);
+	}
 
 	/* FIXME: This should be in a separate EMS board init */
 	for (i=0;i < LINK_START;i++) ems_board_mapping[i] = i;
@@ -618,4 +786,193 @@ void Init_DMA() {
 
 	AddExitFunction(AddExitFunctionFuncPair(DMA_Destroy));
 	AddVMEventFunction(VM_EVENT_RESET,AddVMEventFunctionFuncPair(DMA_Reset));
+}
+
+//save state support
+extern void *GUS_DMA_Callback_Func;
+extern void *SB_DSP_DMA_CallBack_Func;
+extern void *SB_DSP_ADC_CallBack_Func;
+extern void *SB_DSP_E2_DMA_CallBack_Func;
+extern void *TandyDAC_DMA_CallBack_Func;
+
+
+const void *dma_state_callback_table[] = {
+	NULL,
+	GUS_DMA_Callback_Func,
+	SB_DSP_DMA_CallBack_Func,
+	SB_DSP_ADC_CallBack_Func,
+	SB_DSP_E2_DMA_CallBack_Func,
+	TandyDAC_DMA_CallBack_Func
+};
+
+
+uint8_t POD_State_Find_DMA_Callback( Bitu addr )
+{
+	uint8_t size;
+
+	size = sizeof(dma_state_callback_table) / sizeof(void *);
+	for( int lcv=0; lcv<size; lcv++ ) {
+		if( (Bitu) dma_state_callback_table[lcv] == addr ) return lcv;
+	}
+
+
+	// ERROR! Set debug breakpoint
+	return 0xff;
+}
+
+
+Bitu POD_State_Index_DMA_Callback( uint8_t index )
+{
+	return (Bitu) dma_state_callback_table[index];
+}
+
+void DmaChannel::SaveState( std::ostream& stream )
+{
+	uint8_t dma_callback;
+
+
+	dma_callback = POD_State_Find_DMA_Callback( (Bitu) (callback) );
+
+	//******************************************
+	//******************************************
+	//******************************************
+
+	// - pure data
+	WRITE_POD( &pagebase, pagebase );
+	WRITE_POD( &baseaddr, baseaddr );
+	WRITE_POD( &curraddr, curraddr );
+	WRITE_POD( &basecnt, basecnt );
+	WRITE_POD( &currcnt, currcnt );
+	WRITE_POD( &channum, channum );
+	WRITE_POD( &pagenum, pagenum );
+	WRITE_POD( &DMA16, DMA16 );
+	WRITE_POD( &increment, increment );
+	WRITE_POD( &autoinit, autoinit );
+	//WRITE_POD( &trantype, trantype );
+	WRITE_POD( &masked, masked );
+	WRITE_POD( &tcount, tcount );
+	WRITE_POD( &request, request );
+
+	//******************************************
+	//******************************************
+	//******************************************
+
+	// - reloc ptr (!!!)
+	WRITE_POD( &dma_callback, dma_callback );
+}
+
+void DmaChannel::LoadState( std::istream& stream )
+{
+	uint8_t dma_callback;
+
+
+	dma_callback = POD_State_Find_DMA_Callback( (Bitu) (callback) );
+
+	//******************************************
+	//******************************************
+	//******************************************
+
+	// - pure data
+	READ_POD( &pagebase, pagebase );
+	READ_POD( &baseaddr, baseaddr );
+	READ_POD( &curraddr, curraddr );
+	READ_POD( &basecnt, basecnt );
+	READ_POD( &currcnt, currcnt );
+	READ_POD( &channum, channum );
+	READ_POD( &pagenum, pagenum );
+	READ_POD( &DMA16, DMA16 );
+	READ_POD( &increment, increment );
+	READ_POD( &autoinit, autoinit );
+	//READ_POD( &trantype, trantype );
+	READ_POD( &masked, masked );
+	READ_POD( &tcount, tcount );
+	READ_POD( &request, request );
+
+	//********************************
+	//********************************
+	//********************************
+
+	// - reloc func ptr
+	READ_POD( &dma_callback, dma_callback );
+
+
+	callback = (DMA_CallBack) POD_State_Index_DMA_Callback( dma_callback );
+}
+
+
+void DmaController::SaveState( std::ostream& stream )
+{
+	// - pure data
+	WRITE_POD( &ctrlnum, ctrlnum );
+	WRITE_POD( &flipflop, flipflop );
+
+	for( int lcv=0; lcv<4; lcv++ ) {
+		DmaChannels[lcv]->SaveState(stream);
+	}
+}
+
+
+void DmaController::LoadState( std::istream& stream )
+{
+	// - pure data
+	READ_POD( &ctrlnum, ctrlnum );
+	READ_POD( &flipflop, flipflop );
+
+	for( int lcv=0; lcv<4; lcv++ ) {
+		DmaChannels[lcv]->LoadState(stream);
+	}
+}
+
+
+namespace
+{
+	class SerializeDMA : public SerializeGlobalPOD
+	{
+	public:
+		SerializeDMA() : SerializeGlobalPOD("DMA")
+		{}
+
+	private:
+		void getBytes(std::ostream& stream) override
+		{
+			SerializeGlobalPOD::getBytes(stream);
+
+
+			// - pure data
+			WRITE_POD( &dma_wrapping, dma_wrapping );
+
+
+			for( int lcv=0; lcv<2; lcv++ ) {
+				// cga, tandy, pcjr = no 2nd controller
+				if( !DmaControllers[lcv] ) continue;
+
+				DmaControllers[lcv]->SaveState(stream);
+			}
+
+
+			// - pure data
+			WRITE_POD( &ems_board_mapping, ems_board_mapping );
+		}
+
+		void setBytes(std::istream& stream) override
+		{
+			SerializeGlobalPOD::setBytes(stream);
+
+
+			// - pure data
+			READ_POD( &dma_wrapping, dma_wrapping );
+
+
+			for( int lcv=0; lcv<2; lcv++ ) {
+				// cga, tandy, pcjr = no 2nd controller
+				if( !DmaControllers[lcv] ) continue;
+
+				DmaControllers[lcv]->LoadState(stream);
+			}
+
+
+			// - pure data
+			READ_POD( &ems_board_mapping, ems_board_mapping );
+		}
+	} dummy;
 }

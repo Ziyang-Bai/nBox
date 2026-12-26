@@ -39,8 +39,9 @@ def launch(work, media, keys):
 
 
 def session(work, media, keys):
-    # After Ctrl+Esc wait for OS USB service to resume.
-    launch(work, media, keys + 'Qq....G')
+    # Hold Ctrl+Esc across a polling interval after the save dialog closes.
+    exit_keys = '...Q..q..............' if (work / 'nBOX-X.tns').exists() else 'Qq....'
+    launch(work, media, keys + exit_keys + 'G')
     return (work / 'saved.conf').read_bytes().decode()
 
 
@@ -85,7 +86,7 @@ def test(work, media):
         cpu_cputype='386', render_aspect='true', mixer_rate=48000, serial_serial1='disabled')
     # Compare the DOS prompt's glyphs for Shift+1, Shift+?! and the virtual !.
     (work / 'input.conf').write_text('[sdl]\nmargin=0\n[autoexec]\n@cls\n')
-    session(work, media, 'S1?sP#ET..?DKdET..#')
+    session(work, media, 'S1?sP#ET..?PET..KDKd..#')
     frames = (work / 'frames').read_bytes()
     panel, prompt = frames[:153600], frames[153600:]
     red = [i // 2 % 320 for i in range(0, len(panel), 2) if panel[i:i+2] == b'\x00\xa8']
@@ -97,6 +98,7 @@ def test(work, media):
 
     assert any(glyph(4)) and any(glyph(7))
     assert glyph(4) == glyph(5) == glyph(6) == glyph(8) != glyph(7)
+    assert any(glyph(9)) and glyph(9) == glyph(10) != glyph(8)
     # Change the side margin while zoomed. The left source column stays anchored.
     run(work, media, 100, 'DZd..#' + menu + 'v+Tvvvv++++++++v-' + save + '..#',
         cpu_cycles='fixed 2600', sdl_sensitivity=75, sdl_margin=12)
@@ -127,6 +129,74 @@ def test_dbx(work, media):
     config.read_string(session(work, media, 'DMd-D0dE'))
     assert not config['cpu'].getboolean('autocycles') and config['cpu'].getint('cycles') == 1100
 
+    # More uses the DOSBox-X property lists; keep the CPU budget on the next save.
+    (work / 'input.conf').write_text('[cpu]\ncputype=386\ncycles=1100\n[serial]\nserial1=dummy\n')
+    config.clear()
+    config.read_string(session(work, media, 'DMd>>>E+XvvEv+XD0dE'))
+    assert config['cpu']['cputype'] == '386_prefetch'
+    assert config['serial']['serial1'] == 'disabled'
+    assert config['cpu'].getint('cycles') == 1100
+
+    # Stage a physical shortcut and a startup command together, then boot the saved file.
+    (work / 'input.conf').write_text('[autoexec]\n@mount c .\n@c:\n')
+    bind = 'DMd>>^^E>>Evvvvv>>E<<^^^^^ETX'
+    startup = 'vE^Eecho 101S_soEX'
+    edited = session(work, media, bind + startup + 'D0dE')
+    assert '1=Shift+1' in edited and 'echo 101>o' in edited, edited
+    (work / 'input.conf').write_text(edited)
+    launch(work, media, '....exitE..............R')
+    assert (work / 'result').read_text().strip() == '101'
+    launch(work, media, '....echo 101S_soE..exitE..............R')
+    assert (work / 'result').read_text().strip() == '!0!'
+
+    # Discard both edits, then clear just the binding and the last startup command.
+    clear = 'DMd>>^^E>>BXvE^^BX'
+    assert session(work, media, clear + 'XE') == edited
+    cleared = session(work, media, clear + 'D0dE')
+    assert 'Shift+1' not in cleared and cleared.endswith('[autoexec]\n@mount c .\n@c:\n'), cleared
+
+    # Video and DOS use numeric and compound values alongside enumerated properties.
+    (work / 'input.conf').write_text('[cpu]\nisapnpbios=false\nsegment limits=true\n'
+                                     '[video]\nvmemsize=-1\nvmemsizekb=0\n'
+                                     'scanline render on demand=auto\nskip render if nothing changed=auto\n')
+    more = 'DMd>>>Evvv+X^E+X^Evv++v+v+v+X^^^E^^+++v+X'
+    config.clear()
+    config.read_string(session(work, media, more + 'D0dE'))
+    assert not config['cpu'].getboolean('segment limits') and config['cpu'].getboolean('isapnpbios')
+    assert config['video'].getint('vmemsize') == 1 and config['video'].getint('vmemsizekb') == 64
+    assert config['video'].getboolean('scanline render on demand')
+    assert config['video'].getboolean('skip render if nothing changed')
+    assert config['dos']['ver'] == '6.22' and config['config']['country'] == '1,437'
+
+    # Select the DOS profile. The remapped key and the output file both belong to it.
+    profile = work / 'vm.conf'
+    profile.write_text('[keymap]\n1=Shift+1\n[autoexec]\n@mount c .\n@c:\n')
+    launch(work, media, 'vE.....echo 101S_soE..exitE.........V')
+    assert (work / 'result').read_text().strip() == '!0!'
+    profile.unlink()
+
+
+def test_game_disk(work, media):
+    payload = bytes(range(256)) * 33 + b'end'
+    (work / 'game.dat').write_bytes(payload)
+    (work / 'input.conf').write_text('[autoexec]\n@mount d .\n'
+                                     '@if exist c:\\data\\test.dat echo 101>d:\\o\n')
+    drives = 'DMd>>Evv'
+    create = 'EvE-E....'
+    # GAME -> C:\\, then export to its sibling OUT.
+    copy_in = 'TEvvEEE..E'
+    copy_out = 'TvEvEvvvEEE..E'
+    remember = 'TvvEEXX'
+    # Reopen Test, move past GAME, OUT and DISK1.IMG, then launch nBOX-X again.
+    reopen = 'Q.q.........E..vvvE....'
+    launch(work, media, drives + create + copy_in + copy_out + remember + reopen + 'Q.q.........GFR')
+    assert (work / 'export.dat').read_bytes() == payload
+    saved = configparser.ConfigParser(allow_no_value=True)
+    saved.read(work / 'saved.conf')
+    assert saved['drives']['c'].lower().endswith('/test/disk1.img.tns')
+    assert not saved['drives'].getboolean('readonly')
+    assert (work / 'result').read_text().strip() == '101'
+
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
@@ -140,7 +210,8 @@ if __name__ == '__main__':
         if args.binary.name == 'nBOX-X.tns':
             shutil.copy(args.binary, work / 'nBOX-X.tns')
             test_dbx(work, args.media)
-            print('nBOX-X DOS command and disk write passed')
+            test_game_disk(work, args.media)
+            print('nBOX-X DOS commands, disk transfers and startup mount passed')
         else:
             shutil.copy(args.binary, work / 'nBOX.tns')
             test(work, args.media)

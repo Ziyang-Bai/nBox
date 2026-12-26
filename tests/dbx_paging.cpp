@@ -1,17 +1,20 @@
 #include "paging.h"
+#include "src/cpu/core_dynrec/paged_stack.h"
 #include <cassert>
 
 PagingBlock paging;
 GuestRAM guest_ram;
+CPU_Regs cpu_regs;
+Segments Segs;
 
 int main()
 {
     constexpr unsigned bytes = 2 * 1024 * 1024;
-    if (!guest_ram.allocate(2)) return 1;
-    constexpr unsigned edge = GuestRAM::chunk_size;
-    guest_ram.fill(edge - 1, 0x5a, edge + 2);
+    if (!guest_ram.allocate(bytes)) return 1;
+    constexpr unsigned edge = GuestRAM::low_size + GuestRAM::chunk_size;
+    guest_ram.fill(edge - 1, 0x5a, GuestRAM::chunk_size + 2);
     assert(phys_readw(edge - 2) == 0x5a00);
-    assert(phys_readw(edge * 2) == 0x005a);
+    assert(phys_readw(edge + GuestRAM::chunk_size) == 0x005a);
     phys_writew(edge - 1, 0xbeef);
     assert(phys_readb(edge - 1) == 0xef && phys_readb(edge) == 0xbe);
     assert(phys_readw(edge - 1) == 0xbeef);
@@ -39,6 +42,40 @@ int main()
     assert(mem_readb_inline(0xfffff) == 0x35);
     assert(mem_readb_inline(0x100000) == 0xa6);
     assert(phys_readw(0xfffff) == 0xa635);
+
+    // A read-only TLB entry (including cached code) must trap the entire push.
+    Segs.phys[ss] = 0x100000;
+    reg_esp = 0x1004;
+    auto &stack = paging.tlb[0x101];
+    stack.write = nullptr;
+    const auto old = phys_readd(0x101000);
+    assert(paged_push_dword(0x12345678, UINT32_MAX));
+    assert(reg_esp == 0x1004 && phys_readd(0x101000) == old);
+    stack.write = stack.read;
+    assert(!paged_push_dword(0x12345678, UINT32_MAX));
+    assert(reg_esp == 0x1000 && phys_readd(0x101000) == 0x12345678);
+    stack.read = nullptr;
+    reg_eip = 0x87654321;
+    assert(paged_pop_dword(&reg_eip, UINT32_MAX));
+    assert(reg_esp == 0x1000 && reg_eip == 0x87654321);
+    stack.read = stack.write;
+    assert(!paged_pop_dword(&reg_esp, UINT32_MAX));
+    assert(reg_esp == 0x12345678);
+
+    // Even with two direct mappings, split accesses belong to the interpreter.
+    reg_esp = 0x1002;
+    const auto split = phys_readd(0x100ffe);
+    assert(paged_push_dword(0, UINT32_MAX));
+    assert(reg_esp == 0x1002 && phys_readd(0x100ffe) == split);
+    reg_esp = 0xffe;
+    assert(paged_pop_dword(&reg_eip, UINT32_MAX));
+    assert(reg_esp == 0xffe && reg_eip == 0x87654321);
+
+    reg_esp = 0xabcd0000;
+    assert(!paged_push_dword(0x1234, 0xffff));
+    assert(reg_esp == 0xabcdfffc && phys_readd(0x10fffc) == 0x1234);
+    assert(!paged_pop_dword(&reg_eip, 0xffff));
+    assert(reg_esp == 0xabcd0000 && reg_eip == 0x1234);
 
     // The last linear page aliases the last page of guest RAM.
     auto &last = paging.tlb[0xfffff];

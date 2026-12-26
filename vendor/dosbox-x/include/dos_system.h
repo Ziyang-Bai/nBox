@@ -1,5 +1,3 @@
-/* Modified for nBOX-X on 2026-12-18. */
-
 /*
  *  Copyright (C) 2002-2021  The DOSBox Team
  *
@@ -19,6 +17,7 @@
  */
 
 
+/* Modified for nBOX-X on 2026-12-23. */
 #ifndef DOSBOX_DOS_SYSTEM_H
 #define DOSBOX_DOS_SYSTEM_H
 
@@ -91,6 +90,8 @@ public:
 	virtual uint32_t	GetSeekPos()	{ return 0xffffffff; }
 	void SetDrive(uint8_t drv) { hdrive=drv;}
 	uint8_t GetDrive(void) const { return hdrive;}
+	virtual void 	SaveState( std::ostream& stream );
+	virtual void 	LoadState( std::istream& stream, bool pop );
     virtual void    Flush(void) { }
 
 	char* name = NULL;
@@ -175,12 +176,40 @@ private:
 
 };
 
+class LocalFile : public DOS_File {
+public:
+	LocalFile();
+	LocalFile(const char* _name, FILE * handle, const char *host_path = nullptr);
+	bool Read(uint8_t * data,uint16_t * size) override;
+	bool Write(const uint8_t * data,uint16_t * size) override;
+	bool Seek(uint32_t * pos,uint32_t type) override;
+	bool Close() override;
+	bool LockFile(uint8_t mode, uint32_t pos, uint16_t size) override;
+	uint16_t GetInformation(void) override;
+	bool UpdateDateTimeFromHost(void) override;
+	bool UpdateLocalDateTime(void);
+	void FlagReadOnlyMedium(void);
+	void Flush(void) override;
+	uint32_t GetSeekPos(void) override;
+	FILE * fhandle;
+	bool other_handles = true; // other open handles for the same file may exist
+private:
+#ifdef __TINSPIRE__
+	std::string host_path;
+#endif
+	bool read_only_medium = false;
+	enum { NONE,READ,WRITE } last_action;
+};
 
 /* The following variable can be lowered to free up some memory.
  * The negative side effect: The stored searches will be turned over faster.
  * Should not have impact on systems with few directory entries. */
 class DOS_Drive;
+#ifdef __TINSPIRE__
 #define MAX_OPENDIRS 32
+#else
+#define MAX_OPENDIRS 2048
+#endif
 //Can be high as it's only storage (16 bit variable)
 
 class DOS_Drive_Cache {
@@ -197,7 +226,11 @@ public:
     bool        ReadDir             (uint16_t id, char* &result, char * &lresult);
 
 	void		ExpandName			(char* path);
+#ifdef __TINSPIRE__
+	char*		GetExpandName		(const char* path, bool *matched = nullptr);
+#else
 	char*		GetExpandName		(const char* path);
+#endif
 	bool		GetShortName		(const char* fullname, char* shortname);
 
 	bool		FindFirst			(char* path, uint16_t& id);
@@ -230,6 +263,9 @@ public:
 		};
 		char		orgname		[CROSS_LEN];
 		char		shortname	[DOS_NAMELENGTH_ASCII];
+#ifdef __TINSPIRE__
+		char        documentSuffix[5] = {};
+#endif
 		bool        isOverlayDir;
 		bool		isDir;
 		uint16_t		id = MAX_OPENDIRS;
@@ -324,7 +360,6 @@ public:
 	char * GetBaseDir(void);
 
 	bool readonly;
-	bool WriteProtected() const;
 	bool nocachedir;
 	bool partitionMount = false;
 	char curdir[DOS_PATHLENGTH]={0};
@@ -336,6 +371,8 @@ public:
 	virtual void MediaChange() {};
 	// disk cycling functionality (request resources)
 	virtual void Activate(void) {};
+	virtual void SaveState( std::ostream& stream );
+	virtual void LoadState( std::istream& stream );
 	virtual void UpdateDPB(unsigned char dos_drive) { (void)dos_drive; };
 
 	// INT 25h/INT 26h
@@ -364,6 +401,6 @@ void DOS_AddDevice(DOS_Device * adddev);
 void DOS_DelDevice(DOS_Device * dev);
 bool DOS_DeviceNameExists(const char* name);
 
-void VFILE_Register(const char *name,uint8_t *data,uint32_t size);
-void VFILE_Shutdown(void);
+void VFILE_Register(const char * name,uint8_t * data,uint32_t size,const char *dir = "");
+void VFILE_RegisterBuiltinFileBlob(const struct BuiltinFileBlob &b,const char *dir = "");
 #endif

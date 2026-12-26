@@ -1,5 +1,3 @@
-/* Modified for nBOX-X on 2026-12-18. */
-
 /*
  *  Copyright (C) 2002-2021  The DOSBox Team
  *
@@ -38,8 +36,11 @@ static Bitu read_p3ce(Bitu /*port*/,Bitu /*iolen*/) {
 	return gfx(index);
 }
 
-static void write_p3cf(Bitu /*port*/,Bitu val,Bitu /*iolen*/) {
+static void write_p3cf(Bitu /*port*/,Bitu val,Bitu iolen) {
 	unsigned int cmplx = 0;
+
+	if (vga.dosboxig.vga_reg_lockout)
+		return;
 
 	switch (gfx(index)) {
 		case 0:	/* Set/Reset Register */
@@ -104,7 +105,6 @@ static void write_p3cf(Bitu /*port*/,Bitu val,Bitu /*iolen*/) {
 			break;
 		case 5: /* Mode Register */
 			if ((gfx(mode) ^ val) & 0xf0) {
-				VGA_RenderOnDemandUpTo();
 				gfx(mode)=(uint8_t)val;
 				VGA_DetermineMode();
 				cmplx |= VGA_ComplexityCheck_ODDEVEN();
@@ -203,6 +203,10 @@ static void write_p3cf(Bitu /*port*/,Bitu val,Bitu /*iolen*/) {
 			 */
 			break;
 		default:
+			if (svga.write_p3cf) {
+				svga.write_p3cf(gfx(index), val, iolen);
+				break;
+			}
 			if (gfx(index) == 9 && !index9warned) {
 				LOG(LOG_VGAMISC,LOG_NORMAL)("VGA:3CF:Write %2X to illegal index 9",(int)val);
 				index9warned=true;
@@ -213,7 +217,7 @@ static void write_p3cf(Bitu /*port*/,Bitu val,Bitu /*iolen*/) {
 	}
 }
 
-static Bitu read_p3cf(Bitu port,Bitu /*iolen*/) {
+static Bitu read_p3cf(Bitu port,Bitu iolen) {
 	switch (gfx(index)) {
 		case 0:	/* Set/Reset Register */
 			return gfx(set_reset);
@@ -234,6 +238,8 @@ static Bitu read_p3cf(Bitu port,Bitu /*iolen*/) {
 		case 8: /* Bit Mask Register */
 			return gfx(bit_mask);
 		default:
+			if (svga.read_p3cf)
+				return svga.read_p3cf(gfx(index), iolen);
 
 			LOG(LOG_VGAMISC,LOG_NORMAL)("Reading from illegal index %2X in port %4X",(int)static_cast<uint32_t>(gfx(index)),(int)port);
 			break;
@@ -243,8 +249,46 @@ static Bitu read_p3cf(Bitu port,Bitu /*iolen*/) {
 }
 
 void VGA_SetupGFX(void) {
-	IO_RegisterWriteHandler(0x3ce,write_p3ce,IO_MB);
-	IO_RegisterWriteHandler(0x3cf,write_p3cf,IO_MB);
-	IO_RegisterReadHandler(0x3ce,read_p3ce,IO_MB);
-	IO_RegisterReadHandler(0x3cf,read_p3cf,IO_MB);
+	if (IS_EGAVGA_ARCH) {
+		IO_RegisterWriteHandler(0x3ce,write_p3ce,IO_MB);
+		IO_RegisterWriteHandler(0x3cf,write_p3cf,IO_MB);
+		if (IS_VGA_ARCH) {
+			IO_RegisterReadHandler(0x3ce,read_p3ce,IO_MB);
+			IO_RegisterReadHandler(0x3cf,read_p3cf,IO_MB);
+		}
+	}
+}
+
+void VGA_UnsetupGFX(void) {
+	IO_FreeWriteHandler(0x3ce,IO_MB);
+	IO_FreeReadHandler(0x3ce,IO_MB);
+	IO_FreeWriteHandler(0x3cf,IO_MB);
+	IO_FreeReadHandler(0x3cf,IO_MB);
+}
+
+// save state support
+ 
+void POD_Save_VGA_Gfx( std::ostream& stream )
+{
+	// - pure struct data
+	WRITE_POD( &vga.gfx, vga.gfx );
+
+	//*******************************************
+	//*******************************************
+
+	// - system data
+	//WRITE_POD( &index9warned, index9warned );
+}
+
+
+void POD_Load_VGA_Gfx( std::istream& stream )
+{
+	// - pure struct data
+	READ_POD( &vga.gfx, vga.gfx );
+
+	//*******************************************
+	//*******************************************
+
+	// - system data
+	//READ_POD( &index9warned, index9warned );
 }

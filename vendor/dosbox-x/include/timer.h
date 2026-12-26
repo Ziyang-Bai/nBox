@@ -1,5 +1,3 @@
-/* Modified for nBOX-X on 2026-12-18. */
-
 /*
  *  Copyright (C) 2002-2021  The DOSBox Team
  *
@@ -25,6 +23,10 @@
 #include <SDL.h>
 
 #define PIT_TICK_RATE_IBM 1193182
+
+#define PIT_TICK_RATE_PC98_8MHZ 1996800
+
+#define PIT_TICK_RATE_PC98_10MHZ 2457600
 
 extern unsigned long PIT_TICK_RATE;
 

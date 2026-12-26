@@ -1,5 +1,4 @@
-/* Modified for nBOX-X on 2026-12-19. */
-
+/* Modified for nBOX-X on 2026-12-23. */
 /*
  *  Copyright (C) 2002-2021  The DOSBox Team
  *
@@ -27,10 +26,16 @@
 #include "dyn_fpu.h"
 #include <stddef.h>
 
+static bool DynFpuInterruptPending()
+{
+	return PIC_IRQCheck != 0;
+}
+
 static void dyn_fpu_check_irqrequest()
 {
+	gen_call_function_raw(DynFpuInterruptPending);
 	save_info_dynrec[used_save_info_dynrec].branch_pos =
-	        gen_create_branch_long_nonzero(FC_RETOP, true);
+	        gen_create_branch_long_nonzero(FC_RETOP, false);
 	if (!decode.cycles) decode.cycles++;
 	save_info_dynrec[used_save_info_dynrec].cycles = decode.cycles;
 	save_info_dynrec[used_save_info_dynrec].eip_change =
@@ -41,20 +46,9 @@ static void dyn_fpu_check_irqrequest()
 	used_save_info_dynrec++;
 }
 
-// dyn_check_exception tests the low byte and restarts at the faulting
-// instruction. An IRQ exits at the next instruction via the full-word test.
-static uint32_t DynFpuExit(uint32_t offset, uint16_t opcode)
-{
-	if (FPU_UnmaskedExceptionPending()) {
-		FPU_RecordExceptionContextFromDynCPU(offset, opcode);
-		if (FPU_NumericException()) return 1;
-	}
-	return PIC_IRQCheck ? 0x100 : 0;
-}
-
 static void dyn_fpu_post_instruction(uint16_t opcode)
 {
-	gen_call_function_II(DynFpuExit,
+	gen_call_function_II(FPU_NumericExceptionWithContext,
 	                     decode.op_start - decode.code_start, opcode);
 	dyn_check_exception(FC_RETOP);
 	dyn_fpu_check_irqrequest();
@@ -64,8 +58,13 @@ static void dyn_fpu_post_wait()
 {
 	gen_call_function_raw(FPU_NumericException);
 	dyn_check_exception(FC_RETOP);
-	gen_mov_word_to_reg(FC_RETOP, &PIC_IRQCheck, true);
 	dyn_fpu_check_irqrequest();
+}
+
+static void dyn_fpu_pre_instruction()
+{
+	gen_call_function_raw(FPU_CoprocessorException);
+	dyn_check_exception(FC_RETOP);
 }
 
 #include "lock.h"
@@ -73,8 +72,9 @@ static INLINE uint8_t LockPrefixRead(PhysPt address) {
 	return mem_readb(address);
 }
 
-// A paged block can retry a memory operand only before it changes guest state.
-// Leave stack, string, system and read-modify-write operations to the normal core.
+#ifdef NBOX_X
+// A TLB miss must be retryable before changing guest registers or memory.
+// Keep string, system and read-modify-write instructions interpreted.
 static bool paged_opcode(Bitu op) {
 	const bool flat=decode.block->page.flat;
 	if (op<0x40) {
@@ -82,10 +82,19 @@ static bool paged_opcode(Bitu op) {
 		if ((op&7)>=4) return (op&7)<=5;
 		return (flat && ((op&2) || op>=0x38)) || mem_readb(decode.code)>=0xc0;
 	}
+	if ((op>=0x50 && op<=0x5f) || op==0x68 || op==0x6a || op==0xc2 || op==0xc3 || op==0xe8)
+		return flat && cpu.code.big && decode.big_op;
+	if (op>=0xe0 && op<=0xe3) return cpu.code.big && decode.big_op;
+	if (op==0xf5 || op==0xf8 || op==0xf9 || op==0xfc || op==0xfd) return true;
+	if (op==0x69 || op==0x6b) return flat || mem_readb(decode.code)>=0xc0;
 	if (op>=0x80 && op<=0x8b) {
 		if (flat && (op==0x84 || op==0x85 || op>=0x88)) return true;
-		return mem_readb(decode.code)>=0xc0;
+		const uint8_t modrm=mem_readb(decode.code);
+		// Group 1 CMP reads memory but never writes back.
+		return modrm>=0xc0 || (flat && op<=0x83 && (modrm&0x38)==0x38);
 	}
+	if (op==0xc0 || op==0xc1 || (op>=0xd0 && op<=0xd3))
+		return mem_readb(decode.code)>=0xc0;
 	if (op==0xc6 || op==0xc7) {
 		const uint8_t modrm=mem_readb(decode.code);
 		return !(modrm&0x38) && (flat || modrm>=0xc0);
@@ -94,7 +103,7 @@ static bool paged_opcode(Bitu op) {
 	       op==0x8d || (op>=0x90 && op<=0x99) || (flat && op>=0xa0 && op<=0xa3) ||
 	       op==0xa8 || op==0xa9 || (op>=0xb0 && op<=0xbf) || op==0xe9 || op==0xeb;
 }
-
+#endif
 /*
 	The function CreateCacheBlock translates the instruction stream
 	until either an unhandled instruction is found, the maximum
@@ -103,6 +112,8 @@ static bool paged_opcode(Bitu op) {
 */
 
 static CacheBlockDynRec * CreateCacheBlock(CodePageHandlerDynRec * codepage,PhysPt start,Bitu max_opcodes) {
+	cache_remap_rw();
+
 	// initialize a load of variables
 	decode.code_start=start;
 	decode.code=start;
@@ -128,10 +139,11 @@ static CacheBlockDynRec * CreateCacheBlock(CodePageHandlerDynRec * codepage,Phys
 	used_save_info_dynrec++;
 
 	decode.cycles=0;
-	PhysPt fpu_end = start - 1;
 	while (max_opcodes--) {
-		// Leave instructions straddling a page boundary to the interpreter.
-		if (decode.page.index > 4096 - 15) break;
+#ifdef NBOX_X
+		// Fetch page-spanning instructions in the interpreter.
+		if (decode.page.index > 4096-15) break;
+#endif
 		// Init prefixes
 		decode.big_addr=cpu.code.big;
 		decode.big_op=cpu.code.big;
@@ -156,11 +168,14 @@ restart_prefix:
 					(decode.page.invmap[decode.page.index-1]>=4))) goto illegalopcode;
 			}
 		}
+#ifdef NBOX_X
+		if (decode.code-decode.op_start>3) goto illegalopcode;
 		if (paging.enabled) {
-			if (decode.code-decode.op_start>3 || !paged_opcode(opcode)) goto illegalopcode;
-			// Preserve the preceding flags if a TLB miss exits before this instruction.
+			if (!paged_opcode(opcode)) goto illegalopcode;
+			// A TLB miss can exit before this instruction changes the flags.
 			AcquireFlags(FMASK_TEST);
 		}
+#endif
 		switch (opcode) {
 		// instructions 'op reg8,reg8' and 'op [],reg8'
 		case 0x00:dyn_dop_ebgb(DOP_ADD);break;
@@ -250,7 +265,14 @@ restart_prefix:
 		case 0x0f:
 		{
 			Bitu dual_code=decode_fetchb();
-			if (paging.enabled && (dual_code<0x80 || dual_code>0x8f)) goto illegalopcode;
+#ifdef NBOX_X
+			if (paging.enabled && (dual_code<0x80 || dual_code>0x8f)) {
+				// IMUL, MOVZX and MOVSX load before committing the result.
+				if (dual_code!=0xaf && dual_code!=0xb6 && dual_code!=0xb7 &&
+				    dual_code!=0xbe && dual_code!=0xbf) goto illegalopcode;
+				if (!decode.block->page.flat && mem_readb(decode.code)<0xc0) goto illegalopcode;
+			}
+#endif
 			switch (dual_code) {
 				case 0x00:
 					if ((reg_flags & FLAG_VM) || (!cpu.pmode)) goto illegalopcode;
@@ -559,26 +581,61 @@ restart_prefix:
 
 
 #ifdef CPU_FPU
-		case 0xd8: case 0xd9: case 0xda: case 0xdb:
-		case 0xdc: case 0xdd: case 0xde: case 0xdf:
+		// floating point instructions
+		case 0xd8:
 			if (!enable_fpu) goto let_normal_core_handle_it;
-			// Consecutive x87 instructions leave CR0.EM and CR0.TS unchanged.
-			if (decode.op_start != fpu_end) {
-				gen_call_function_raw(FPU_CoprocessorException);
-				dyn_check_exception(FC_RETOP);
-			}
-			switch (opcode) {
-			case 0xd8: dyn_fpu_esc0(); break;
-			case 0xd9: dyn_fpu_esc1(); break;
-			case 0xda: dyn_fpu_esc2(); break;
-			case 0xdb: dyn_fpu_esc3(); break;
-			case 0xdc: dyn_fpu_esc4(); break;
-			case 0xdd: dyn_fpu_esc5(); break;
-			case 0xde: dyn_fpu_esc6(); break;
-			case 0xdf: dyn_fpu_esc7(); break;
-			}
-			fpu_end = decode.code;
-			dyn_fpu_post_instruction(((opcode & 7) << 8) | (decode.modrm.mod << 6) |
+			dyn_fpu_pre_instruction();
+			dyn_fpu_esc0();
+			dyn_fpu_post_instruction((0 << 8) | (decode.modrm.mod << 6) |
+			                         (decode.modrm.reg << 3) | decode.modrm.rm);
+			break;
+		case 0xd9:
+			if (!enable_fpu) goto let_normal_core_handle_it;
+			dyn_fpu_pre_instruction();
+			dyn_fpu_esc1();
+			dyn_fpu_post_instruction((1 << 8) | (decode.modrm.mod << 6) |
+			                         (decode.modrm.reg << 3) | decode.modrm.rm);
+			break;
+		case 0xda:
+			if (!enable_fpu) goto let_normal_core_handle_it;
+			dyn_fpu_pre_instruction();
+			dyn_fpu_esc2();
+			dyn_fpu_post_instruction((2 << 8) | (decode.modrm.mod << 6) |
+			                         (decode.modrm.reg << 3) | decode.modrm.rm);
+			break;
+		case 0xdb:
+			if (!enable_fpu) goto let_normal_core_handle_it;
+			dyn_fpu_pre_instruction();
+			dyn_fpu_esc3();
+			dyn_fpu_post_instruction((3 << 8) | (decode.modrm.mod << 6) |
+			                         (decode.modrm.reg << 3) | decode.modrm.rm);
+			break;
+		case 0xdc:
+			if (!enable_fpu) goto let_normal_core_handle_it;
+			dyn_fpu_pre_instruction();
+			dyn_fpu_esc4();
+			dyn_fpu_post_instruction((4 << 8) | (decode.modrm.mod << 6) |
+			                         (decode.modrm.reg << 3) | decode.modrm.rm);
+			break;
+		case 0xdd:
+			if (!enable_fpu) goto let_normal_core_handle_it;
+			dyn_fpu_pre_instruction();
+			dyn_fpu_esc5();
+			dyn_fpu_post_instruction((5 << 8) | (decode.modrm.mod << 6) |
+			                         (decode.modrm.reg << 3) | decode.modrm.rm);
+			break;
+		case 0xde:
+			if (!enable_fpu) goto let_normal_core_handle_it;
+			dyn_fpu_pre_instruction();
+			dyn_fpu_esc6();
+			dyn_fpu_post_instruction((6 << 8) | (decode.modrm.mod << 6) |
+			                         (decode.modrm.reg << 3) | decode.modrm.rm);
+			break;
+		case 0xdf:
+			if (!enable_fpu) goto let_normal_core_handle_it;
+			dyn_fpu_pre_instruction();
+			dyn_fpu_esc7();
+			dyn_fpu_post_instruction((7 << 8) | (decode.modrm.mod << 6) |
 			                         (decode.modrm.reg << 3) | decode.modrm.rm);
 			break;
 #endif
@@ -687,9 +744,8 @@ restart_prefix:
 		}
 	}
 	// link to next block because the maximum number of opcodes has been reached
-	dyn_set_eip_end();
 	dyn_reduce_cycles();
-	gen_jmp_ptr(&decode.block->link[0].to,offsetof(CacheBlockDynRec,cache.start));
+	dyn_link_exit(0,decode.code-decode.code_start,cpu.code.big);
 	dyn_closeblock();
     goto finish_block;
 core_close_block:
@@ -710,6 +766,8 @@ finish_block:
 	decode.page.index--;
 	decode.active_block->page.end=(uint16_t)decode.page.index;
 //	LOG_MSG("Created block size %d start %d end %d",decode.block->cache.size,decode.block->page.start,decode.block->page.end);
+
+	cache_remap_rx();
 
 	return decode.block;
 }

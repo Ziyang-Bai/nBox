@@ -1,4 +1,5 @@
 
+/* Modified for nBOX-X on 2026-12-23. */
 #ifndef DOSBOX_JEGA
 #define DOSBOX_JEGA
 
@@ -57,7 +58,33 @@ extern uint8_t prevchr;
 extern bool jp_ega;
 extern uint8_t jfont_sbcs_19[256 * 19];//SBCS font 256 * 19( * 8)
 extern uint8_t jfont_sbcs_16[256 * 16];//SBCS font 256 * 16( * 8)
+#ifdef __TINSPIRE__
+#include <memory>
+
+// Keep each DBCS lead byte's glyphs contiguous for FONTX and JEGA transfers.
+template <size_t glyph_size>
+class DBCSFontPages {
+	static constexpr size_t page_size = 256 * glyph_size;
+	std::unique_ptr<uint8_t[]> pages[256];
+public:
+	uint8_t &operator[](size_t offset) {
+		auto &page = pages[offset / page_size];
+		if (!page) {
+			page.reset(new (std::nothrow) uint8_t[page_size]());
+			if (!page) E_Exit("Out of memory loading DBCS font");
+		}
+		return page[offset % page_size];
+	}
+	void clear() {
+		for (auto &page : pages) page.reset();
+	}
+};
+extern DBCSFontPages<32> jfont_dbcs_16;
+extern DBCSFontPages<1> jfont_cache_dbcs_16;
+#else
 extern uint8_t jfont_dbcs_16[65536 * 32];//DBCS font 65536 * 16 * 2 (* 8)
+extern uint8_t jfont_cache_dbcs_16[];
+#endif
 void SVGA_Setup_JEGA(void);//Init JEGA and AX system area
 bool INT10_AX_SetCRTBIOSMode(Bitu mode);
 Bitu INT10_AX_GetCRTBIOSMode(void);

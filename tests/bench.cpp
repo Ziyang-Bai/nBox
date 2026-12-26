@@ -8,6 +8,8 @@
 
 #ifdef NBOX_X
 void IO_Init(), CPU_PreInit(), Init_RAM(), Init_PIC(), PAGING_Init(), FPU_Init();
+void Init_AddressLimitAndGateMask(), Init_MemoryAccessArray();
+void CPU_Core_Dynrec_Cache_Init(bool);
 #endif
 
 // Time a fixed amount of guest work with the calculator clock, outside the PIC throttle.
@@ -44,6 +46,8 @@ void RunBenchmark(Config &config)
 #ifdef NBOX_X
     IO_Init();
     CPU_PreInit();
+    Init_AddressLimitAndGateMask();
+    Init_MemoryAccessArray();
     Init_RAM();
     Init_PIC();
     PAGING_Init();
@@ -59,11 +63,28 @@ void RunBenchmark(Config &config)
     // fld1; fld1; faddp; fistp [0]; dec cx; jnz loop; mov ax,[0]; callback 1
     static const uint8_t floating[] = {0xd9,0xe8, 0xd9,0xe8, 0xde,0xc1, 0xdf,0x1e,0,0,
                                        0x49, 0x75,0xf3, 0xa1,0,0, 0xfe,0x38,1,0};
+    // fild dword [4]; fmul dword [8]; fdiv qword [16]; fistp word [0]
+    static const uint8_t muldiv[] = {0xdb,0x06,4,0, 0xd8,0x0e,8,0, 0xdc,0x36,16,0,
+                                     0xdf,0x1e,0,0, 0x49, 0x75,0xed, 0xa1,0,0, 0xfe,0x38,1,0};
+    // fild dword [4]; ficomp word [2]; read C3/C2/C0
+    static const uint8_t compare[] = {0xdb,0x06,4,0, 0xde,0x1e,2,0, 0x49, 0x75,0xf5,
+                                      0xdf,0xe0, 0x25,0,0x45, 0xfe,0x38,1,0};
+    // fild word [2]; fimul dword [4]; fistp dword [24]
+    static const uint8_t convert[] = {0xdf,0x06,2,0, 0xda,0x0e,4,0, 0xdb,0x1e,24,0,
+                                      0x49, 0x75,0xf1, 0xa1,24,0, 0xfe,0x38,1,0};
     uint8_t block[] = {0x05,3,0, 0x31,0xc2, 0xeb,1, 0x90};
     static const uint8_t stop[] = {0xfe,0x38,1,0};
     const unsigned blocks = 2048;
     MEM_BlockWrite(SegPhys(cs), integer, sizeof integer);
     MEM_BlockWrite(SegPhys(cs) + 64, floating, sizeof floating);
+    MEM_BlockWrite(SegPhys(cs) + 128, muldiv, sizeof muldiv);
+    MEM_BlockWrite(SegPhys(cs) + 192, compare, sizeof compare);
+    MEM_BlockWrite(SegPhys(cs) + 256, convert, sizeof convert);
+    mem_writew(SegPhys(ds) + 2, 3);
+    mem_writed(SegPhys(ds) + 4, uint32_t(-21));
+    mem_writed(SegPhys(ds) + 8, 0xc0800000); // -4.0f
+    mem_writed(SegPhys(ds) + 16, 0);
+    mem_writed(SegPhys(ds) + 20, 0x40000000); // 2.0
     // Jump over each page tail so neither core needs the cross-page interpreter.
     unsigned pos = 4096;
     for (unsigned i = 0; i < blocks; ++i) {
@@ -76,7 +97,7 @@ void RunBenchmark(Config &config)
     for (int i = 0; i < 2; ++i) {
         const char *core = i ? "dynamic" : "normal";
 #ifdef NBOX_X
-        if (i) CPU_Core_Dynrec_Init();
+        if (i) CPU_Core_Dynrec_Cache_Init(true);
 #endif
         cpudecoder = i ? CPU_Core_Dynrec_Run : CPU_Core_Normal_Run;
         run(0, 1, uint16_t(3 * 50000));
@@ -84,5 +105,8 @@ void RunBenchmark(Config &config)
         report(core, "x87", run(64, 2, 2));
         report(core, "first", run(4096, 1, blocks * 3));
         report(core, "repeat8", run(4096, 8, blocks * 3));
+        report(core, "x87-muldiv", run(128, 2, 42));
+        report(core, "x87-compare", run(192, 2, 0x0100));
+        report(core, "x87-int", run(256, 2, uint16_t(-63)));
     }
 }

@@ -7,7 +7,7 @@
 ## 模拟器核心
 
 - `nBOX.tns`：[DOSBox 0.74-3](https://deb.debian.org/debian/pool/main/d/dosbox/dosbox_0.74-3.orig.tar.gz)，Copyright (C) 2002–2018 [The DOSBox Team](vendor/dosbox/AUTHORS)。动态重编译核心的贡献者包括 crazyc、gulikoza 和 M-HT。
-- `nBOX-X.tns`：[DOSBox-X 2026.12.01](https://github.com/joncampbell123/dosbox-x/tree/9a9f97e98453ffc8fa5f270ad6a30b57c6f0a4fc)，Copyright (C) 2002–2021 The DOSBox Team、2011–2026 [The DOSBox-X Team](vendor/dosbox-x/AUTHORS)。另见[上游贡献名单](https://github.com/joncampbell123/dosbox-x/blob/9a9f97e98453ffc8fa5f270ad6a30b57c6f0a4fc/CREDITS.md)。`vendor/dosbox-x/src/` 中的 `dos/dev_con.h`、`dos/dos_programs.cpp`、`dos/drive_local.cpp` 和 `shell/shell_misc.cpp` 的输入处理使用了 DOSBox 0.74-3 的实现。
+- `nBOX-X.tns`：[DOSBox-X 2026.12.01](https://github.com/joncampbell123/dosbox-x/tree/9a9f97e98453ffc8fa5f270ad6a30b57c6f0a4fc)，Copyright (C) 2002–2021 The DOSBox Team、2011–2026 [The DOSBox-X Team](vendor/dosbox-x/AUTHORS)。参见[上游贡献名单和组件来源](vendor/dosbox-x/CREDITS.md)。
 
 `nBOX.tns` 还包含：
 
@@ -15,7 +15,9 @@
 - DOSBox OPL2/OPL3 模拟库，Copyright (C) 2002–2010 The DOSBox Team，源自 Ken Silverman 的 ADLIBEMU.C，Copyright (C) 1998–2001。[LGPL 2.1 或后续版本](licenses/LGPL-2.1.txt)；源码见 [opl.cpp](vendor/dosbox/src/hardware/opl.cpp) 和 [opl.h](vendor/dosbox/src/hardware/opl.h)。
 - Henrique Peron 的 FreeDOS [代码页](vendor/dosbox/src/dos/dos_codepages.h)和[键盘布局](vendor/dosbox/src/dos/dos_keyboard_layout_data.h)（GPL 2 或后续版本）。生成工具 CPIadd、UPX 和 FreeDOS KC 的署名保留在文件头。
 
-DOSBox-X 的 [CRC32 表](vendor/dosbox-x/src/dos/crc32.h)由 Gary S. Brown 提供（1986，允许不受限制地使用）。源码树另保留 Google 的 [GoogleTest](vendor/dosbox-x/include/gtest/gtest.h)、Aaron Giles 的 [CHD](vendor/dosbox-x/src/libs/libchdr/chd.h)（均为 BSD 三条款）及 Ryan C. Gordon 的 [SDL_sound](vendor/dosbox-x/src/libs/decoders/SDL_sound.h)（LGPL 2.1 或后续版本）头文件；这三个库不随程序链接。
+nBOX-X 链接了 Jörg Walter 的 [gui_tk](vendor/dosbox-x/src/libs/gui_tk/)，适用 [GPL 第 3 版或后续版本](licenses/GPL-3.0.txt)。
+
+nBOX-X 的光盘支持使用 Aaron Giles 的 [CHD](vendor/dosbox-x/src/libs/libchdr/chd.h)（BSD 三条款）和 Ryan C. Gordon 的 [SDL_sound](vendor/dosbox-x/src/libs/decoders/SDL_sound.h)（LGPL 2.1 或后续版本）。另见 [libpng 许可](vendor/dosbox-x/vs/libpng/LICENSE)和 [FreeType 许可](https://freetype.org/license.html)。
 
 ## 两版共用的运行库
 

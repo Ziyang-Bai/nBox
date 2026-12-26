@@ -1,8 +1,7 @@
-/* Modified for nBOX-X on 2026-12-18. */
 
 /* EXEPACK variables [https://moddingwiki.shikadi.net/wiki/Microsoft_EXEPACK#Games_using_EXEPACK] */
 #pragma pack(push,1)
-struct EXEPACKVARSv1 {
+typedef struct EXEPACKVARSv1 {
 	uint16_t	real_IP;
 	uint16_t	real_CS;
 	uint16_t	mem_start;
@@ -18,7 +17,7 @@ static_assert( sizeof(EXEPACKVARSv1) == 0x12, "oops" );
 
 /* older version of EXEPACK (Microsoft Flight Simulator 4) */
 #pragma pack(push,1)
-struct EXEPACKVARSv2 {
+typedef struct EXEPACKVARSv2 {
 	uint16_t	real_IP;
 	uint16_t	real_CS;
 	uint16_t	mem_start;

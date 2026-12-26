@@ -1,5 +1,3 @@
-/* Modified for nBOX-X on 2026-12-18. */
-
 /*
  *  Copyright (C) 2002-2021  The DOSBox Team
  *
@@ -194,11 +192,11 @@ enum ATICard {
 typedef Bitu				(LoopHandler)(void);
 
 extern Config*				control;
-constexpr SVGACards svgaCard = SVGA_None;
+extern SVGACards			svgaCard;
 extern ATICard				atiCard;
 extern S3Card				s3Card;
 extern HerculesCard			hercCard;
-constexpr MachineType machine = MCH_VGA;
+extern MachineType			machine;
 extern bool             SDLNetInited, uselfn;
 extern bool				mono_cga;
 extern bool				DEPRECATED mainline_compatible_mapping;

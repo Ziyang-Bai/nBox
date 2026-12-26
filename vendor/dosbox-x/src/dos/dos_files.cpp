@@ -1,5 +1,3 @@
-/* Modified for nBOX-X on 2026-12-18. */
-
 /*
  *  Copyright (C) 2002-2021  The DOSBox Team
  *
@@ -19,10 +17,14 @@
  */
 
 
+/* Modified for nBOX-X on 2026-12-23. */
 #include <string.h>
 #include <stdlib.h>
 #include <time.h>
 #include <ctype.h>
+#if defined(WIN32) && defined(__MINGW32__)
+# include <malloc.h>
+#endif
 
 #include "dosbox.h"
 #include "bios.h"
@@ -34,12 +36,13 @@
 #include "cross.h"
 #include "control.h"
 #include "support.h"
+#include "menu.h"
+#include "cdrom.h"
+#include "ide.h"
 #include "bios_disk.h"
+#include "imagedisk_eltorito.h"
 #include "callback.h"
 #include "timer.h"
-#ifdef __TINSPIRE__
-#include "SDL_timer.h"
-#endif
 
 #define DOS_FILESTART 4
 
@@ -50,8 +53,11 @@
 #define FCB_ERR_EOF     3
 #define FCB_ERR_WRITE   1
 
-static constexpr bool log_fileio = false;
-extern bool enable_share_exe;
+extern bool log_int21;
+extern bool log_fileio;
+extern bool enable_share_exe, enable_dbcs_tables;
+extern int dos_clipboard_device_access;
+extern const char *dos_clipboard_device_name;
 
 void DOS_AddDays(uint8_t days);
 
@@ -190,6 +196,12 @@ DOS_Drive * Drives[DOS_DRIVES] = {NULL};
 bool force_sfn = false;
 int sdrive = 0;
 
+/* This is the LFN filefind handle that is currently being used, with normal values between
+ * 0 and 254 for LFN calls. The value LFN_FILEFIND_INTERNAL and LFN_FILEFIND_IMG are used
+ * internally by LFN and image handling functions. For non-LFN calls the value is fixed to
+ * be LFN_FILEFIND_NONE as defined in drives.h. */
+int lfn_filefind_handle = LFN_FILEFIND_NONE;
+bool isDBCSCP(), isKanji1(uint8_t chr), shiftjis_lead_byte(int c);
 
 bool DOS_GetFileAttrEx(char const* const name, struct stat *status, uint8_t hdrive)
 {
@@ -203,6 +215,9 @@ bool DOS_GetFileAttrEx(char const* const name, struct stat *status, uint8_t hdri
 	return Drives[usehdrive?hdrive:drive]->GetFileAttrEx(fullname, status);
 }
 
+#if !defined(OSFREE)
+#include "dos_network2.h"
+#endif
 
 uint8_t DOS_GetDefaultDrive(void) {
 //	return DOS_SDA(DOS_SDA_SEG,DOS_SDA_OFS).GetDrive();
@@ -237,6 +252,25 @@ bool DOS_MakeName(char const * const name,char * const fullname,uint8_t * drive)
 				name_int[i+4]=0;
 				break;
 			} else if (i<10) name_int[i]=toupper(name_int[i]);
+#if !defined(OSFREE)
+# if defined(WIN32) && !(defined(__MINGW32__) && !defined(__MINGW64_VERSION_MAJOR))
+	} else if (Network_IsNetworkResource(name)) {
+		unsigned int j=0, k=name[0]=='"'?1:0;
+		if (strlen(name)==2+k||name[2+k]=='*'||name[2+k]=='?'||name[2+k]=='\\'||(strlen(name)==3+k&&name[2+k]=='"')) {
+			DOS_SetError(DOSERR_PATH_NOT_FOUND);
+			return false;
+		}
+		if (!strchr(name+k+2,'\\')) {
+			DOS_SetError(DOSERR_FILE_NOT_FOUND);
+			return false;
+		}
+		for (unsigned int i=0;i<strlen(name);i++)
+			if (name[i]!='"') fullname[j++]=name[i];
+		fullname[j]=0;
+		*drive=DOS_GetDefaultDrive();
+		return true;
+# endif
+#endif
 	}
 
     char tempdir[DOS_PATHLENGTH] = {};
@@ -269,6 +303,10 @@ bool DOS_MakeName(char const * const name,char * const fullname,uint8_t * drive)
 			else if (c==' ') continue; /* should be separator */
 		}
 		upname[w++]=(char)c;
+        if(((IS_PC98_ARCH && shiftjis_lead_byte(c)) || (isDBCSCP() && isKanji1(c))) && r < DOS_PATHLENGTH && name_int[r] != 0) {
+            /* The trailing byte is NOT ASCII and SHOULD NOT be converted to uppercase like ASCII */
+            upname[w++]=name_int[r++];
+        }
 	}
 	while (r>0 && name_int[r-1]==' ') r--;
 	if (r>=DOS_PATHLENGTH) { DOS_SetError(DOSERR_PATH_NOT_FOUND);return false; }
@@ -278,15 +316,21 @@ bool DOS_MakeName(char const * const name,char * const fullname,uint8_t * drive)
 	if (upname[0]!='\\') strcpy(fullname,Drives[*drive]->curdir);
 	else fullname[0]=0;
 	uint32_t lastdir=0;uint32_t t=0;
+	bool lead = false;
 	while (fullname[t]!=0) {
-		if ((fullname[t]=='\\') && (fullname[t+1]!=0)) lastdir=t;
+		if (lead) lead = false;
+		else if ((IS_PC98_ARCH && shiftjis_lead_byte(fullname[t])) || (isDBCSCP() && isKanji1(fullname[t]))) lead = true;
+		else if ((fullname[t]=='\\') && (fullname[t+1]!=0)) lastdir=t;
 		t++;
 	}
 	r=0;w=0;
 	tempdir[0]=0;
+	lead=false;
 	bool stop=false;
 	while (!stop) {
-		if ((upname[r]=='\\') || (upname[r]==0)){
+		if (lead) lead=false;
+		else if ((IS_PC98_ARCH && shiftjis_lead_byte(upname[r])) || (isDBCSCP() && isKanji1(upname[r]))) lead=true;
+		else if ((upname[r]=='\\') || (upname[r]==0)){
 			if (upname[r]==0) stop=true;
 			tempdir[w]=0;
 			if (tempdir[0]==0) { w=0;r++;continue;}
@@ -308,6 +352,13 @@ bool DOS_MakeName(char const * const name,char * const fullname,uint8_t * drive)
 				int32_t cDots = templen - 1;
 				for(iDown=(int32_t)strlen(fullname)-1;iDown>=0;iDown--) {
 					if(fullname[iDown]=='\\' || iDown==0) {
+                        if (iDown > 0 && (IS_PC98_ARCH || isDBCSCP())) {
+                            char c = fullname[iDown+1];
+                            fullname[iDown+1] = 0;
+                            char *p = strrchr_dbcs(fullname, '\\');
+                            fullname[iDown+1] = c;
+                            if (p==NULL || p-fullname<iDown) continue;
+                        }
 						lastdir = (uint32_t)iDown;
 						cDots--;
 						if(cDots==0)
@@ -316,8 +367,11 @@ bool DOS_MakeName(char const * const name,char * const fullname,uint8_t * drive)
 				}
 				fullname[lastdir]=0;
 				t=0;lastdir=0;
+				bool lead2 = false;
 				while (fullname[t]!=0) {
-					if ((fullname[t]=='\\') && (fullname[t+1]!=0)) lastdir=t;
+					if (lead2) lead2=false;
+					else if ((IS_PC98_ARCH && shiftjis_lead_byte(upname[r])) || (isDBCSCP() && isKanji1(upname[r]))) lead2=true;
+					else if ((fullname[t]=='\\') && (fullname[t+1]!=0)) lastdir=t;
 					t++;
 				}
 				tempdir[0]=0;
@@ -371,6 +425,14 @@ bool DOS_GetSFNPath(char const * const path,char * SFNPath,bool LFN) {
     char name[DOS_NAMELENGTH_ASCII], lname[LFN_NAMELENGTH];
     uint32_t size,hsize;uint16_t date;uint16_t time;uint8_t attr;
     if (!DOS_MakeName(path,fulldir,&drive)) return false;
+#if !defined(OSFREE)
+# if defined(WIN32) && !(defined(__MINGW32__) && !defined(__MINGW64_VERSION_MAJOR))
+	if (Network_IsNetworkResource(fulldir)) {
+		strcpy(SFNPath,fulldir);
+		return true;
+	}
+# endif
+#endif
     sprintf(SFNPath,"%c:\\",drive+'A');
     strcpy(LFNPath,SFNPath);
     p = fulldir;
@@ -378,8 +440,8 @@ bool DOS_GetSFNPath(char const * const path,char * SFNPath,bool LFN) {
 	RealPt save_dta=dos.dta();
 	dos.dta(dos.tables.tempdta);
 	DOS_DTA dta(dos.dta());
-
-    for (char *s = strchr(p,'\\'); s != NULL; s = strchr(p,'\\')) {
+	int fbak=lfn_filefind_handle;
+    for (char *s = strchr_dbcs(p,'\\'); s != NULL; s = strchr_dbcs(p,'\\')) {
 		*s = 0;
 		if (check_last_split_char(SFNPath, strlen(SFNPath), '\\'))
 			sprintf(pdir,"\"%s%s\"",SFNPath,p);
@@ -388,9 +450,9 @@ bool DOS_GetSFNPath(char const * const path,char * SFNPath,bool LFN) {
 		if (!strrchr(p,'*') && !strrchr(p,'?')) {
 			*s = '\\';
 			p = s + 1;
-
+			lfn_filefind_handle=LFN_FILEFIND_INTERNAL;
 			if (DOS_FindFirst(pdir,0xffff & DOS_ATTR_DIRECTORY & ~DOS_ATTR_VOLUME,false)) {
-
+				lfn_filefind_handle=fbak;
 				dta.GetResult(name,lname,size,hsize,date,time,attr);
 				strcat(SFNPath,name);
 				strcat(LFNPath,lname);
@@ -398,7 +460,7 @@ bool DOS_GetSFNPath(char const * const path,char * SFNPath,bool LFN) {
 				strcat(LFNPath,"\\");
 			}
 			else {
-
+				lfn_filefind_handle=fbak;
 				dos.dta(save_dta);
 				return false;
 			}
@@ -414,20 +476,20 @@ bool DOS_GetSFNPath(char const * const path,char * SFNPath,bool LFN) {
     }
     if (p) {
 		sprintf(pdir,"\"%s%s\"",SFNPath,p);
-
+		lfn_filefind_handle=LFN_FILEFIND_INTERNAL;
 		if (!strrchr(p,'*')&&!strrchr(p,'?')&&DOS_FindFirst(pdir,0xffff & ~DOS_ATTR_VOLUME,false)) {
 			dta.GetResult(name,lname,size,hsize,date,time,attr);
 			strcat(SFNPath,name);
 			strcat(LFNPath,lname);
         } else if (checkwat) {
-
+            lfn_filefind_handle=fbak;
             dos.dta(save_dta);
             return false;
 		} else {
 			strcat(SFNPath,p);
 			strcat(LFNPath,p);
 		}
-
+		lfn_filefind_handle=fbak;
     }
 	dos.dta(save_dta);
     if (LFN) strcpy(SFNPath,LFNPath);
@@ -497,6 +559,11 @@ bool DOS_MakeDir(char const * const dir) {
 	}
 	if (!DOS_MakeName(dir,fulldir,&drive)) return false;
 	while (strlen(fulldir)&&(*(fulldir+strlen(fulldir)-1)=='.'||*(fulldir+strlen(fulldir)-1)==' ')) *(fulldir+strlen(fulldir)-1)=0;
+#if !defined(OSFREE)
+# if defined(WIN32) && !(defined(__MINGW32__) && !defined(__MINGW64_VERSION_MAJOR))
+	if (Network_IsNetworkResource(dir)) return Network_MakeDir(dir);
+# endif
+#endif
 	if(Drives[drive]->MakeDir(fulldir)) return true;
 
 	/* Determine reason for failing */
@@ -515,6 +582,11 @@ bool DOS_RemoveDir(char const * const dir) {
 	uint8_t drive;char fulldir[DOS_PATHLENGTH];
 	if (!DOS_MakeName(dir,fulldir,&drive)) return false;
 	/* Check if exists */
+#if !defined(OSFREE)
+# if defined(WIN32) && !(defined(__MINGW32__) && !defined(__MINGW64_VERSION_MAJOR))
+	if (Network_IsNetworkResource(dir)) return Network_RemoveDir(dir);
+# endif
+#endif
 	if(!Drives[drive]->TestDir(fulldir)) {
 		DOS_SetError(DOSERR_PATH_NOT_FOUND);
 		return false;
@@ -537,11 +609,11 @@ bool DOS_RemoveDir(char const * const dir) {
 }
 
 static bool PathExists(char const * const name) {
-	const char* leading = strrchr((char *)name,'\\');
+	const char* leading = strrchr_dbcs((char *)name,'\\');
 	if(!leading) return true;
 	char temp[CROSS_LEN];
 	strcpy(temp,name);
-	char * lead = strrchr(temp,'\\');
+	char * lead = strrchr_dbcs(temp,'\\');
 	if (lead == temp) return true;
 	*lead = 0;
 	uint8_t drive;char fulldir[DOS_PATHLENGTH];
@@ -556,12 +628,30 @@ bool DOS_Rename(char const * const oldname,char const * const newname) {
 	if (!DOS_MakeName(oldname,fullold,&driveold)) return false;
 	if (!DOS_MakeName(newname,fullnew,&drivenew)) return false;
 	while (strlen(fullnew)&&(*(fullnew+strlen(fullnew)-1)=='.'||*(fullnew+strlen(fullnew)-1)==' ')) *(fullnew+strlen(fullnew)-1)=0;
+#if defined(WIN32) && !(defined(__MINGW32__) && !defined(__MINGW64_VERSION_MAJOR))
+ #if !defined(OSFREE)
+    if (Network_IsNetworkResource(oldname)) return Network_Rename(oldname,newname);
+ #endif
+#endif
 
 	/* No tricks with devices */
+	bool clip=false;
 	if ( (DOS_FindDevice(oldname) != DOS_DEVICES) ||
 	     (DOS_FindDevice(newname) != DOS_DEVICES) ) {
+        if (!control->SecureMode()&&(dos_clipboard_device_access==3||dos_clipboard_device_access==4)) {
+            if (DOS_FindDevice(oldname) == DOS_DEVICES) {
+                const char* find_last;
+                find_last=strrchr_dbcs(fullnew,'\\');
+                if (find_last==NULL) find_last=fullnew;
+                else find_last++;
+                if (!strcasecmp(find_last, *dos_clipboard_device_name?dos_clipboard_device_name:"CLIP$"))
+                    clip=true;
+            }
+        }
+		if (!clip) {
 			DOS_SetError(DOSERR_FILE_NOT_FOUND);
 			return false;
+		}
 	}
 	/* Must be on the same drive */
 	if(driveold != drivenew) {
@@ -586,6 +676,20 @@ bool DOS_Rename(char const * const oldname,char const * const newname) {
 		return false;
 	}
 
+#if defined (WIN32)
+	if (clip) {
+		uint16_t sourceHandle, targetHandle, toread = 0x8000;
+		static uint8_t buffer[0x8000];
+		bool failed = false;
+		if (DOS_OpenFile(oldname,OPEN_READ,&sourceHandle) && DOS_OpenFile(newname,OPEN_WRITE,&targetHandle)) {
+			do {
+				if (!DOS_ReadFile(sourceHandle,buffer,&toread) || !DOS_WriteFile(targetHandle,buffer,&toread)) failed=true;
+			} while (toread == 0x8000);
+			if (!DOS_CloseFile(sourceHandle)||!DOS_CloseFile(targetHandle)) failed=true;
+		} else failed=true;
+		if (!failed&&Drives[drivenew]->FileUnlink(fullold)) return true;
+	} else
+#endif
 
 	if (Drives[drivenew]->Rename(fullold,fullnew)) return true;
 	/* Rename failed despite checks => no access */
@@ -593,6 +697,7 @@ bool DOS_Rename(char const * const oldname,char const * const newname) {
 	return false;
 }
 
+bool forcelfn = false;
 bool DOS_FindFirst(const char * search,uint16_t attr,bool fcb_findfirst) {
 	LOG(LOG_FILES,LOG_NORMAL)("file search attributes %X name %s",attr,search);
 	DOS_DTA dta(dos.dta());
@@ -632,9 +737,18 @@ bool DOS_FindFirst(const char * search,uint16_t attr,bool fcb_findfirst) {
 	bool device = (DOS_FindDevice(search) != DOS_DEVICES);
 
 	/* Split the search in dir and pattern */
-
+	forcelfn = false;
 	char *find_last = NULL;
-	find_last = strrchr(fullsearch,'\\');
+#if defined(WIN32) && !(defined(__MINGW32__) && !defined(__MINGW64_VERSION_MAJOR))
+#if !defined(OSFREE)
+	bool net = Network_IsNetworkResource(search);
+	if (net) forcelfn = true;
+	char *p = net ? strchr_dbcs(fullsearch+(fullsearch[0]=='"'?3:2), '\\') : NULL;
+	find_last = strrchr_dbcs(p != NULL ? p + 1 : fullsearch, '\\');
+#endif
+#else
+	find_last = strrchr_dbcs(fullsearch,'\\');
+#endif
 	if (!find_last) {	/*No dir */
 		strcpy(pattern,fullsearch);
 		dir[0]=0;
@@ -643,6 +757,11 @@ bool DOS_FindFirst(const char * search,uint16_t attr,bool fcb_findfirst) {
 		strcpy(pattern,find_last+1);
 		strcpy(dir,fullsearch);
 	}
+#if defined(WIN32) && !(defined(__MINGW32__) && !defined(__MINGW64_VERSION_MAJOR))
+#if !defined(OSFREE)
+	if (!strlen(dir)&&Network_IsNetworkResource(pattern)) {forcelfn=false;return false;}
+#endif
+#endif
 
 	// Silence CHKDSK "Invalid sub-directory entry"
 	if (fcb_findfirst && !strcmp(search+1, ":????????.???") && attr==30) {
@@ -654,17 +773,22 @@ bool DOS_FindFirst(const char * search,uint16_t attr,bool fcb_findfirst) {
 
 	sdrive=drive;
 	dta.SetupSearch(drive,(uint8_t)attr,pattern);
-
+	forcelfn = false;
 
 	if(device) {
 		find_last = strrchr(pattern,'.');
 		if(find_last) *find_last = 0;
 		//TODO use current date and time
-		dta.SetResult(pattern,0,0,0,DOS_ATTR_DEVICE);
+		dta.SetResult(pattern,pattern,0,0,0,0,DOS_ATTR_DEVICE);
 		LOG(LOG_DOSMISC,LOG_WARN)("finding device %s",pattern);
 		return true;
 	}
 
+#if defined(WIN32) && !(defined(__MINGW32__) && !defined(__MINGW64_VERSION_MAJOR))
+#if !defined(OSFREE)
+	if (net) return Network_FindFirst(dir,dta);
+#endif
+#endif
 	if (Drives[drive]->FindFirst(dir,dta,fcb_findfirst)) return true;
 	return false;
 }
@@ -679,6 +803,12 @@ bool DOS_FindNext(void) {
 		DOS_SetError(DOSERR_NO_MORE_FILES); 
 		return false;
 	}
+#if defined(WIN32) && !(defined(__MINGW32__) && !defined(__MINGW64_VERSION_MAJOR))
+ #if !defined(OSFREE)
+    unsigned int pos = lfn_filefind_handle>=LFN_FILEFIND_MAX?dta.GetDirID():lfn_id[lfn_filefind_handle];
+	if (pos==65534) return Network_FindNext(dta);
+ #endif
+#endif
 	if (Drives[i]->FindNext(dta)) return true;
 	return false;
 }
@@ -687,6 +817,12 @@ bool DOS_FindNext(void) {
 bool DOS_ReadFile(uint16_t entry,uint8_t * data,uint16_t * amount,bool fcb) {
 
 //#if defined(WIN32) && !(defined(__MINGW32__) && !defined(__MINGW64_VERSION_MAJOR))
+#if defined(WIN32)
+#if !defined(OSFREE) && !defined(HX_DOS)
+    if(Network_IsActiveResource(entry))
+        return Network_ReadFile(entry, data, amount);
+#endif
+#endif
 
 	uint32_t handle = fcb?entry:RealHandle(entry);
 	if (handle>=DOS_FILES) {
@@ -710,6 +846,10 @@ bool DOS_ReadFile(uint16_t entry,uint8_t * data,uint16_t * amount,bool fcb) {
 */
 	uint16_t toread=*amount;
 	bool ret=Files[handle]->Read(data,&toread);
+#ifdef NBOX_X
+	if (ret && toread && Files[handle]->GetDrive() < DOS_DRIVES && Files[handle]->GetDrive() != ZDRIVE_NUM)
+		DiskActivity(false);
+#endif
 	*amount=toread;
 	return ret;
 }
@@ -717,6 +857,12 @@ bool DOS_ReadFile(uint16_t entry,uint8_t * data,uint16_t * amount,bool fcb) {
 bool DOS_WriteFile(uint16_t entry,const uint8_t * data,uint16_t * amount,bool fcb) {
 	if (dos_kernel_disabled) E_Exit("Attempt to write to DOS file handle while guest OS is running");
 
+#if defined(WIN32) && !(defined(__MINGW32__) && !defined(__MINGW64_VERSION_MAJOR))
+#if !defined(OSFREE)
+    if(Network_IsActiveResource(entry))
+        return Network_WriteFile(entry, data, amount);
+#endif
+#endif
 
 	uint32_t handle = fcb?entry:RealHandle(entry);
 	if (handle>=DOS_FILES) {
@@ -740,6 +886,10 @@ bool DOS_WriteFile(uint16_t entry,const uint8_t * data,uint16_t * amount,bool fc
 */
 	uint16_t towrite=*amount;
 	bool ret=Files[handle]->Write(data,&towrite);
+#ifdef NBOX_X
+	if (ret && towrite && Files[handle]->GetDrive() < DOS_DRIVES && Files[handle]->GetDrive() != ZDRIVE_NUM)
+		DiskActivity(true);
+#endif
 	*amount=towrite;
 	return ret;
 }
@@ -750,6 +900,12 @@ bool DOS_SeekFile(uint16_t entry,uint32_t * pos,uint32_t type,bool fcb) {
 		DOS_SetError(DOSERR_INVALID_HANDLE);
 		return false;
 	}
+#if defined(WIN32) && !(defined(__MINGW32__) && !defined(__MINGW64_VERSION_MAJOR))
+# if !defined(OSFREE)
+    if(Network_IsActiveResource(entry))
+		return Network_SeekFile(entry,pos,type);
+# endif
+#endif
 	if (!Files[handle] || !Files[handle]->IsOpen()) {
 		DOS_SetError(DOSERR_INVALID_HANDLE);
 		return false;
@@ -764,6 +920,12 @@ bool DOS_SeekFile(uint16_t entry,uint32_t * pos,uint32_t type,bool fcb) {
 
 /* ert, 20100711: Locking extensions */
 bool DOS_LockFile(uint16_t entry, uint8_t mode, uint32_t pos, uint32_t size) {
+#if defined(WIN32) && !(defined(__MINGW32__) && !defined(__MINGW64_VERSION_MAJOR))
+# if !defined(OSFREE)
+    if(Network_IsActiveResource(entry))
+        return Network_LockFile(entry, mode, pos, size);
+# endif
+#endif
     uint32_t handle = RealHandle(entry);
     if(handle >= DOS_FILES) {
         DOS_SetError(DOSERR_INVALID_HANDLE);
@@ -782,6 +944,12 @@ bool DOS_CloseFile(uint16_t entry, bool fcb, uint8_t * refcnt) {
 		DOS_SetError(DOSERR_INVALID_HANDLE);
 		return false;
 	}
+#if defined(WIN32) && !(defined(__MINGW32__) && !defined(__MINGW64_VERSION_MAJOR))
+# if !defined(OSFREE)
+    if(Network_IsActiveResource(entry))
+		return Network_CloseFile(entry);
+# endif
+#endif
 
     if ((Files && !Files[handle]) || !Files) {
 		DOS_SetError(DOSERR_INVALID_HANDLE);
@@ -814,6 +982,12 @@ bool DOS_FlushFile(uint16_t entry) {
 		DOS_SetError(DOSERR_INVALID_HANDLE);
 		return false;
 	}
+#if defined(WIN32) && !(defined(__MINGW32__) && !defined(__MINGW64_VERSION_MAJOR))
+ #if !defined(OSFREE)
+    if(Network_IsActiveResource(entry))
+		return Network_FlushFile(entry);
+ #endif
+#endif
 	if (!Files[handle] || !Files[handle]->IsOpen()) {
 		DOS_SetError(DOSERR_INVALID_HANDLE);
 		return false;
@@ -825,6 +999,9 @@ bool DOS_FlushFile(uint16_t entry) {
 	return true;
 }
 
+#if defined(OSFREE)
+bool openfile_deny_non_z=true;
+#endif
 
 bool DOS_CreateFile(char const * name,uint16_t attributes,uint16_t * entry,bool fcb) {
 	// Creation of a device is the same as opening it
@@ -837,8 +1014,22 @@ bool DOS_CreateFile(char const * name,uint16_t attributes,uint16_t * entry,bool 
 	DOS_PSP psp(dos.psp());
 	if (!DOS_MakeName(name,fullname,&drive)) return false;
 
+#if defined(OSFREE)
+	/* in OSFREE mode, only drive Z: is permitted */
+	if (drive != 25 && openfile_deny_non_z) {
+		LOG(LOG_FILES,LOG_NORMAL)("OSFREE policy: access denied to drive %c -> %s",drive+'A',fullname);
+		DOS_SetError(DOSERR_ACCESS_DENIED);
+		return false;
+	}
+#endif
 
 	while (strlen(fullname)&&(*(fullname+strlen(fullname)-1)=='.'||*(fullname+strlen(fullname)-1)==' ')) *(fullname+strlen(fullname)-1)=0;
+#if defined(WIN32) && !(defined(__MINGW32__) && !defined(__MINGW64_VERSION_MAJOR))
+# if !defined(OSFREE)
+    if(Network_IsNetworkResource(name))
+		return Network_CreateFile(name,attributes,entry);
+# endif
+#endif
 
 	/* Check for a free file handle */
 	uint8_t handle=(uint8_t)DOS_FILES;uint8_t i;
@@ -863,6 +1054,14 @@ bool DOS_CreateFile(char const * name,uint16_t attributes,uint16_t * entry,bool 
 		DOS_SetError(DOSERR_ACCESS_DENIED);
 		return false;
 	}
+#ifdef __TINSPIRE__
+	uint16_t old_attr;
+	if (!Drives[drive]->readonly && !(attributes & DOS_ATTR_VOLUME) &&
+	    Drives[drive]->GetFileAttr(fullname, &old_attr) && (old_attr & DOS_ATTR_READ_ONLY)) {
+		DOS_SetError(DOSERR_ACCESS_DENIED);
+		return false;
+	}
+#endif
 	bool foundit=Drives[drive]->FileCreate(&Files[handle],fullname,attributes);
 	if (foundit) { 
 		if (Files[handle]) {
@@ -871,6 +1070,9 @@ bool DOS_CreateFile(char const * name,uint16_t attributes,uint16_t * entry,bool 
 			Files[handle]->drive = drive;
 		}
 		if (!fcb) psp.SetFileHandle(*entry,handle);
+#ifdef NBOX_X
+		if (Files[handle] && drive != ZDRIVE_NUM) DiskActivity(true);
+#endif
 		if (Files[handle]) Drives[drive]->EmptyCache();
 		return true;
 	} else {
@@ -902,6 +1104,12 @@ bool DOS_OpenFile(char const * name,uint8_t flags,uint16_t * entry,bool fcb) {
 	uint8_t devnum = DOS_FindDevice(name);
 	bool device = (devnum != DOS_DEVICES);
 	if(!device && DOS_GetFileAttr(name,&attr)) {
+#ifdef __TINSPIRE__
+		if ((attr & DOS_ATTR_READ_ONLY) && ((flags & 0xf) == OPEN_WRITE || (flags & 0xf) == OPEN_READWRITE)) {
+			DOS_SetError(DOSERR_ACCESS_DENIED);
+			return false;
+		}
+#endif
 		//DON'T ALLOW directories to be opened. (skip test if file is device).
 		if((attr & DOS_ATTR_DIRECTORY) || (attr & DOS_ATTR_VOLUME)){
 			DOS_SetError(DOSERR_ACCESS_DENIED);
@@ -913,6 +1121,12 @@ bool DOS_OpenFile(char const * name,uint8_t flags,uint16_t * entry,bool fcb) {
 	/* First check if the name is correct */
 	if (!DOS_MakeName(name,fullname,&drive)) return false;
 
+#if defined(WIN32) && !(defined(__MINGW32__) && !defined(__MINGW64_VERSION_MAJOR))
+# if !defined(OSFREE)
+	if(Network_IsNetworkResource(name))
+		return Network_OpenFile(name,flags,entry);
+# endif
+#endif
 	uint8_t handle=255;		
 	/* Check for a free file handle */
 	for (i=0;i<DOS_FILES;i++) {
@@ -939,6 +1153,14 @@ bool DOS_OpenFile(char const * name,uint8_t flags,uint16_t * entry,bool fcb) {
 		else
 			Files[handle] = new DOS_Device(*Devices[devnum]);
 	} else {
+#if defined(OSFREE)
+		/* in OSFREE mode, only drive Z: is permitted */
+		if (drive != 25 && openfile_deny_non_z) {
+			LOG(LOG_FILES,LOG_NORMAL)("OSFREE policy: access denied to drive %c -> %s",drive+'A',fullname);
+			DOS_SetError(DOSERR_ACCESS_DENIED);
+			return false;
+		}
+#endif
 
 		uint16_t olderror=dos.errorcode;
 		dos.errorcode=0;
@@ -1030,6 +1252,20 @@ bool DOS_UnlinkFile(char const * const name) {
 	}
 	if (!DOS_MakeName(name,fullname,&drive)) return false;
 
+#if defined(OSFREE)
+	/* in OSFREE mode, only drive Z: is permitted */
+	if (drive != 25 && openfile_deny_non_z) {
+		LOG(LOG_FILES,LOG_NORMAL)("OSFREE policy: access denied to drive %c -> %s",drive+'A',fullname);
+		DOS_SetError(DOSERR_ACCESS_DENIED);
+		return false;
+	}
+#endif
+
+#if defined(WIN32) && !(defined(__MINGW32__) && !defined(__MINGW64_VERSION_MAJOR))
+# if !defined(OSFREE)
+    if (Network_IsNetworkResource(name)) return Network_UnlinkFile(name);
+# endif
+#endif
 
     /* A read-only file cannot be deleted. */
     if(!strchr(fullname, '*') && !strchr(fullname, '?')) { // Skip read-only checks for names including wildcards
@@ -1053,7 +1289,7 @@ bool DOS_UnlinkFile(char const * const name) {
 		}
 		if (!strchr(name,'\"')||!DOS_GetSFNPath(("\""+std::string(fullname)+"\"").c_str(), fname, false))
 			strcpy(fname, fullname);
-		char * find_last=strrchr(fname,'\\');
+		char * find_last=strrchr_dbcs(fname,'\\');
 		if (!find_last) {
 			dir[0]=0;
 			strcpy(pattern, fname);
@@ -1076,8 +1312,8 @@ bool DOS_UnlinkFile(char const * const name) {
 		if (!DOS_GetSFNPath(dir, spath, false)) strcpy(spath, dir);
 		if (!strlen(spath)||spath[strlen(spath)-1]!='\\') strcat(spath, "\\");
 		std::string pfull=std::string(spath)+std::string(pattern);
-
-
+		int fbak=lfn_filefind_handle;
+		lfn_filefind_handle=LFN_FILEFIND_INTERNAL;
 		bool ret=DOS_FindFirst(((pfull.length()&&pfull[0]=='"'?"":"\"")+pfull+(pfull.length()&&pfull[pfull.length()-1]=='"'?"":"\"")).c_str(),0xffu & ~DOS_ATTR_VOLUME & ~DOS_ATTR_DIRECTORY);
 		if (ret) do {
 			char find_name[DOS_NAMELENGTH_ASCII],lfind_name[LFN_NAMELENGTH];
@@ -1090,7 +1326,7 @@ bool DOS_UnlinkFile(char const * const name) {
 				cdirs.emplace_back(std::string(temp));
 			}
 		} while ((ret=DOS_FindNext())==true);
-
+		lfn_filefind_handle=fbak;
 		bool removed=false;
 		while (!cdirs.empty()) {
 			if (DOS_UnlinkFile(cdirs.begin()->c_str()))
@@ -1115,6 +1351,28 @@ bool DOS_UnlinkFile(char const * const name) {
 bool DOS_GetFileAttr(char const * const name,uint16_t * attr) {
 	char fullname[DOS_PATHLENGTH];uint8_t drive;
 	if (!DOS_MakeName(name,fullname,&drive)) return false;
+#if defined (WIN32)
+	if (!control->SecureMode()&&dos_clipboard_device_access) {
+        const char* find_last;
+		find_last=strrchr_dbcs(fullname,'\\');
+		if (find_last==NULL) find_last=fullname;
+		else find_last++;
+		if (!strcasecmp(find_last, *dos_clipboard_device_name?dos_clipboard_device_name:"CLIP$"))
+			return true;
+	}
+#if !(defined(__MINGW32__) && !defined(__MINGW64_VERSION_MAJOR))
+# if !defined(OSFREE)
+    if (Network_IsNetworkResource(name)) {
+		if (Network_GetFileAttr(name, attr)) {
+			return true;
+		} else {
+			DOS_SetError(DOSERR_FILE_NOT_FOUND);
+			return false;
+		}
+	}
+# endif
+#endif
+#endif
 
 	if (Drives[drive]->GetFileAttr(fullname,attr)) {
 		return true;
@@ -1133,6 +1391,25 @@ unsigned long DOS_GetCompressedFileSize(char const* const name)
 	return Drives[drive]->GetCompressedSize(fullname);
 }
 
+#if defined (WIN32)
+HANDLE DOS_CreateOpenFile(char const* const name)
+{
+	char fullname[DOS_PATHLENGTH];
+	uint8_t drive;
+	if (!DOS_MakeName(name, fullname, &drive))
+		return INVALID_HANDLE_VALUE;
+
+#if defined(OSFREE)
+	/* in OSFREE mode, only drive Z: is permitted */
+	if (drive != 25 && openfile_deny_non_z) {
+		LOG(LOG_FILES,LOG_NORMAL)("OSFREE policy: access denied to drive %c -> %s",drive+'A',fullname);
+		return INVALID_HANDLE_VALUE;
+	}
+#endif
+
+	return Drives[drive]->CreateOpenFile(fullname);
+}
+#endif
 
 bool DOS_SetFileAttr(char const * const name,uint16_t attr)
 // returns false when using on cdrom (stonekeep)
@@ -1140,8 +1417,16 @@ bool DOS_SetFileAttr(char const * const name,uint16_t attr)
 	char fullname[DOS_PATHLENGTH];uint8_t drive;
 	if (!DOS_MakeName(name,fullname,&drive)) return false;
 
+#if defined(OSFREE)
+	/* in OSFREE mode, only drive Z: is permitted */
+	if (drive != 25 && openfile_deny_non_z) {
+		LOG(LOG_FILES,LOG_NORMAL)("OSFREE policy: access denied to drive %c -> %s",drive+'A',fullname);
+		DOS_SetError(DOSERR_ACCESS_DENIED);
+		return false;
+	}
+#endif
 
-	if (Drives[drive]->readonly) {
+	if (strncmp(Drives[drive]->GetInfo(),"CDRom ",6)==0 || strncmp(Drives[drive]->GetInfo(),"isoDrive ",9)==0) {
 		DOS_SetError(DOSERR_ACCESS_DENIED);
 		return false;
 	}
@@ -1149,7 +1434,13 @@ bool DOS_SetFileAttr(char const * const name,uint16_t attr)
 	/* This function must prevent changing a file into a directory, volume label into a file, etc.
 	 * Also Windows 95 setup likes to create WINBOOT.INI as a file and then chattr it into a directory for some stupid reason. */
 	uint16_t old_attr;
+#if defined(WIN32) && !(defined(__MINGW32__) && !defined(__MINGW64_VERSION_MAJOR))
+# if !defined(OSFREE)
+    if ((Network_IsNetworkResource(name)&&!Network_GetFileAttr(name,&old_attr))||(!Network_IsNetworkResource(name)&&!Drives[drive]->GetFileAttr(fullname,&old_attr)))
+# endif
+#else
 	if (!Drives[drive]->GetFileAttr(fullname,&old_attr))
+#endif
 	{
 		DOS_SetError(DOSERR_FILE_NOT_FOUND);
 		return false;
@@ -1168,6 +1459,11 @@ bool DOS_SetFileAttr(char const * const name,uint16_t attr)
 
 	attr = (attr & ~attr_mask) | (old_attr & attr_mask);
 
+#if !defined(OSFREE)
+# if defined(WIN32) && !(defined(__MINGW32__) && !defined(__MINGW64_VERSION_MAJOR))
+    if (Network_IsNetworkResource(name)) return Network_SetFileAttr(name,attr);
+# endif
+#endif
 	return Drives[drive]->SetFileAttr(fullname,attr);
 }
 
@@ -1176,6 +1472,14 @@ bool DOS_Canonicalize(char const * const name,char * const big) {
 	uint8_t drive;
 	char fullname[DOS_PATHLENGTH];
 	if (!DOS_MakeName(name,fullname,&drive)) return false;
+#if !defined(OSFREE)
+# if defined(WIN32) && !(defined(__MINGW32__) && !defined(__MINGW64_VERSION_MAJOR))
+	if (Network_IsNetworkResource(name)) {
+        strcpy(&big[0], name);
+        return true;
+    }
+# endif
+#endif
 	big[0]=drive+'A';
 	big[1]=':';
 	big[2]='\\';
@@ -1183,12 +1487,17 @@ bool DOS_Canonicalize(char const * const name,char * const big) {
 	return true;
 }
 
+#ifdef _MSC_VER
+# define MIN(a,b) ((a) < (b) ? (a) : (b))
+# define MAX(a,b) ((a) > (b) ? (a) : (b))
+#else
 # ifndef MIN
 #  define MIN(a,b) std::min(a,b)
 # endif
 # ifndef MAX
 #  define MAX(a,b) std::max(a,b)
 # endif
+#endif
 
 /* Common routine to take larger allocation information (such as FAT32) and convert it to values
  * that are suitable for use with older DOS programs that pre-date FAT32 and partitions 2GB or larger. 
@@ -1214,8 +1523,8 @@ bool DOS_CommonFAT32FAT16DiskSpaceConv(
 
 	*bytes = bytes32;
 	*sectors = sectors32 * cdiv;
-	*clusters = (uint16_t)MIN(MIN(clusters32 / cdiv,clust2gb),uint32_t(0xFFFF));
-	*free = (uint16_t)MIN(MIN(free32 / cdiv,clust2gb),uint32_t(0xFFFF));
+        *clusters = (uint16_t)MIN(MIN(clusters32 / cdiv,clust2gb),uint32_t(0xFFFF));
+        *free = (uint16_t)MIN(MIN(free32 / cdiv,clust2gb),uint32_t(0xFFFF));
 	return true;
 }
 
@@ -1319,7 +1628,18 @@ bool DOS_ForceDuplicateEntry(uint16_t entry,uint16_t newentry) {
 }
 
 void initRand() {
-    srand(SDL_GetTicks());
+#ifdef WIN32
+    srand(GetTickCount());
+#elif defined(__TINSPIRE__)
+    srand((unsigned)time(nullptr) ^ GetTicks());
+#else
+    struct timespec ts;
+    unsigned theTick = 0U;
+    clock_gettime( CLOCK_REALTIME, &ts );
+    theTick  = ts.tv_nsec / 1000000;
+    theTick += ts.tv_sec * 1000;
+    srand(theTick);
+#endif
 }
 
 bool DOS_CreateTempFile(char * const name,uint16_t * entry) {
@@ -1399,6 +1719,9 @@ uint8_t FCB_Parsename(uint16_t seg,uint16_t offset,uint8_t parser ,char *string,
 	Bitu index=0;
 	uint8_t fill=' ';
 /* First get the old data from the fcb */
+#ifdef _MSC_VER
+#pragma pack (1)
+#endif
 	union {
 		struct {
 			char drive[2];
@@ -1407,6 +1730,9 @@ uint8_t FCB_Parsename(uint16_t seg,uint16_t offset,uint8_t parser ,char *string,
 		} GCC_ATTRIBUTE (packed) part;
 		char full[DOS_FCBNAME];
 	} fcb_name;
+#ifdef _MSC_VER
+#pragma pack()
+#endif
 	/* Get the old information from the previous fcb */
 	fcb.GetName(fcb_name.full);
 	fcb_name.part.drive[0]-='A'-1;fcb_name.part.drive[1]=0;
@@ -1447,6 +1773,19 @@ uint8_t FCB_Parsename(uint16_t seg,uint16_t offset,uint8_t parser ,char *string,
 	/* Copy the name */	
 	while (true) {
 		unsigned char nc = *reinterpret_cast<unsigned char*>(&string[0]);
+		if ((IS_PC98_ARCH && shiftjis_lead_byte(nc)) || (isDBCSCP() && isKanji1(nc))) {
+                /* Shift-JIS is NOT ASCII and SHOULD NOT be converted to uppercase like ASCII */
+                fcb_name.part.name[index]=(char)nc;
+                string++;
+                index++;
+                if (index >= 8) break;
+
+                /* should be trailing byte of Shift-JIS */
+                if (nc < 32 || nc >= 127) continue;
+
+                fcb_name.part.name[index]=(char)nc;
+            }
+		else
 		{
 			char ncs = (char)ascii_toupper(nc); //Should use DOS_ToUpper, but then more calls need to be changed.
 			if (ncs == '*') { //Handle *
@@ -1472,6 +1811,19 @@ checkext:
 	hasext=true;finished=false;fill=' ';index=0;
 	while (true) {
 		unsigned char nc = *reinterpret_cast<unsigned char*>(&string[0]);
+		if ((IS_PC98_ARCH && shiftjis_lead_byte(nc)) || (isDBCSCP() && isKanji1(nc))) {
+                /* DBCS is NOT ASCII and SHOULD NOT be converted to uppercase like ASCII */
+                fcb_name.part.ext[index]=(char)nc;
+                string++;
+                index++;
+                if (index >= 3) break;
+
+                /* should be trailing byte of DBCS character */
+                if (nc < 32u || nc >= 127u) continue;
+
+                fcb_name.part.ext[index]=(char)nc;
+            }
+		else
 		{
 			char ncs = (char)ascii_toupper(nc);
 			if (ncs == '*') { //Handle *
@@ -2062,8 +2414,8 @@ bool DOS_FCBRenameFile(uint16_t seg, uint16_t offset) {
         strcpy(dest_name, newname);
 
         /* Replace the ? characters in the source and destination names */
-        char* source_base = strrchr(source_name, '\\');
-        char* dest_base = strrchr(dest_name, '\\');
+        char* source_base = strrchr_dbcs(source_name, '\\');
+        char* dest_base = strrchr_dbcs(dest_name, '\\');
         if(source_base) source_base++;
         else source_base = source_name + 2; // Keep the FCB drive prefix
         if(dest_base) dest_base++;
@@ -2115,6 +2467,11 @@ void DOS_FCBSetRandomRecord(uint16_t seg, uint16_t offset) {
 bool DOS_FileExists(char const * const name) {
 	char fullname[DOS_PATHLENGTH];uint8_t drive;
 	if (!DOS_MakeName(name,fullname,&drive)) return false;
+#if !defined(OSFREE)
+# if defined(WIN32) && !(defined(__MINGW32__) && !defined(__MINGW64_VERSION_MAJOR))
+	if (Network_IsNetworkResource(name)) return Network_FileExists(fullname);
+# endif
+#endif
 	return Drives[drive]->FileExists(fullname);
 }
 
@@ -2147,6 +2504,12 @@ bool DOS_GetFileDate(uint16_t entry, uint16_t* otime, uint16_t* odate) {
 		DOS_SetError(DOSERR_INVALID_HANDLE);
 		return false;
 	}
+#if !defined(OSFREE)
+# if defined(WIN32) && !(defined(__MINGW32__) && !defined(__MINGW64_VERSION_MAJOR))
+	if(Network_IsActiveResource(entry))
+		return Network_GetFileDate(entry, otime, odate);
+# endif
+#endif
     if (!Files[handle] || !Files[handle]->IsOpen()) {
 		DOS_SetError(DOSERR_INVALID_HANDLE);
 		return false;
@@ -2167,6 +2530,12 @@ bool DOS_SetFileDate(uint16_t entry, uint16_t ntime, uint16_t ndate)
 		DOS_SetError(DOSERR_INVALID_HANDLE);
 		return false;
 	}
+#if !defined(OSFREE)
+# if defined(WIN32) && !(defined(__MINGW32__) && !defined(__MINGW64_VERSION_MAJOR))
+	if(Network_IsActiveResource(entry))
+		return Network_SetFileDate(entry, ntime, ndate);
+# endif
+#endif
 	if (!Files[handle]) {
 		DOS_SetError(DOSERR_INVALID_HANDLE);
 		return false;
@@ -2178,6 +2547,7 @@ bool DOS_SetFileDate(uint16_t entry, uint16_t ntime, uint16_t ndate)
 	return true;
 }
 
+extern int swapInDisksSpecificDrive;
 void DOS_SetupFiles (void) {
 	/* Setup the File Handles */
 	Files = new DOS_File * [DOS_FILES];
@@ -2190,5 +2560,653 @@ void DOS_SetupFiles (void) {
 		if (Drives[i]) DriveManager::UnmountDrive(i);
 		Drives[i]=nullptr;
 	}
+	for (int i=0; i<MAX_DISK_IMAGES; i++) {
+		if (imageDiskList[i]) {
+			delete imageDiskList[i];
+			imageDiskList[i] = NULL;
+		}
+	}
+	if (swapInDisksSpecificDrive != -1) {
+		for (size_t si=0;si < MAX_SWAPPABLE_DISKS;si++) {
+			if (diskSwap[si] != NULL) {
+				diskSwap[si]->Release();
+				diskSwap[si] = NULL;
+			}
+		}
+		swapInDisksSpecificDrive = -1;
+	}
 	Drives[25]=new Virtual_Drive();
+}
+
+// save state support
+void DOS_File::SaveState( std::ostream& stream )
+{
+	uint32_t file_namelen, seek_pos;
+
+
+	file_namelen = (uint32_t)strlen( name );
+	seek_pos = GetSeekPos();
+
+	//******************************************
+	//******************************************
+	//******************************************
+
+	// - pure data
+	WRITE_POD( &file_namelen, file_namelen );
+	WRITE_POD_SIZE( name, file_namelen );
+
+	WRITE_POD( &flags, flags );
+	WRITE_POD( &open, open );
+
+	WRITE_POD( &attr, attr );
+	WRITE_POD( &time, time );
+	WRITE_POD( &date, date );
+	WRITE_POD( &refCtr, refCtr );
+	WRITE_POD( &hdrive, hdrive );
+
+	//******************************************
+	//******************************************
+	//******************************************
+
+	// - reloc ptr
+	WRITE_POD( &seek_pos, seek_pos );
+}
+
+
+void DOS_File::LoadState( std::istream& stream, bool pop )
+{
+	uint32_t file_namelen, seek_pos;
+	char *file_name;
+
+	//******************************************
+	//******************************************
+	//******************************************
+
+	// - pure data
+	READ_POD( &file_namelen, file_namelen );
+	file_name = (char*)alloca( file_namelen * sizeof(char) );
+	READ_POD_SIZE( file_name, file_namelen );
+
+	READ_POD( &flags, flags );
+	READ_POD( &open, open );
+
+	READ_POD( &attr, attr );
+	READ_POD( &time, time );
+	READ_POD( &date, date );
+	READ_POD( &refCtr, refCtr );
+	READ_POD( &hdrive, hdrive );
+
+	//******************************************
+	//******************************************
+	//******************************************
+
+	// - reloc ptr
+	READ_POD( &seek_pos, seek_pos );
+
+	if (pop)
+		return;
+
+	if( open ) Seek( &seek_pos, DOS_SEEK_SET );
+	else Close();
+}
+
+extern bool dos_kernel_disabled;
+extern uint8_t ZDRIVE_NUM;
+struct Alloc {
+    uint16_t bytes_sector;
+    uint8_t sectors_cluster;
+    uint16_t total_clusters;
+    uint16_t free_clusters;
+    uint8_t mediaid;
+};
+Alloc lalloc, oalloc;
+struct Opts {
+    uint32_t bytesector;
+    uint32_t cylsector;
+    uint32_t headscyl;
+    uint32_t cylinders;
+    int mounttype;
+    uint8_t mediaid;
+    unsigned char CDROM_drive;
+    /* NOT `unsigned long`: that is 4 bytes on Windows (LLP64) and 8 on
+     * Linux/macOS (LP64), and this struct is written verbatim by WRITE_POD,
+     * so its size is part of the on-disk savestate format -- widening it
+     * makes a saved state unreadable on the other platform. A CD sector
+     * offset does not need more than 32 bits. */
+    uint32_t cdrom_sector_offset;
+    unsigned char floppy_emu_type;
+};
+Opts opts;
+char overlaydir[CROSS_LEN];
+void MSCDEX_SetCDInterface(int intNr, int forceCD);
+void POD_Save_DOS_Files( std::ostream& stream )
+{
+    char dinfo[256] = {0};
+    WRITE_POD( &ZDRIVE_NUM, ZDRIVE_NUM);
+	if (!dos_kernel_disabled) {
+		// 1. Do drives first (directories -> files)
+		// 2. Then files next
+
+		for( int i=2; i<DOS_DRIVES+2; i++ ) {
+            int lcv=i<DOS_DRIVES?i:i-DOS_DRIVES;
+			uint8_t drive_valid;
+
+			drive_valid = 0;
+			if(!Drives[lcv]) drive_valid = 0xff;
+
+			//**********************************************
+			//**********************************************
+			//**********************************************
+
+			// - reloc ptr
+			WRITE_POD( &drive_valid, drive_valid );
+			if( drive_valid == 0xff ) continue;
+
+            strcpy(dinfo, Drives[lcv]->GetInfo());
+            WRITE_POD( &dinfo, dinfo);
+            *overlaydir=0;
+            if (!strncmp(dinfo,"local directory ",16) || !strncmp(dinfo,"CDRom ",6) || !strncmp(dinfo,"PhysFS directory ",17) || !strncmp(dinfo,"PhysFS CDRom ",13) ) {
+                localDrive *ldp = dynamic_cast<localDrive*>(Drives[lcv]);
+#if !defined(OSFREE)
+                if (!ldp) ldp = dynamic_cast<cdromDrive*>(Drives[lcv]);
+                if (!ldp) ldp = dynamic_cast<physfsDrive*>(Drives[lcv]);
+#endif
+                if (ldp) {
+                    lalloc.bytes_sector=ldp->allocation.bytes_sector;
+                    lalloc.sectors_cluster=ldp->allocation.sectors_cluster;
+                    lalloc.total_clusters=ldp->allocation.total_clusters;
+                    lalloc.free_clusters=ldp->allocation.free_clusters;
+                    lalloc.mediaid=ldp->allocation.mediaid;
+                }
+                Overlay_Drive *odp = dynamic_cast<Overlay_Drive*>(Drives[lcv]);
+                if (odp) {
+                    strcpy(overlaydir,odp->getOverlaydir());
+                    oalloc.bytes_sector=odp->allocation.bytes_sector;
+                    oalloc.sectors_cluster=odp->allocation.sectors_cluster;
+                    oalloc.total_clusters=odp->allocation.total_clusters;
+                    oalloc.free_clusters=odp->allocation.free_clusters;
+                    oalloc.mediaid=odp->allocation.mediaid;
+                } else {
+#if !defined(OSFREE)
+                    physfsDrive *pdp = dynamic_cast<physfsDrive*>(Drives[lcv]);
+                    if (pdp && pdp->getOverlaydir())
+                        strcpy(overlaydir,pdp->getOverlaydir());
+#endif
+                }
+            } else if (!strncmp(dinfo,"fatDrive ",9)) {
+#if !defined(OSFREE)
+                fatDrive *fdp = dynamic_cast<fatDrive*>(Drives[lcv]);
+                if (fdp) {
+                    opts.bytesector=fdp->loadedDisk?fdp->loadedDisk->sector_size:fdp->opts.bytesector;
+                    opts.cylsector=fdp->loadedDisk?fdp->loadedDisk->sectors:fdp->opts.cylsector;
+                    opts.headscyl=fdp->loadedDisk?fdp->loadedDisk->heads:fdp->opts.headscyl;
+                    opts.cylinders=fdp->loadedDisk?fdp->loadedDisk->cylinders:fdp->opts.cylinders;
+                    opts.mounttype=fdp->opts.mounttype;
+                    opts.mediaid=fdp->GetMediaByte();
+                    opts.CDROM_drive=fdp->el.CDROM_drive;
+                    opts.cdrom_sector_offset=fdp->el.cdrom_sector_offset;
+                    opts.floppy_emu_type=fdp->el.floppy_emu_type;
+                }
+#endif
+            }
+
+            WRITE_POD( &overlaydir, overlaydir);
+            WRITE_POD( &lalloc, lalloc);
+            WRITE_POD( &oalloc, oalloc);
+            WRITE_POD( &opts, opts);
+			Drives[lcv]->SaveState(stream);
+		}
+
+		for( unsigned int lcv=0; lcv<DOS_FILES; lcv++ ) {
+			uint8_t file_valid;
+			char *file_name;
+			uint8_t file_namelen, file_drive, file_flags;
+
+			file_valid = 0;
+			if( !Files[lcv] || Files[lcv]->GetName() == NULL ) file_valid = 0xff;
+			else {
+				if( strcmp( Files[lcv]->GetName(), "NUL" ) == 0 ) file_valid = 0xfe;//earth 2140 needs this
+				if( strcmp( Files[lcv]->GetName(), "CON" ) == 0 ) file_valid = 0xfe;
+				if( strcmp( Files[lcv]->GetName(), "LPT1" ) == 0 ) file_valid = 0xfe;
+				if( strcmp( Files[lcv]->GetName(), "PRN" ) == 0 ) file_valid = 0xfe;
+				if( strcmp( Files[lcv]->GetName(), "AUX" ) == 0 ) file_valid = 0xfe;
+				if( strcmp( Files[lcv]->GetName(), "EMMXXXX0" ) == 0 ) file_valid = 0xfe;//raiden needs this
+			}
+
+			// - reloc ptr
+			WRITE_POD( &file_valid, file_valid );
+			// system files
+			if( file_valid == 0xff ) continue;
+			if( file_valid == 0xfe ) {
+				WRITE_POD( &Files[lcv]->refCtr, Files[lcv]->refCtr );
+				continue;
+			}
+
+			//**********************************************
+			//**********************************************
+			//**********************************************
+
+			file_namelen = (uint8_t)( strlen( Files[lcv]->name ) + 1 );
+			file_name = (char *) alloca( file_namelen );
+			strcpy( file_name, Files[lcv]->name );
+
+			file_drive = Files[lcv]->GetDrive();
+			file_flags = Files[lcv]->flags;
+
+			// - Drives->FileOpen vars (repeat copy)
+			WRITE_POD( &file_namelen, file_namelen );
+			WRITE_POD_SIZE( file_name, file_namelen );
+
+			WRITE_POD( &file_drive, file_drive );
+			WRITE_POD( &file_flags, file_flags );
+
+			Files[lcv]->SaveState(stream);
+		}
+	} else {
+        for( int i=2; i<DOS_DRIVES+2; i++ ) {
+            int lcv=i<DOS_DRIVES?i:i-DOS_DRIVES;
+			uint8_t drive_valid;
+			drive_valid = 0;
+			if(!Drives[lcv]) drive_valid = 0xff;
+			WRITE_POD( &drive_valid, drive_valid );
+			if( drive_valid == 0xff ) continue;
+            strcpy(dinfo, Drives[lcv]->GetInfo());
+            WRITE_POD( &dinfo, dinfo);
+        }
+    }
+
+    for (int i=2; i<MAX_DISK_IMAGES+2; i++) {
+        int d=i<MAX_DISK_IMAGES?i:i-MAX_DISK_IMAGES;
+        bool valid=imageDiskList[d]!=NULL;
+        WRITE_POD( &valid, valid );
+        if (!valid) continue;
+        char diskname[256];
+        imageDiskElToritoFloppy *image = dynamic_cast<imageDiskElToritoFloppy *>(imageDiskList[d]);
+        strcpy(diskname, image!=NULL?"El Torito floppy drive":imageDiskList[d]->diskname.c_str());
+        WRITE_POD( &diskname, diskname );
+        if (image!=NULL) {
+            opts.CDROM_drive=image->CDROM_drive;
+            opts.cdrom_sector_offset=image->cdrom_sector_offset;
+            opts.floppy_emu_type=image->floppy_type;
+            opts.mounttype=1;
+        } else {
+            imageDiskMemory* idmem = dynamic_cast<imageDiskMemory *>(imageDiskList[d]);
+            imageDiskVHD* idvhd = dynamic_cast<imageDiskVHD *>(imageDiskList[d]);
+            if (idmem!=NULL)
+                opts.mounttype=2;
+            else if (idvhd!=NULL)
+                opts.mounttype=3;
+            else {
+                opts.bytesector=imageDiskList[d]->sector_size;
+                opts.cylsector=imageDiskList[d]->sectors;
+                opts.headscyl=imageDiskList[d]->heads;
+                opts.cylinders=imageDiskList[d]->cylinders;
+                opts.mounttype=0;
+            }
+        }
+        WRITE_POD( &opts, opts);
+    }
+}
+
+void DOS_EnableDriveMenu(char drv);
+void IDE_Auto(signed char &index,bool &slave);
+bool AttachToBiosByLetter(imageDisk* image, const char drive);
+bool AttachToBiosAndIdeByLetter(imageDisk* image, const char drive, const unsigned char ide_index, const bool ide_slave);
+#if !defined(OSFREE)
+imageDiskMemory* CreateRamDrive(Bitu sizes[], const int reserved_cylinders, const bool forceFloppy, Program* obj);
+#endif
+
+void unmount(int lcv) {
+    if (!Drives[lcv] || lcv>=DOS_DRIVES-1) return;
+    const isoDrive* cdrom = dynamic_cast<isoDrive*>(Drives[lcv]);
+    if (DriveManager::UnmountDrive(lcv) == 0) {
+        if (cdrom) IDE_CDROM_Detach(lcv);
+        Drives[lcv]=nullptr;
+        DOS_EnableDriveMenu('A'+lcv);
+        mem_writeb(Real2Phys(dos.tables.mediaid)+lcv*dos.tables.dpb_size,0);
+    }
+}
+
+void POD_Load_DOS_Files( std::istream& stream )
+{
+    char dinfo[256];
+    std::vector<int> clist;
+    clist.clear();
+    uint8_t ZDRIVE_CUR = ZDRIVE_NUM;
+    READ_POD( &ZDRIVE_NUM, ZDRIVE_NUM);
+	if (!dos_kernel_disabled) {
+        if (ZDRIVE_CUR != ZDRIVE_NUM) {
+            Drives[ZDRIVE_NUM] = Drives[ZDRIVE_CUR];
+            Drives[ZDRIVE_CUR] = nullptr;
+        }
+		// 1. Do drives first (directories -> files)
+		// 2. Then files next
+
+		for( int i=2; i<DOS_DRIVES+2; i++ ) {
+            int lcv=i<DOS_DRIVES?i:i-DOS_DRIVES;
+			uint8_t drive_valid;
+
+			// - reloc ptr
+			READ_POD( &drive_valid, drive_valid );
+			if( drive_valid == 0xff ) {
+                if (Drives[lcv] && lcv<DOS_DRIVES-1) unmount(lcv);
+                continue;
+            }
+
+            READ_POD( &dinfo, dinfo);
+            READ_POD( &overlaydir, overlaydir);
+            READ_POD( &lalloc, lalloc);
+            READ_POD( &oalloc, oalloc);
+            READ_POD( &opts, opts);
+#if !defined(WIN32)
+            /* The mount path is stored verbatim, so a state saved on Windows
+             * carries '\' separators. The code below unmounts the current
+             * drive and rebuilds it from this string, so without translation
+             * the new drive's base directory is a name containing a literal
+             * backslash. localDrive does not validate it, so nothing is
+             * logged and the guest simply fails every file access.
+             *
+             * Bounded by sizeof: READ_POD fills these buffers straight from
+             * the file and does not guarantee a terminator. */
+            for (size_t q = 0; q < sizeof(dinfo) && dinfo[q]; q++)
+                if (dinfo[q] == '\\') dinfo[q] = CROSS_FILESPLIT;
+            for (size_t q = 0; q < sizeof(overlaydir) && overlaydir[q]; q++)
+                if (overlaydir[q] == '\\') overlaydir[q] = CROSS_FILESPLIT;
+#endif
+            if( Drives[lcv] && strcasecmp(Drives[lcv]->info, dinfo) && (!strncmp(dinfo,"local directory ",16) || !strncmp(dinfo,"CDRom ",6) || !strncmp(dinfo,"PhysFS directory ",17) || !strncmp(dinfo,"PhysFS CDRom ",13) || (!strncmp(dinfo,"isoDrive ",9) || !strncmp(dinfo,"fatDrive ",9))))
+                unmount(lcv);
+            if( !Drives[lcv] ) {
+                std::vector<std::string> options;
+                if (!strncmp(dinfo,"local directory ",16)) {
+                    Drives[lcv]=new localDrive(dinfo+16,lalloc.bytes_sector,lalloc.sectors_cluster,lalloc.total_clusters,lalloc.free_clusters,lalloc.mediaid,options);
+                    if (Drives[lcv]) {
+                        DOS_EnableDriveMenu('A'+lcv);
+                        mem_writeb(Real2Phys(dos.tables.mediaid)+lcv*dos.tables.dpb_size,lalloc.mediaid);
+#if !defined(OSFREE)
+                        if (strlen(overlaydir)) {
+                            uint8_t error = 0;
+                            Drives[lcv]=new Overlay_Drive(dynamic_cast<localDrive*>(Drives[lcv])->getBasedir(),overlaydir,oalloc.bytes_sector,oalloc.sectors_cluster,oalloc.total_clusters,oalloc.free_clusters,oalloc.mediaid,error,options);
+                        }
+#endif
+                    } else
+                        LOG_MSG("Error: Cannot restore drive from directory %s\n", dinfo+16);
+                } else if (!strncmp(dinfo,"CDRom ",6) || !strncmp(dinfo,"PhysFS CDRom ",13)) {
+                    int num = -1;
+                    int error = 0;
+                    int id, major, minor;
+                    DOSBox_CheckOS(id, major, minor);
+                    if ((id==VER_PLATFORM_WIN32_NT) && (major>5))
+                        MSCDEX_SetCDInterface(CDROM_USE_IOCTL_DX, num);
+                    else
+                        MSCDEX_SetCDInterface(CDROM_USE_IOCTL_DIO, num);
+                    if (!strncmp(dinfo,"PhysFS CDRom ",13)) {
+#if !defined(OSFREE)
+                        std::string str=std::string(dinfo+13);
+                        std::size_t found=str.find(", ");
+                        if (found!=std::string::npos)
+                            str=str.substr(0,found);
+                        Drives[lcv] = new physfscdromDrive('A'+lcv,(":"+str+"\\").c_str(),lalloc.bytes_sector,lalloc.sectors_cluster,lalloc.total_clusters,0,lalloc.mediaid,error,options);
+#else
+                        LOG_MSG("Physfs CDROM not supported");
+#endif
+                    } else {
+#if !defined(OSFREE)
+                        Drives[lcv] = new cdromDrive('A'+lcv,dinfo+6,lalloc.bytes_sector,lalloc.sectors_cluster,lalloc.total_clusters,lalloc.free_clusters,lalloc.mediaid,error,options);
+#endif
+                    }
+                    if (Drives[lcv]) {
+                        DOS_EnableDriveMenu('A'+lcv);
+                        mem_writeb(Real2Phys(dos.tables.mediaid)+lcv*dos.tables.dpb_size,lalloc.mediaid);
+                    } else
+                        LOG_MSG("Error: Cannot restore drive from directory %s\n", dinfo+6);
+                } else if (!strncmp(dinfo,"PhysFS directory ",17)) {
+#if !defined(OSFREE)
+                    int error = 0;
+                    std::string str=std::string(dinfo+17);
+                    std::size_t found=str.find(", ");
+                    if (found!=std::string::npos)
+                        str=str.substr(0,found);
+                    Drives[lcv]=new physfsDrive('A'+lcv,(":"+str+"\\").c_str(),lalloc.bytes_sector,lalloc.sectors_cluster,lalloc.total_clusters,lalloc.free_clusters,lalloc.mediaid,error,options);
+                    if (Drives[lcv]) {
+                        if (strlen(overlaydir)) dynamic_cast<physfsDrive*>(Drives[lcv])->setOverlaydir(overlaydir);
+                        DOS_EnableDriveMenu('A'+lcv);
+                        mem_writeb(Real2Phys(dos.tables.mediaid)+lcv*dos.tables.dpb_size,lalloc.mediaid);
+                    } else
+                        LOG_MSG("Error: Cannot restore drive from directory %s\n", dinfo+16);
+#else
+                    LOG_MSG("Physfs not supported");
+#endif
+                } else if (!strncmp(dinfo,"isoDrive ",9) && *(dinfo+9)) {
+                    MSCDEX_SetCDInterface(CDROM_USE_SDL, -1);
+                    uint8_t mediaid = 0xF8;
+                    int error = -1;
+                    isoDrive* newDrive = new isoDrive('A'+lcv, dinfo+9, mediaid, error, options);
+                    if (!error) {
+                        Drives[lcv] = newDrive;
+                        DriveManager::AppendDisk(lcv, newDrive);
+                        DriveManager::InitializeDrive(lcv);
+                        DOS_EnableDriveMenu('A'+lcv);
+                        mem_writeb(Real2Phys(dos.tables.mediaid) + lcv*dos.tables.dpb_size, mediaid);
+                        clist.push_back(lcv);
+                    }
+                } else if (!strncmp(dinfo,"fatDrive ",9)) {
+#if !defined(OSFREE)
+                    fatDrive* newDrive = NULL;
+                    Bitu sizes[4] = { 0,0,0,0 };
+                    if (opts.mounttype==1) {
+                        imageDisk * newImage = new imageDiskElToritoFloppy((unsigned char)opts.CDROM_drive, opts.cdrom_sector_offset, opts.floppy_emu_type);
+                        if (newImage != NULL) {
+                            newImage->Addref();
+                            newDrive = new fatDrive(newImage, options);
+                            newImage->Release();
+                        } else
+                            LOG_MSG("Error: Cannot restore drive from El Torito floppy image.\n");
+
+                    } else if (opts.mounttype==2) {
+                        imageDiskMemory* image = CreateRamDrive(sizes, 0, lcv < 2 && sizes[0] == 0, NULL);
+                        if (image != NULL && image->Format() == 0x00) {
+                            image->Addref();
+                            newDrive = new fatDrive(image, options);
+                            image->Release();
+                        }
+                    } else if (opts.mounttype==3 && *(dinfo+9)) {
+                        imageDisk* vhdImage = NULL;
+                        if (imageDiskVHD::Open(dinfo+9, false, &vhdImage)==imageDiskVHD::OPEN_SUCCESS)
+                            newDrive = new fatDrive(vhdImage, options);
+                        vhdImage = NULL;
+                    } else if (!opts.mounttype && *(dinfo+9))
+                        newDrive = new fatDrive(dinfo+9, opts.bytesector, opts.cylsector, opts.headscyl, opts.cylinders, options);
+                    if (newDrive && newDrive->created_successfully) {
+                        Drives[lcv] = newDrive;
+                        DriveManager::AppendDisk(lcv, newDrive);
+                        DriveManager::InitializeDrive(lcv);
+                        DOS_EnableDriveMenu('A'+lcv);
+                        mem_writeb(Real2Phys(dos.tables.mediaid) + lcv*dos.tables.dpb_size, opts.mediaid);
+                    } else if ((!opts.mounttype || opts.mounttype==3) && *(dinfo+9))
+                        LOG_MSG("Error: Cannot restore drive from image file %s\n", dinfo+9);
+#endif
+                }
+            }
+			if( Drives[lcv] ) Drives[lcv]->LoadState(stream);
+		}
+
+		//Alien Carnage - game creates and unlinks temp files
+		//Here are two situations
+		//1. Game already unlinked temp file, but information about file is still in Files[] and we saved it. In this case we must only pop old data from stream by loading. This is fixed.
+		//2. Game still did not unlink file, We saved this information. Then was game restarted and temp files were removed. Then we try load save state, but we don't have temp file. This is not fixed
+		DOS_File *dummy = NULL;
+
+		for( unsigned int lcv=0; lcv<DOS_FILES; lcv++ ) {
+			uint8_t file_valid;
+			char *file_name;
+			uint8_t file_namelen, file_drive, file_flags;
+
+			// - reloc ptr
+			READ_POD( &file_valid, file_valid );
+			// ignore system files
+			if( file_valid == 0xfe ) {
+				READ_POD( &Files[lcv]->refCtr, Files[lcv]->refCtr );
+				continue;
+			}
+
+			// Detach any live pre-restore file object from this slot before loading
+			// the saved entry. Closing/deleting the current object here can crash
+			// during same-session restore for active protected-mode titles.
+			if( Files[lcv] && Files[lcv]->GetName() != NULL ) {
+				// invalid file state - abort
+				if( strcmp( Files[lcv]->GetName(), "NUL" ) == 0 ) break;
+				if( strcmp( Files[lcv]->GetName(), "CON" ) == 0 ) break;
+				if( strcmp( Files[lcv]->GetName(), "LPT1" ) == 0 ) break;
+				if( strcmp( Files[lcv]->GetName(), "PRN" ) == 0 ) break;
+				if( strcmp( Files[lcv]->GetName(), "AUX" ) == 0 ) break;
+				if( strcmp( Files[lcv]->GetName(), "EMMXXXX0" ) == 0 ) break;//raiden needs this
+				Files[lcv]=nullptr;
+			}
+
+			// ignore NULL file
+			if( file_valid == 0xff ) continue;
+
+			//**********************************************
+			//**********************************************
+			//**********************************************
+
+			// - Drives->FileOpen vars (repeat copy)
+
+			READ_POD( &file_namelen, file_namelen );
+			file_name = (char *) alloca( file_namelen );
+			READ_POD_SIZE( file_name, file_namelen );
+
+			READ_POD( &file_drive, file_drive );
+			READ_POD( &file_flags, file_flags );
+
+
+			// NOTE: Must open regardless to get 'new' DOS_File class
+			if (file_drive >= DOS_DRIVES || Drives[file_drive] == nullptr) {
+				LOG_MSG("WARNING: Save-state restore skipped file handle %u for drive %u ('%s'): drive entry missing during DOS file restore",
+					(unsigned int)lcv,
+					(unsigned int)file_drive,
+					file_name);
+				Files[lcv] = nullptr;
+			}
+			else {
+				Drives[file_drive]->FileOpen( &Files[lcv], file_name, file_flags );
+			}
+
+			if( Files[lcv] ) {
+				Files[lcv]->LoadState(stream, false);
+			} else {
+				//Alien carnage ->pop data for invalid file from stream
+				if (dummy == NULL) {
+					dummy = new LocalFile();
+				}
+				dummy->LoadState(stream, true);
+			};
+		}
+
+		if (dummy != NULL) {
+			delete dummy;
+		}
+	} else {
+        for( int i=2; i<DOS_DRIVES+2; i++ ) {
+            int lcv=i<DOS_DRIVES?i:i-DOS_DRIVES;
+			uint8_t drive_valid;
+
+			READ_POD( &drive_valid, drive_valid );
+			if( drive_valid == 0xff ) {
+                if (Drives[lcv]) unmount(lcv);
+                continue;
+            }
+            READ_POD( &dinfo, dinfo);
+            if( Drives[lcv] && strcasecmp(Drives[lcv]->info, dinfo))
+                unmount(lcv);
+            if (!Drives[lcv] && !strncmp(dinfo,"isoDrive ",9)) {
+                std::vector<std::string> options;
+                MSCDEX_SetCDInterface(CDROM_USE_SDL, -1);
+                uint8_t mediaid = 0xF8;
+                int error = -1;
+                isoDrive* newDrive = new isoDrive('A'+lcv, dinfo+9, mediaid, error, options);
+                if (!error) {
+                    Drives[lcv] = newDrive;
+                    DriveManager::AppendDisk(lcv, newDrive);
+                    DriveManager::InitializeDrive(lcv);
+                    mem_writeb(Real2Phys(dos.tables.mediaid) + lcv*dos.tables.dpb_size, mediaid);
+                    clist.push_back(lcv);
+                }
+            }
+        }
+    }
+
+    for (int i=2; i<MAX_DISK_IMAGES+2; i++) {
+        int d=i<MAX_DISK_IMAGES?i:i-MAX_DISK_IMAGES;
+        bool ide_slave = false;
+        signed char ide_index = -1;
+        bool valid=false;
+        READ_POD( &valid, valid );
+        if (!valid) {
+            if (imageDiskList[d]) {
+                if (d > 1) IDE_Hard_Disk_Detach(d);
+                imageDiskList[d]->Release();
+                imageDiskList[d] = NULL;
+                imageDiskChange[d] = true;
+            }
+            if (i==MAX_DISK_IMAGES-1)
+                for (auto &it : clist) {
+                    ide_slave = false;
+                    ide_index = -1;
+                    IDE_Auto(ide_index,ide_slave);
+                    if (ide_index >= 0) IDE_CDROM_Attach(ide_index, ide_slave, it);
+                }
+            continue;
+        }
+        char diskname[256];
+        READ_POD( &diskname, diskname );
+        READ_POD( &opts, opts);
+        Bitu sizes[4] = { 0,0,0,0 };
+        ide_slave = false;
+        ide_index = -1;
+        IDE_Auto(ide_index,ide_slave);
+        if( imageDiskList[d] && ((opts.mounttype==1 && dynamic_cast<imageDiskElToritoFloppy *>(imageDiskList[d])==NULL) || (opts.mounttype!=1 && strcasecmp(imageDiskList[d]->diskname.c_str(), diskname )))) {
+            if (d > 1) IDE_Hard_Disk_Detach(d);
+            imageDiskList[d]->Release();
+            imageDiskList[d] = NULL;
+            imageDiskChange[d] = true;
+        }
+        if (imageDiskList[d])
+            ;
+        else if (opts.mounttype==1) {
+            imageDisk * image = new imageDiskElToritoFloppy((unsigned char)opts.CDROM_drive, opts.cdrom_sector_offset, opts.floppy_emu_type);
+            if (image) AttachToBiosByLetter(image, 'A'+d);
+            else LOG_MSG("Warning: Cannot restore drive number from El Torito floppy image.\n");
+        } else if (opts.mounttype==2) {
+#if !defined(OSFREE)
+            imageDiskMemory* image = CreateRamDrive(sizes, 0, d < 2 && sizes[0] == 0, NULL);
+            if (image != NULL && image->Format() == 0x00) AttachToBiosAndIdeByLetter(image, d, (unsigned char)ide_index, ide_slave);
+#endif
+        } else if (opts.mounttype==3 && *diskname) {
+            imageDisk* image = NULL;
+            if (imageDiskVHD::Open(diskname, false, &image)==imageDiskVHD::OPEN_SUCCESS)
+                AttachToBiosAndIdeByLetter(image, 'A'+d, (unsigned char)ide_index, ide_slave);
+            else
+                LOG_MSG("Warning: Cannot restore drive number from image file %s\n", diskname);
+            image = NULL;
+        } else if (!opts.mounttype && *diskname) {
+#if !defined(OSFREE)
+            std::vector<std::string> options;
+            fatDrive* newDrive = new fatDrive(diskname, opts.bytesector, opts.cylsector, opts.headscyl, opts.cylinders, options);
+            if (newDrive->created_successfully) {
+                imageDisk* image = newDrive->loadedDisk;
+                AttachToBiosAndIdeByLetter(image, 'A'+d, (unsigned char)ide_index, ide_slave);
+            } else
+                LOG_MSG("Warning: Cannot restore drive number from image file %s\n", diskname);
+            if (newDrive) delete newDrive;
+#endif
+        }
+        if (i==MAX_DISK_IMAGES-1)
+            for (auto &it : clist) {
+                ide_slave = false;
+                ide_index = -1;
+                IDE_Auto(ide_index,ide_slave);
+                if (ide_index >= 0) IDE_CDROM_Attach(ide_index, ide_slave, it);
+            }
+    }
 }

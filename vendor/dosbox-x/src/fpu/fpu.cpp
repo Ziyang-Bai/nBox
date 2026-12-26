@@ -121,7 +121,8 @@ static void fpu_PushReal(const FPU_Reg_32& source)
     const auto signaling_nan = IsSNaN(source);
     float80::convertFrom(value, source);
     if (signaling_nan) float80::setQuietBit(value);
-    fpu_Push(value);
+    if (IsNaN(source)) fpu_Push(value);
+    else fpu_PushExact(value, source.v);
     fpu_detail::RaiseLoadExceptions(denormal, signaling_nan);
 }
 
@@ -167,28 +168,20 @@ void FPU_F2XM1()
 #if C_FPU_X86
     FPUD_TRIG(f2xm1)
 #else
-    if constexpr (FE_ALL_EXCEPT != 0) std::feclearexcept(FE_ALL_EXCEPT);
+    fpu_detail::ClearHostExceptions();
   #ifdef HAS_LONG_DOUBLE
     fpu.regs_80[TOP].v = std::expm1(fpu.regs_80[TOP].v * std::log(2.0L));
   #else
     fpu.use80[TOP] = false;
     fpu.regs[TOP].v = std::expm1(fpu.regs[TOP].v * std::log(2.0));
   #endif
-    if constexpr (FE_ALL_EXCEPT != 0) fpu_detail::SetStatusFromHostExceptions();
+    fpu_detail::SetStatusFromHostExceptions();
 #endif
 
     if (fpu_detail::CheckException()) return;
 }
 
-static bool NormalOperand(int op)
-{
-    // Widening a denormal memory operand can make the register value normal.
-    if (!fpu.regvalid[op] || (op == 8 && fpu.ea_denormal)) return false;
-#ifndef HAS_LONG_DOUBLE
-    if (!fpu.use80[op]) return IsNormal(fpu.regs[op]);
-#endif
-    return IsNormal(fpu.regs_80[op]);
-}
+using fpu_detail::NormalOperand;
 
 static bool CheckAddSub(int op1, int op2, bool subtract)
 {
@@ -213,14 +206,14 @@ void FPU_FADD(int op1, int op2)
 #if C_FPU_X86
 	FPUD_ARITH1(faddp);
 #else
-    if constexpr (FE_ALL_EXCEPT != 0) std::feclearexcept(FE_ALL_EXCEPT);
+    fpu_detail::ClearHostExceptions();
  #ifdef HAS_LONG_DOUBLE
     fpu.regs_80[op1].v += fpu.regs_80[op2].v;
  #else
     fpu.use80[op1] = false;
     fpu.regs[op1].v += fpu.regs[op2].v;
  #endif
-    if constexpr (FE_ALL_EXCEPT != 0) fpu_detail::SetStatusFromHostExceptions();
+    fpu_detail::SetStatusFromHostExceptions();
 #endif
     if (fpu_detail::CheckException()) return;
 }
@@ -388,7 +381,7 @@ void FPU_FCOS()
         return;
     }
 
-    if constexpr (FE_ALL_EXCEPT != 0) std::feclearexcept(FE_ALL_EXCEPT);
+    fpu_detail::ClearHostExceptions();
     fpu.regs_80[TOP].v = std::cos(input);
  #else
     const auto input = fpu.regs[TOP].v;
@@ -397,15 +390,35 @@ void FPU_FCOS()
         return;
     }
 
-    if constexpr (FE_ALL_EXCEPT != 0) std::feclearexcept(FE_ALL_EXCEPT);
+    fpu_detail::ClearHostExceptions();
     fpu.use80[TOP] = false;
     fpu.regs[TOP].v = std::cos(input);
  #endif
-    if constexpr (FE_ALL_EXCEPT != 0) fpu_detail::SetStatusFromHostExceptions();
+    fpu_detail::SetStatusFromHostExceptions();
 #endif
 
     if (fpu_detail::CheckException()) return;
 }
+
+#if !C_FPU_X86 && !defined(HAS_LONG_DOUBLE)
+// Scaling by a signed power of two is exact while both operands and
+// the result are normal. Leave all rounding at the range limits to libgcc.
+static bool ScaleByPowerOfTwo(FPU_Reg_64& result, const FPU_Reg_64& value,
+                              const FPU_Reg_64& factor, bool divide)
+{
+    constexpr uint64_t mantissa = (1ull << 52) - 1;
+    constexpr uint64_t sign = 1ull << 63;
+    if (factor.raw & mantissa) return false;
+    const unsigned a = (value.raw >> 52) & 0x7ff;
+    const unsigned b = (factor.raw >> 52) & 0x7ff;
+    if (a - 1 >= 2046 || b - 1 >= 2046) return false;
+    const unsigned shift = b - FPU_Reg_64_exponent_bias;
+    const unsigned exponent = divide ? a - shift : a + shift;
+    if (exponent - 1 >= 2046) return false;
+    result.raw = ((value.raw ^ factor.raw) & sign) | (uint64_t(exponent) << 52) | (value.raw & mantissa);
+    return true;
+}
+#endif
 
 static bool CheckDivision(int op1, int op2, bool reverse)
 {
@@ -438,14 +451,15 @@ void FPU_FDIV(int op1, int op2)
 #if C_FPU_X86
     FPUD_ARITH3(fdivp)
 #else
-    if constexpr (FE_ALL_EXCEPT != 0) std::feclearexcept(FE_ALL_EXCEPT);
+    fpu_detail::ClearHostExceptions();
   #ifdef HAS_LONG_DOUBLE
     fpu.regs_80[op1].v /= fpu.regs_80[op2].v;
   #else
     fpu.use80[op1] = false;
-    fpu.regs[op1].v /= fpu.regs[op2].v;
+    if (!ScaleByPowerOfTwo(fpu.regs[op1], fpu.regs[op1], fpu.regs[op2], true))
+        fpu.regs[op1].v /= fpu.regs[op2].v;
   #endif
-    if constexpr (FE_ALL_EXCEPT != 0) fpu_detail::SetStatusFromHostExceptions();
+    fpu_detail::SetStatusFromHostExceptions();
 #endif
     if (fpu_detail::CheckException()) return;
 }
@@ -462,14 +476,15 @@ void FPU_FDIVR(int op1, int op2)
 #if C_FPU_X86
     FPUD_ARITH3(fdivrp)
 #else
-    if constexpr (FE_ALL_EXCEPT != 0) std::feclearexcept(FE_ALL_EXCEPT);
+    fpu_detail::ClearHostExceptions();
   #ifdef HAS_LONG_DOUBLE
     fpu.regs_80[op1].v = fpu.regs_80[op2].v / fpu.regs_80[op1].v;
   #else
     fpu.use80[op1] = false;
-    fpu.regs[op1].v = fpu.regs[op2].v / fpu.regs[op1].v;
+    if (!ScaleByPowerOfTwo(fpu.regs[op1], fpu.regs[op2], fpu.regs[op1], true))
+        fpu.regs[op1].v = fpu.regs[op2].v / fpu.regs[op1].v;
   #endif
-    if constexpr (FE_ALL_EXCEPT != 0) fpu_detail::SetStatusFromHostExceptions();
+    fpu_detail::SetStatusFromHostExceptions();
 #endif
     if (fpu_detail::CheckException()) return;
 }
@@ -528,7 +543,9 @@ void FPU_FLD_F32_EA(PhysPt addr)
 #else
     fpu.regs[8].v = static_cast<double>(val.v);
     fpu.use80[8] = false;
-    float80::convertFrom(fpu.regs_80[8], val); // the C_FPU_X86 core computes from the 80-bit copy
+#if C_FPU_X86
+    float80::convertFrom(fpu.regs_80[8], val);
+#endif
 #endif
     if (IsSNaN(val)) {
         fpu.sw.IE = 1;
@@ -554,7 +571,9 @@ void FPU_FLD_F64_EA(PhysPt addr)
 #else
     fpu.regs[8].v = val.v;
     fpu.use80[8] = false;
-    float80::convertFrom(fpu.regs_80[8], val); // see FPU_FLD_F32_EA
+#if C_FPU_X86
+    float80::convertFrom(fpu.regs_80[8], val);
+#endif
 #endif
     if (IsSNaN(val)) {
         fpu.sw.IE = 1;
@@ -580,15 +599,25 @@ void FPU_FLD_I16(PhysPt addr)
     fpu_PushExact(val, integer);
 }
 
+static void fpu_LoadIntegerEA(int32_t integer)
+{
+    fpu.ea_denormal = false;
+#if C_FPU_X86 || defined(HAS_LONG_DOUBLE)
+    float80::convertFrom(fpu.regs_80[8], integer);
+#endif
+#ifndef HAS_LONG_DOUBLE
+    fpu.regs[8].v = integer;
+#if C_FPU_X86
+    fpu.use80[8] = true;
+#else
+    fpu.use80[8] = false;
+#endif
+#endif
+}
+
 void FPU_FLD_I16_EA(PhysPt addr)
 {
-    int64_t integer = static_cast<int16_t>(mem_readw(addr));
-    fpu.ea_denormal = false;
-    float80::convertFrom(fpu.regs_80[8], integer);
-#ifndef HAS_LONG_DOUBLE
-    fpu.regs[8].v = float80::convertToDouble(fpu.regs_80[8]);
-    fpu.use80[8] = true;
-#endif
+    fpu_LoadIntegerEA(static_cast<int16_t>(mem_readw(addr)));
 }
 
 void FPU_FLD_I32(PhysPt addr)
@@ -602,13 +631,7 @@ void FPU_FLD_I32(PhysPt addr)
 
 void FPU_FLD_I32_EA(PhysPt addr)
 {
-    int64_t integer = static_cast<int32_t>(mem_readd(addr));
-    fpu.ea_denormal = false;
-    float80::convertFrom(fpu.regs_80[8], integer);
-#ifndef HAS_LONG_DOUBLE
-    fpu.regs[8].v = float80::convertToDouble(fpu.regs_80[8]);
-    fpu.use80[8] = true;
-#endif
+    fpu_LoadIntegerEA(static_cast<int32_t>(mem_readd(addr)));
 }
 
 void FPU_FLD_I64(PhysPt addr)
@@ -777,37 +800,36 @@ void FPU_FLDZ()
     fpu_PushExact(val, 0.0);
 }
 
-static bool CheckMultiply(int op1, int op2)
-{
-    if (NormalOperand(op1) && NormalOperand(op2)) return false;
-    if (fpu_detail::CheckInputs(op1, op2)) return true;
-
-    if ((fpu_detail::InputIsZero(op1) &&
-         fpu_detail::InputIsInfinity(op2)) ||
-        (fpu_detail::InputIsInfinity(op1) &&
-         fpu_detail::InputIsZero(op2))) {
-        fpu.sw.IE = 1;
-        if (!fpu_detail::CheckException()) fpu_detail::SetQNaN(op1);
-        return true;
-    }
-    return fpu_detail::CheckInputDenormals(op1, op2);
-}
-
 void FPU_FMUL(int op1, int op2)
 {
-    if (CheckMultiply(op1, op2)) return;
+    if (!NormalOperand(op1) || !NormalOperand(op2)) {
+        if (fpu_detail::CheckInputs(op1, op2)) return;
+
+        if ((fpu_detail::InputIsZero(op1) &&
+             fpu_detail::InputIsInfinity(op2)) ||
+            (fpu_detail::InputIsInfinity(op1) &&
+             fpu_detail::InputIsZero(op2))) {
+            fpu.sw.IE = 1;
+            if (fpu_detail::CheckException()) return;
+            fpu_detail::SetQNaN(op1);
+            return;
+        }
+
+        if (fpu_detail::CheckInputDenormals(op1, op2)) return;
+    }
 
 #if C_FPU_X86
     FPUD_ARITH1(fmulp)
 #else
-    if constexpr (FE_ALL_EXCEPT != 0) std::feclearexcept(FE_ALL_EXCEPT);
+    fpu_detail::ClearHostExceptions();
   #ifdef HAS_LONG_DOUBLE
     fpu.regs_80[op1].v *= fpu.regs_80[op2].v;
   #else
     fpu.use80[op1] = false;
-    fpu.regs[op1].v *= fpu.regs[op2].v;
+    if (!ScaleByPowerOfTwo(fpu.regs[op1], fpu.regs[op1], fpu.regs[op2], false))
+        fpu.regs[op1].v *= fpu.regs[op2].v;
   #endif
-    if constexpr (FE_ALL_EXCEPT != 0) fpu_detail::SetStatusFromHostExceptions();
+    fpu_detail::SetStatusFromHostExceptions();
 #endif
     if (fpu_detail::CheckException()) return;
 }
@@ -839,17 +861,17 @@ void FPU_FPATAN()
     const auto y = fpu.regs_80[STV(1)].v;
     const auto x = fpu.regs_80[TOP].v;
 
-    if constexpr (FE_ALL_EXCEPT != 0) std::feclearexcept(FE_ALL_EXCEPT);
+    fpu_detail::ClearHostExceptions();
     fpu.regs_80[STV(1)].v = std::atan2(y, x);
   #else
     const auto y = fpu.regs[STV(1)].v;
     const auto x = fpu.regs[TOP].v;
 
-    if constexpr (FE_ALL_EXCEPT != 0) std::feclearexcept(FE_ALL_EXCEPT);
+    fpu_detail::ClearHostExceptions();
     fpu.use80[STV(1)] = false;
     fpu.regs[STV(1)].v = std::atan2(y, x);
   #endif
-    if constexpr (FE_ALL_EXCEPT != 0) fpu_detail::SetStatusFromHostExceptions();
+    fpu_detail::SetStatusFromHostExceptions();
     FPU_FPOP();
 #endif
 
@@ -901,7 +923,7 @@ void FPU_FPTAN()
         return;
     }
 
-    if constexpr (FE_ALL_EXCEPT != 0) std::feclearexcept(FE_ALL_EXCEPT);
+    fpu_detail::ClearHostExceptions();
     fpu.regs_80[TOP].v = std::tan(input);
     fpu_PushExact(one, 1.0);
   #else
@@ -911,12 +933,12 @@ void FPU_FPTAN()
         return;
     }
 
-    if constexpr (FE_ALL_EXCEPT != 0) std::feclearexcept(FE_ALL_EXCEPT);
+    fpu_detail::ClearHostExceptions();
     fpu.use80[TOP] = false;
     fpu.regs[TOP].v = std::tan(input);
     fpu_PushExact(one, 1.0);
   #endif
-    if constexpr (FE_ALL_EXCEPT != 0) fpu_detail::SetStatusFromHostExceptions();
+    fpu_detail::SetStatusFromHostExceptions();
 #endif
 
     if (fpu_detail::CheckException()) return;
@@ -1095,7 +1117,7 @@ void FPU_FSIN()
         return;
     }
 
-    if constexpr (FE_ALL_EXCEPT != 0) std::feclearexcept(FE_ALL_EXCEPT);
+    fpu_detail::ClearHostExceptions();
     fpu.regs_80[TOP].v = std::sin(input);
   #else
     const auto input = fpu.regs[TOP].v;
@@ -1104,11 +1126,11 @@ void FPU_FSIN()
         return;
     }
 
-    if constexpr (FE_ALL_EXCEPT != 0) std::feclearexcept(FE_ALL_EXCEPT);
+    fpu_detail::ClearHostExceptions();
     fpu.use80[TOP] = false;
     fpu.regs[TOP].v = std::sin(input);
   #endif
-    if constexpr (FE_ALL_EXCEPT != 0) fpu_detail::SetStatusFromHostExceptions();
+    fpu_detail::SetStatusFromHostExceptions();
 #endif
 
     if (fpu_detail::CheckException()) return;
@@ -1146,7 +1168,7 @@ void FPU_FSINCOS()
         return;
     }
 
-    if constexpr (FE_ALL_EXCEPT != 0) std::feclearexcept(FE_ALL_EXCEPT);
+    fpu_detail::ClearHostExceptions();
     const auto sine = std::sin(input);
     FPU_Reg_80 cosine = {};
     cosine.v = std::cos(input);
@@ -1159,7 +1181,7 @@ void FPU_FSINCOS()
         return;
     }
 
-    if constexpr (FE_ALL_EXCEPT != 0) std::feclearexcept(FE_ALL_EXCEPT);
+    fpu_detail::ClearHostExceptions();
     const auto sine = std::sin(input);
     FPU_Reg_64 cosine = {};
     cosine.v = std::cos(input);
@@ -1176,7 +1198,7 @@ void FPU_FSINCOS()
         fpu.regs[TOP] = cosine;
     }
   #endif
-    if constexpr (FE_ALL_EXCEPT != 0) fpu_detail::SetStatusFromHostExceptions();
+    fpu_detail::SetStatusFromHostExceptions();
 #endif
 
     if (fpu_detail::CheckException()) return;
@@ -1205,7 +1227,7 @@ void FPU_FSCALE()
         return static_cast<int>(exponent);
     };
 
-    if constexpr (FE_ALL_EXCEPT != 0) std::feclearexcept(FE_ALL_EXCEPT);
+    fpu_detail::ClearHostExceptions();
   #ifdef HAS_LONG_DOUBLE
     fpu.regs_80[TOP].v = std::scalbn(fpu.regs_80[TOP].v,
                                      clamp_exponent(fpu.regs_80[STV(1)].v));
@@ -1214,7 +1236,7 @@ void FPU_FSCALE()
     fpu.regs[TOP].v = std::scalbn(fpu.regs[TOP].v,
                                   clamp_exponent(fpu.regs[STV(1)].v));
   #endif
-    if constexpr (FE_ALL_EXCEPT != 0) fpu_detail::SetStatusFromHostExceptions();
+    fpu_detail::SetStatusFromHostExceptions();
 #endif
 
     if (fpu_detail::CheckException()) return;
@@ -1239,14 +1261,14 @@ void FPU_FSQRT()
     FPUD_ARITH2(fsqrt)
 #else
   #ifdef HAS_LONG_DOUBLE
-    if constexpr (FE_ALL_EXCEPT != 0) std::feclearexcept(FE_ALL_EXCEPT);
+    fpu_detail::ClearHostExceptions();
     fpu.regs_80[TOP].v = std::sqrt(fpu.regs_80[TOP].v);
   #else
-    if constexpr (FE_ALL_EXCEPT != 0) std::feclearexcept(FE_ALL_EXCEPT);
+    fpu_detail::ClearHostExceptions();
     fpu.use80[TOP] = false;
     fpu.regs[TOP].v = std::sqrt(fpu.regs[TOP].v);
   #endif
-    if constexpr (FE_ALL_EXCEPT != 0) fpu_detail::SetStatusFromHostExceptions();
+    fpu_detail::SetStatusFromHostExceptions();
 #endif
 
     if (fpu_detail::CheckException()) return;
@@ -1362,7 +1384,11 @@ static bool fpu_ExactInteger(int reg, unsigned bits, int32_t& result)
 {
     if (fpu.use80[reg]) return false;
     const auto& value = fpu.regs[reg];
-    const unsigned exponent = value.f.exponent - 1023U;
+    if (IsZero(value)) {
+        result = 0;
+        return true;
+    }
+    const unsigned exponent = value.f.exponent - FPU_Reg_64_exponent_bias;
     if (exponent >= bits - 1) return false;
     const unsigned shift = 52 - exponent;
     const auto significand = value.f.mantissa | (1ULL << 52);
@@ -1500,14 +1526,14 @@ void FPU_FSUB(int op1, int op2)
 #if C_FPU_X86
     FPUD_ARITH1(fsubp)
 #else
-    if constexpr (FE_ALL_EXCEPT != 0) std::feclearexcept(FE_ALL_EXCEPT);
+    fpu_detail::ClearHostExceptions();
   #ifdef HAS_LONG_DOUBLE
     fpu.regs_80[op1].v -= fpu.regs_80[op2].v;
   #else
     fpu.use80[op1] = false;
     fpu.regs[op1].v -= fpu.regs[op2].v;
   #endif
-    if constexpr (FE_ALL_EXCEPT != 0) fpu_detail::SetStatusFromHostExceptions();
+    fpu_detail::SetStatusFromHostExceptions();
 #endif
     if (fpu_detail::CheckException()) return;
 }
@@ -1524,14 +1550,14 @@ void FPU_FSUBR(int op1, int op2)
 #if C_FPU_X86
     FPUD_ARITH1(fsubrp)
 #else
-    if constexpr (FE_ALL_EXCEPT != 0) std::feclearexcept(FE_ALL_EXCEPT);
+    fpu_detail::ClearHostExceptions();
   #ifdef HAS_LONG_DOUBLE
     fpu.regs_80[op1].v = fpu.regs_80[op2].v - fpu.regs_80[op1].v;
   #else
     fpu.use80[op1] = false;
     fpu.regs[op1].v = fpu.regs[op2].v - fpu.regs[op1].v;
   #endif
-    if constexpr (FE_ALL_EXCEPT != 0) fpu_detail::SetStatusFromHostExceptions();
+    fpu_detail::SetStatusFromHostExceptions();
 #endif
     if (fpu_detail::CheckException()) return;
 }
@@ -1550,7 +1576,9 @@ void FPU_FTST()
     fpu.ea_denormal = false;
     fpu.use80[8] = false;
     fpu.regs[8].v = 0.0;
-    fpu.regs_80[8] = {}; // see FPU_FLD_F32_EA
+#if C_FPU_X86
+    fpu.regs_80[8] = {};
+#endif
 #endif
     FPU_FCOM(TOP, 8);
 }
@@ -1744,7 +1772,7 @@ void FPU_FYL2X()
     const auto input = fpu.regs_80[x].v;
     const auto multiplier = fpu.regs_80[y].v;
 
-    if constexpr (FE_ALL_EXCEPT != 0) std::feclearexcept(FE_ALL_EXCEPT);
+    fpu_detail::ClearHostExceptions();
     const auto logarithm = x_is_zero ? -std::numeric_limits<long double>::infinity()
                                      : std::log2(input);
     fpu.regs_80[y].v = multiplier * logarithm;
@@ -1752,13 +1780,13 @@ void FPU_FYL2X()
     const auto input = fpu.regs[x].v;
     const auto multiplier = fpu.regs[y].v;
 
-    if constexpr (FE_ALL_EXCEPT != 0) std::feclearexcept(FE_ALL_EXCEPT);
+    fpu_detail::ClearHostExceptions();
     fpu.use80[y] = false;
     const auto logarithm = x_is_zero ? -std::numeric_limits<double>::infinity()
                                      : std::log2(input);
     fpu.regs[y].v = multiplier * logarithm;
   #endif
-    if constexpr (FE_ALL_EXCEPT != 0) fpu_detail::SetStatusFromHostExceptions();
+    fpu_detail::SetStatusFromHostExceptions();
     FPU_FPOP();
 #endif
 
@@ -1795,17 +1823,17 @@ void FPU_FYL2XP1()
     const auto input = fpu.regs_80[x].v;
     const auto multiplier = fpu.regs_80[y].v;
 
-    if constexpr (FE_ALL_EXCEPT != 0) std::feclearexcept(FE_ALL_EXCEPT);
+    fpu_detail::ClearHostExceptions();
     fpu.regs_80[y].v = multiplier * std::log1p(input) / std::log(2.0L);
   #else
     const auto input = fpu.regs[x].v;
     const auto multiplier = fpu.regs[y].v;
 
-    if constexpr (FE_ALL_EXCEPT != 0) std::feclearexcept(FE_ALL_EXCEPT);
+    fpu_detail::ClearHostExceptions();
     fpu.use80[y] = false;
     fpu.regs[y].v = multiplier * std::log1p(input) / std::log(2.0);
   #endif
-    if constexpr (FE_ALL_EXCEPT != 0) fpu_detail::SetStatusFromHostExceptions();
+    fpu_detail::SetStatusFromHostExceptions();
     FPU_FPOP();
 #endif
 
@@ -2443,11 +2471,287 @@ void FPU_ESC7_Normal(Bitu rm) {
 	}
 }
 
+// test routine at startup to make sure our typedef struct bitfields
+// line up with the host's definition of a 32-bit single-precision
+// floating point value.
+void FPU_Selftest_32() {
+	struct ftest {
+		const char*	name;
+		float		val;
+		int		exponent:15;
+		unsigned int	sign:1;
+		uint32_t	mantissa;
+	};
+	static const struct ftest test[] = {
+		// name			// val		// exponent (no bias)		// sign		// 23-bit mantissa without 23rd implied bit (max 2^23-1 = 0x7FFFFF)
+		{"0.0f",		0.0f,		-FPU_Reg_32_exponent_bias,	0,		0x000000},	// IEEE standard way to encode zero
+		{"1.0f",		1.0f,		0,				0,		0x000000},	// 1.0 x 2^0 = 1.0 x 1 = 1.0
+		{"2.0f",		2.0f,		1,				0,		0x000000},	// 1.0 x 2^1 = 1.0 x 2 = 2.0
+		{"3.0f",		3.0f,		1,				0,		0x400000},	// 1.5 x 2^1 = 1.5 x 2 = 3.0
+		{"4.0f",		4.0f,		2,				0,		0x000000},	// 1.0 x 2^2 = 1.0 x 4 = 4.0
+		{"-1.0f",		-1.0f,		0,				1,		0x000000},	// 1.0 x 2^0 = 1.0 x 1 = 1.0
+		{"-2.0f",		-2.0f,		1,				1,		0x000000},	// 1.0 x 2^1 = 1.0 x 2 = 2.0
+		{"-3.0f",		-3.0f,		1,				1,		0x400000},	// 1.5 x 2^1 = 1.5 x 2 = 3.0
+		{"-4.0f",		-4.0f,		2,				1,		0x000000}	// 1.0 x 2^2 = 1.0 x 4 = 4.0
+	};
+	static const size_t tests = sizeof(test) / sizeof(test[0]);
+	FPU_Reg_32 ft;
+
+	if (sizeof(ft) < 4) {
+		LOG(LOG_FPU,LOG_WARN)("FPU32 sizeof(reg32) < 4 bytes");
+		return;
+	}
+	if (sizeof(float) != 4) {
+		LOG(LOG_FPU,LOG_WARN)("FPU32 sizeof(float) != 4 bytes your host is weird");
+		return;
+	}
+
+	// make sure bitfields line up
+	ft.raw = 1UL << 31UL;
+	if (ft.f.sign != 1 || ft.f.exponent != 0 || ft.f.mantissa != 0) {
+		LOG(LOG_FPU,LOG_WARN)("FPU32 bitfield test #1 failed");
+		return;
+	}
+	ft.raw = 1UL << 23UL;
+	if (ft.f.sign != 0 || ft.f.exponent != 1 || ft.f.mantissa != 0) {
+		LOG(LOG_FPU,LOG_WARN)("FPU32 bitfield test #2 failed");
+		return;
+	}
+	ft.raw = 1UL << 0UL;
+	if (ft.f.sign != 0 || ft.f.exponent != 0 || ft.f.mantissa != 1) {
+		LOG(LOG_FPU,LOG_WARN)("FPU32 bitfield test #3 failed");
+		return;
+	}
+
+	// carry out tests
+	for (size_t t=0;t < tests;t++) {
+		ft.v = test[t].val; FPU_Reg_m_barrier();
+		if (((int)ft.f.exponent - FPU_Reg_32_exponent_bias) != test[t].exponent ||
+			ft.f.sign != test[t].sign || ft.f.mantissa != test[t].mantissa) {
+			LOG(LOG_FPU,LOG_WARN)("FPU32 selftest fail stage %s",test[t].name);
+			LOG(LOG_FPU,LOG_WARN)("  expected t.v = %.10f t.s=%u t.exp=%d t.mantissa=%u",
+				test[t].val,
+				test[t].sign,
+				(int)test[t].exponent,
+				(unsigned int)test[t].mantissa);
+			goto dump;
+		}
+	}
+
+	LOG(LOG_FPU,LOG_DEBUG)("FPU32 selftest passed");
+	return;
+dump:
+	LOG(LOG_FPU,LOG_WARN)("Result: t.v = %.10f t.s=%u t.exp=%d t.mantissa=%u",
+		ft.v,
+		ft.f.sign,
+		(int)ft.f.exponent - FPU_Reg_32_exponent_bias,
+		(unsigned int)ft.f.mantissa);
+}
+
+// test routine at startup to make sure our typedef struct bitfields
+// line up with the host's definition of a 64-bit double-precision
+// floating point value.
+void FPU_Selftest_64() {
+	struct ftest {
+		const char*	name;
+		double		val;
+		int		exponent:15;
+		unsigned int	sign:1;
+		uint64_t	mantissa;
+	};
+	static const struct ftest test[] = {
+		// name			// val		// exponent (no bias)		// sign		// 52-bit mantissa without 52rd implied bit (max 2^52-1 = 0x1FFFFFFFFFFFFF)
+		{"0.0d",		0.0,		-FPU_Reg_64_exponent_bias,	0,		0x0000000000000ULL},	// IEEE standard way to encode zero
+		{"1.0d",		1.0,		0,				0,		0x0000000000000ULL},	// 1.0 x 2^0 = 1.0 x 1 = 1.0
+		{"2.0d",		2.0,		1,				0,		0x0000000000000ULL},	// 1.0 x 2^1 = 1.0 x 2 = 2.0
+		{"3.0d",		3.0,		1,				0,		0x8000000000000ULL},	// 1.5 x 2^1 = 1.5 x 2 = 3.0
+		{"4.0d",		4.0,		2,				0,		0x0000000000000ULL},	// 1.0 x 2^2 = 1.0 x 4 = 4.0
+		{"-1.0d",		-1.0,		0,				1,		0x0000000000000ULL},	// 1.0 x 2^0 = 1.0 x 1 = 1.0
+		{"-2.0d",		-2.0,		1,				1,		0x0000000000000ULL},	// 1.0 x 2^1 = 1.0 x 2 = 2.0
+		{"-3.0d",		-3.0,		1,				1,		0x8000000000000ULL},	// 1.5 x 2^1 = 1.5 x 2 = 3.0
+		{"-4.0d",		-4.0,		2,				1,		0x0000000000000ULL}	// 1.0 x 2^2 = 1.0 x 4 = 4.0
+	};
+	static const size_t tests = sizeof(test) / sizeof(test[0]);
+	FPU_Reg_64 ft;
+
+	if (sizeof(ft) < 8) {
+		LOG(LOG_FPU,LOG_WARN)("FPU64 sizeof(reg64) < 8 bytes");
+		return;
+	}
+	if (sizeof(double) != 8) {
+		LOG(LOG_FPU,LOG_WARN)("FPU64 sizeof(float) != 8 bytes your host is weird");
+		return;
+	}
+
+	// make sure bitfields line up
+	ft.raw = 1ULL << 63ULL;
+	if (ft.f.sign != 1 || ft.f.exponent != 0 || ft.f.mantissa != 0) {
+		LOG(LOG_FPU,LOG_WARN)("FPU64 bitfield test #1 failed");
+		return;
+	}
+	ft.raw = 1ULL << 52ULL;
+	if (ft.f.sign != 0 || ft.f.exponent != 1 || ft.f.mantissa != 0) {
+		LOG(LOG_FPU,LOG_WARN)("FPU64 bitfield test #2 failed");
+		return;
+	}
+	ft.raw = 1ULL << 0ULL;
+	if (ft.f.sign != 0 || ft.f.exponent != 0 || ft.f.mantissa != 1) {
+		LOG(LOG_FPU,LOG_WARN)("FPU64 bitfield test #3 failed");
+		return;
+	}
+
+	for (size_t t=0;t < tests;t++) {
+		ft.v = test[t].val; FPU_Reg_m_barrier();
+		if (((int)ft.f.exponent - FPU_Reg_64_exponent_bias) != test[t].exponent ||
+			ft.f.sign != test[t].sign || ft.f.mantissa != test[t].mantissa) {
+			LOG(LOG_FPU,LOG_WARN)("FPU64 selftest fail stage %s",test[t].name);
+			LOG(LOG_FPU,LOG_WARN)("  expected t.v = %.10f t.s=%u t.exp=%d t.mantissa=%llu (0x%llx)",
+				test[t].val,
+				test[t].sign,
+				(int)test[t].exponent,
+				(unsigned long long)test[t].mantissa,
+				(unsigned long long)test[t].mantissa);
+			goto dump;
+		}
+	}
+
+	LOG(LOG_FPU,LOG_DEBUG)("FPU64 selftest passed");
+	return;
+dump:
+	LOG(LOG_FPU,LOG_WARN)("Result: t.v = %.10f t.s=%u t.exp=%d t.mantissa=%llu (0x%llx)",
+		ft.v,
+		(int)ft.f.sign,
+		(int)ft.f.exponent - FPU_Reg_64_exponent_bias,
+		(unsigned long long)ft.f.mantissa,
+		(unsigned long long)ft.f.mantissa);
+}
+
+// test routine at startup to make sure our typedef struct bitfields
+// line up with the host's definition of a 80-bit extended-precision
+// floating point value (if the host is i686, x86_64, or any other
+// host with the same definition of long double).
+void FPU_Selftest_80() {
+#if defined(HAS_LONG_DOUBLE)
+	// we're assuming "long double" means the Intel 80x87 extended precision format, which is true when using
+	// GCC on Linux i686 and x86_64 hosts.
+	//
+	// I understand that other platforms (PowerPC, Sparc, etc) might have other ideas on what makes "long double"
+	// and I also understand Microsoft Visual C++ treats long double the same as double. We will disable this
+	// test with #ifdefs when compiling for platforms where long double doesn't mean 80-bit extended precision.
+	struct ftest {
+		const char*	name;
+		long double	val;
+		int		exponent:15;
+		unsigned int	sign:1;
+		uint64_t	mantissa;
+	};
+	static const struct ftest test[] = {
+		// name			// val		// exponent (no bias)		// sign		// 64-bit mantissa WITH whole integer bit #63
+		{"0.0L",		0.0,		-FPU_Reg_80_exponent_bias,	0,		0x0000000000000000ULL},	// IEEE standard way to encode zero
+		{"1.0L",		1.0,		0,				0,		0x8000000000000000ULL},	// 1.0 x 2^0 = 1.0 x 1 = 1.0
+		{"2.0L",		2.0,		1,				0,		0x8000000000000000ULL},	// 1.0 x 2^1 = 1.0 x 2 = 2.0
+		{"3.0L",		3.0,		1,				0,		0xC000000000000000ULL},	// 1.5 x 2^1 = 1.5 x 2 = 3.0
+		{"4.0L",		4.0,		2,				0,		0x8000000000000000ULL},	// 1.0 x 2^2 = 1.0 x 4 = 4.0
+		{"-1.0L",		-1.0,		0,				1,		0x8000000000000000ULL},	// 1.0 x 2^0 = 1.0 x 1 = 1.0
+		{"-2.0L",		-2.0,		1,				1,		0x8000000000000000ULL},	// 1.0 x 2^1 = 1.0 x 2 = 2.0
+		{"-3.0L",		-3.0,		1,				1,		0xC000000000000000ULL},	// 1.5 x 2^1 = 1.5 x 2 = 3.0
+		{"-4.0L",		-4.0,		2,				1,		0x8000000000000000ULL}	// 1.0 x 2^2 = 1.0 x 4 = 4.0
+	};
+	static const size_t tests = sizeof(test) / sizeof(test[0]);
+#endif
+	FPU_Reg_80 ft;
+
+	if (sizeof(ft) < 10) {
+		LOG(LOG_FPU,LOG_WARN)("FPU80 sizeof(reg80) < 10 bytes");
+		return;
+	}
+#if defined(HAS_LONG_DOUBLE)
+	if (sizeof(long double) == sizeof(double)) {
+		LOG(LOG_FPU,LOG_WARN)("FPU80 sizeof(long double) == sizeof(double) so your compiler just makes it an alias. skipping tests. please recompile with proper config.");
+		return;
+	}
+	else if (sizeof(long double) < 10 || sizeof(long double) > 16) {
+		// NTS: We can't assume 10 bytes. GCC on i686 makes long double 12 or 16 bytes long for alignment
+		//      even though only 80 bits (10 bytes) are used.
+		LOG(LOG_FPU,LOG_WARN)("FPU80 sizeof(float) < 10 bytes your host is weird");
+		return;
+	}
+#endif
+
+	// make sure bitfields line up
+	ft.raw.l = 0;
+	ft.raw.h = 1U << 15U;
+	if (ft.f.sign != 1 || ft.f.exponent != 0 || ft.f.mantissa != 0) {
+		LOG(LOG_FPU,LOG_WARN)("FPU80 bitfield test #1 failed. h=%04x l=%016llx",(unsigned int)ft.raw.h,(unsigned long long)ft.raw.l);
+		return;
+	}
+	ft.raw.l = 0;
+	ft.raw.h = 1U << 0U;
+	if (ft.f.sign != 0 || ft.f.exponent != 1 || ft.f.mantissa != 0) {
+		LOG(LOG_FPU,LOG_WARN)("FPU80 bitfield test #2 failed. h=%04x l=%016llx",(unsigned int)ft.raw.h,(unsigned long long)ft.raw.l);
+		return;
+	}
+	ft.raw.l = 1ULL << 0ULL;
+	ft.raw.h = 0;
+	if (ft.f.sign != 0 || ft.f.exponent != 0 || ft.f.mantissa != 1) {
+		LOG(LOG_FPU,LOG_WARN)("FPU80 bitfield test #3 failed. h=%04x l=%016llx",(unsigned int)ft.raw.h,(unsigned long long)ft.raw.l);
+		return;
+	}
+
+#if defined(HAS_LONG_DOUBLE)
+	for (size_t t=0;t < tests;t++) {
+		ft.v = test[t].val; FPU_Reg_m_barrier();
+		if (((int)ft.f.exponent - FPU_Reg_80_exponent_bias) != test[t].exponent ||
+			ft.f.sign != test[t].sign || ft.f.mantissa != test[t].mantissa) {
+			LOG(LOG_FPU,LOG_WARN)("FPU80 selftest fail stage %s",test[t].name);
+			LOG(LOG_FPU,LOG_WARN)("  expected t.v = %.10Lf t.s=%u t.exp=%d t.mantissa=%llu (0x%llx)",
+				test[t].val,
+				test[t].sign,
+				(int)test[t].exponent,
+				(unsigned long long)test[t].mantissa,
+				(unsigned long long)test[t].mantissa);
+			goto dump;
+		}
+	}
+
+	LOG(LOG_FPU,LOG_DEBUG)("FPU80 selftest passed");
+	return;
+dump:
+	LOG(LOG_FPU,LOG_WARN)("Result: t.v = %.10Lf t.s=%u t.exp=%d t.mantissa=%llu (0x%llx)",
+		ft.v,
+		(int)ft.f.sign,
+		(int)ft.f.exponent - FPU_Reg_64_exponent_bias,
+		(unsigned long long)ft.f.mantissa,
+		(unsigned long long)ft.f.mantissa);
+#else
+	LOG(LOG_FPU,LOG_DEBUG)("FPU80 selftest skipped, compiler does not have long double as 80-bit IEEE");
+#endif
+}
+
+void FPU_Selftest() {
+#if C_FPU_X86
+    LOG(LOG_FPU,LOG_NORMAL)("FPU core: x86 FPU");
+#elif defined(HAS_LONG_DOUBLE)
+    LOG(LOG_FPU,LOG_NORMAL)("FPU core: long-double-precision FPU");
+#else
+    LOG(LOG_FPU,LOG_NORMAL)("FPU core: double-precision FPU (caution: possible precision errors)");
+#endif
+
+	FPU_Selftest_32();
+	FPU_Selftest_64();
+	FPU_Selftest_80();
+}
+
 void FPU_Init() {
+	LOG(LOG_FPU,LOG_DEBUG)("Initializing FPU");
+
+	FPU_Selftest();
 	FPU_FINIT();
+
 #if FE_ALL_EXCEPT
-	fenv_t tmp;
-	std::feholdexcept(&tmp);
+    // Don't trigger any exceptions on the host
+    fenv_t tmp;
+    std::feholdexcept(&tmp);
 #endif
 }
 
@@ -2547,3 +2851,26 @@ void CPU_FXRSTOR(PhysPt eaa) {
 }
 
 #endif
+
+//save state support
+namespace
+{
+class SerializeFpu : public SerializeGlobalPOD
+{
+public:
+    SerializeFpu() : SerializeGlobalPOD("FPU")
+    {
+        registerPOD(fpu);
+    }
+} dummy;
+}
+
+std::string FPUStatusWord::to_string() const
+{
+	return "B=" + std::to_string(B) + " C3-C0=" + std::to_string(C3) + std::to_string(C2) +
+	       std::to_string(C1) + std::to_string(C0) + " ES=" + std::to_string(ES) +
+	       " SF=" + std::to_string(SF) + " PE=" + std::to_string(PE) +
+	       " UE=" + std::to_string(UE) + " OE=" + std::to_string(OE) +
+	       " ZE=" + std::to_string(ZE) + " DE=" + std::to_string(DE) +
+	       " IE=" + std::to_string(IE) + " TOP=" + std::to_string(top);
+}

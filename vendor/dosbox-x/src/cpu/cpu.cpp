@@ -1,5 +1,4 @@
-/* Modified for nBOX-X on 2026-12-18. */
-
+/* Modified for nBOX-X on 2026-12-23. */
 /*
  *  Copyright (C) 2002-2021  The DOSBox Team
  *
@@ -20,19 +19,29 @@
 
 
 #include <assert.h>
+#include <sstream>
 #include <stddef.h>
 
 #include "cpu.h"
 #include "debug.h"
+#include "mapper.h"
 #include "paging.h"
 #include "callback.h"
 #include "lazyflags.h"
-#include "setup.h"
+#include "control.h"
 #include "logging.h"
 #include "pic.h"
 
 // TODO: #ifdef FPU...
 #include "fpu.h"
+
+/* dynamic core, policy, method, and flags.
+ * We're going to make dynamic core more flexible, AND make sure
+ * that both dynx86 and dynrec are using common memory mapping
+ * code to reduce copy-pasta */
+dyncore_alloc_t         dyncore_alloc = DYNCOREALLOC_NONE;
+dyncore_method_t        dyncore_method = DYNCOREM_NONE;
+dyncore_flags_t         dyncore_flags = 0;
 
 #if defined(_MSC_VER)
 /* we don't care about switch statements with no case labels */
@@ -62,14 +71,16 @@ public:
 bool lmsw_allow_clear_pe_bit = false;
 bool mask_stack_ptr_on_enter = false;
 
+bool enable_weitek = false;
+
 bool CPU_NMI_gate = true;
 bool CPU_NMI_active = false;
 bool CPU_NMI_pending = false;
-bool do_seg_limits = true;
+bool do_seg_limits = false;
 bool do_lds_wraparound = true;
 
 bool do_pse = false;
-bool enable_pse = true;
+bool enable_pse = false;
 uint8_t enable_pse_extbits = 0;
 uint8_t enable_pse_extmask = 0;
 
@@ -81,15 +92,18 @@ bool enable_sse2 = false;
 bool ignore_undefined_msr = true;
 bool report_fdiv_bug = false;
 
-#if C_DEBUG
+bool save_dynamic_rec = false;
+
+extern bool ignore_opcode_63;
 extern bool dos_kernel_disabled;
-#endif
+extern bool use_dynamic_core_with_paging;
+extern bool auto_determine_dynamic_core_paging;
 
 uint64_t rdtsc_count_base = 0;
 pic_tickindex_t rdtsc_pic_base = 0;
 
-bool cpu_double_fault_enable = true;
-bool cpu_triple_fault_reset = true;
+bool cpu_double_fault_enable;
+bool cpu_triple_fault_reset;
 
 unsigned char cpu_custom_cpuid[12] = {0};
 
@@ -103,7 +117,10 @@ struct P3_PSN {
 	bool		enabled;
 } p3psn;
 
-int cpu_rep_max = 4;
+int cpu_rep_max = 0;
+
+Bitu DEBUG_EnableDebugger(void);
+extern void GFX_SetTitle(int32_t cycles, int frameskip, Bits timing, bool paused);
 
 CPU_Regs cpu_regs;
 CPUBlock cpu;
@@ -117,7 +134,7 @@ int64_t CPU_RDTSC() {
 	if (CPU_fixed_RDTSC_rate > (uint64_t)0)
 		rate = (pic_tickindex_t)CPU_fixed_RDTSC_rate;
 	else
-		rate = (pic_tickindex_t)CPU_CycleMax;
+		rate = (pic_tickindex_t)(CPU_CycleAutoAdjust?70000:CPU_CycleMax);
 
 	return (int64_t)(((PIC_FullIndex()-rdtsc_pic_base)*rate)+rdtsc_count_base);
 }
@@ -190,10 +207,318 @@ bool dos_clear_tf_on_int01 = false;
 cpu_cycles_count_t CPU_Cycles = 0;
 cpu_cycles_count_t CPU_CycleLeft = 3000;
 cpu_cycles_count_t CPU_CycleMax = 3000;
+cpu_cycles_count_t CPU_OldCycleMax = 3000;
+cpu_cycles_count_t CPU_CyclePercUsed = 100;
+cpu_cycles_count_t CPU_CycleLimit = -1;
+cpu_cycles_count_t CPU_CycleUp = 0;
+cpu_cycles_count_t CPU_CycleDown = 0;
+cpu_cycles_count_t CPU_CyclesSet = 3000;
 cpu_cycles_count_t CPU_IODelayRemoved = 0;
+char core_mode[16];
 CPU_Decoder * cpudecoder;
+bool CPU_CycleAutoAdjust = false;
+bool CPU_SkipCycleAutoAdjust = false;
+unsigned char CPU_AutoDetermineMode = 0;
 
-Bitu CPU_extflags_toggle = FLAG_ID | FLAG_AC;
+unsigned char CPU_ArchitectureType = CPU_ARCHTYPE_MIXED;
+unsigned char FPU_ArchitectureType = FPU_ARCHTYPE_BEST;
+
+Bitu CPU_extflags_toggle=0;	// ID and AC flags may be toggled depending on emulated CPU architecture
+
+unsigned int CPU_PrefetchQueueSize=0;
+
+void CPU_Core_Normal_Init(void);
+#if !defined(C_EMSCRIPTEN)
+void CPU_Core_Simple_Init(void);
+void CPU_Core_Full_Init(void);
+#endif
+#if (C_DYNAMIC_X86)
+void CPU_Core_Dyn_X86_Init(void);
+void CPU_Core_Dyn_X86_Cache_Init(bool enable_cache);
+void CPU_Core_Dyn_X86_Cache_Close(void);
+void CPU_Core_Dyn_X86_Cache_Reset(void);
+void CPU_Core_Dyn_X86_SetFPUMode(bool dh_fpu);
+void CPU_Core_Dyn_X86_Cache_Reset(void);
+#endif
+#if (C_DYNREC)
+void CPU_Core_Dynrec_Init(void);
+void CPU_Core_Dynrec_Cache_Init(bool enable_cache);
+void CPU_Core_Dynrec_Cache_Close(void);
+void CPU_Core_Dynrec_Cache_Reset(void);
+#endif
+
+int CPU_IsDynamicCore(void) {
+#if (C_DYNAMIC_X86)
+    if (cpudecoder == &CPU_Core_Dyn_X86_Run)
+        return 1;
+#endif
+#if (C_DYNREC)
+    if (cpudecoder == &CPU_Core_Dynrec_Run)
+        return 2;
+#endif
+    return 0;
+}
+
+void menu_update_cputype(void) {
+    bool allow_prefetch = false;
+    bool allow_pre386 = false;
+
+    if (!CPU_IsDynamicCore()) {
+        allow_prefetch = true;
+        allow_pre386 = true;
+        if ((cpudecoder == &CPU_Core_Full_Run) ||
+            (cpudecoder == &CPU_Core_Simple_Run)) {
+            allow_prefetch = false;
+            allow_pre386 = false;
+        }
+    }
+
+    mainMenu.get_item("cputype_auto").
+        check(CPU_ArchitectureType == CPU_ARCHTYPE_MIXED).
+        refresh_item(mainMenu);
+    mainMenu.get_item("cputype_8086").
+        check(CPU_ArchitectureType == CPU_ARCHTYPE_8086 && (cpudecoder != &CPU_Core8086_Prefetch_Run)).
+        enable(allow_pre386).
+        refresh_item(mainMenu);
+    mainMenu.get_item("cputype_8086_prefetch").
+        check(CPU_ArchitectureType == CPU_ARCHTYPE_8086 && (cpudecoder == &CPU_Core8086_Prefetch_Run)).
+        enable(allow_prefetch && allow_pre386).
+        refresh_item(mainMenu);
+    mainMenu.get_item("cputype_80186").
+        check(CPU_ArchitectureType == CPU_ARCHTYPE_80186 && (cpudecoder != &CPU_Core286_Prefetch_Run)).
+        enable(allow_pre386).
+        refresh_item(mainMenu);
+    mainMenu.get_item("cputype_80186_prefetch").
+        check(CPU_ArchitectureType == CPU_ARCHTYPE_80186 && (cpudecoder == &CPU_Core286_Prefetch_Run)).
+        enable(allow_prefetch && allow_pre386).
+        refresh_item(mainMenu);
+    mainMenu.get_item("cputype_286").
+        check(CPU_ArchitectureType == CPU_ARCHTYPE_286 && (cpudecoder != &CPU_Core286_Prefetch_Run)).
+        enable(allow_pre386).
+        refresh_item(mainMenu);
+    mainMenu.get_item("cputype_286_prefetch").
+        check(CPU_ArchitectureType == CPU_ARCHTYPE_286 && (cpudecoder == &CPU_Core286_Prefetch_Run)).
+        enable(allow_prefetch && allow_pre386).
+        refresh_item(mainMenu);
+    mainMenu.get_item("cputype_386").
+        check(CPU_ArchitectureType == CPU_ARCHTYPE_386 && (cpudecoder != &CPU_Core_Prefetch_Run)).
+        refresh_item(mainMenu);
+    mainMenu.get_item("cputype_386_prefetch").
+        check(CPU_ArchitectureType == CPU_ARCHTYPE_386 && (cpudecoder == &CPU_Core_Prefetch_Run)).
+        enable(allow_prefetch).
+        refresh_item(mainMenu);
+    mainMenu.get_item("cputype_486old").
+        check(CPU_ArchitectureType == CPU_ARCHTYPE_486OLD && (cpudecoder != &CPU_Core_Prefetch_Run)).
+        refresh_item(mainMenu);
+    mainMenu.get_item("cputype_486old_prefetch").
+        check(CPU_ArchitectureType == CPU_ARCHTYPE_486OLD && (cpudecoder == &CPU_Core_Prefetch_Run)).
+        enable(allow_prefetch).
+        refresh_item(mainMenu);
+    mainMenu.get_item("cputype_486").
+        check(CPU_ArchitectureType == CPU_ARCHTYPE_486NEW && (cpudecoder != &CPU_Core_Prefetch_Run)).
+        refresh_item(mainMenu);
+    mainMenu.get_item("cputype_486_prefetch").
+        check(CPU_ArchitectureType == CPU_ARCHTYPE_486NEW && (cpudecoder == &CPU_Core_Prefetch_Run)).
+        enable(allow_prefetch).
+        refresh_item(mainMenu);
+    mainMenu.get_item("cputype_pentium").
+        check(CPU_ArchitectureType == CPU_ARCHTYPE_PENTIUM).
+        refresh_item(mainMenu);
+#if C_FPU
+    mainMenu.get_item("cputype_pentium_mmx").
+        check(CPU_ArchitectureType == CPU_ARCHTYPE_PMMXSLOW).
+        refresh_item(mainMenu);
+#else
+    mainMenu.get_item("cputype_pentium_mmx").
+        check(false).
+        enable(false).
+        refresh_item(mainMenu);
+#endif
+    mainMenu.get_item("cputype_ppro_slow").
+        check(CPU_ArchitectureType == CPU_ARCHTYPE_PPROSLOW).
+        refresh_item(mainMenu);
+    mainMenu.get_item("cputype_pentium_ii").
+        check(CPU_ArchitectureType == CPU_ARCHTYPE_PENTIUMII).
+        refresh_item(mainMenu);
+    mainMenu.get_item("cputype_pentium_iii").
+        check(CPU_ArchitectureType == CPU_ARCHTYPE_PENTIUMIII).
+        refresh_item(mainMenu);
+    mainMenu.get_item("cputype_experimental").
+        check(CPU_ArchitectureType == CPU_ARCHTYPE_EXPERIMENTAL).
+        refresh_item(mainMenu);
+}
+
+const char *GetCPUType() {
+    if (CPU_ArchitectureType == CPU_ARCHTYPE_8086 && (cpudecoder != &CPU_Core8086_Prefetch_Run))
+        return "8086";
+    else if (CPU_ArchitectureType == CPU_ARCHTYPE_8086 && (cpudecoder == &CPU_Core8086_Prefetch_Run))
+        return "8086 Prefetch";
+    else if (CPU_ArchitectureType == CPU_ARCHTYPE_80186 && (cpudecoder != &CPU_Core286_Prefetch_Run))
+        return "80186";
+    else if (CPU_ArchitectureType == CPU_ARCHTYPE_80186 && (cpudecoder == &CPU_Core286_Prefetch_Run))
+        return "80186 Prefetch";
+    else if (CPU_ArchitectureType == CPU_ARCHTYPE_286 && (cpudecoder != &CPU_Core286_Prefetch_Run))
+        return "80286";
+    else if (CPU_ArchitectureType == CPU_ARCHTYPE_286 && (cpudecoder == &CPU_Core286_Prefetch_Run))
+        return "80286 Prefetch";
+    else if (CPU_ArchitectureType == CPU_ARCHTYPE_386 && (cpudecoder != &CPU_Core_Prefetch_Run))
+        return "80386";
+    else if (CPU_ArchitectureType == CPU_ARCHTYPE_386 && (cpudecoder == &CPU_Core_Prefetch_Run))
+        return "80386 prefetch";
+    else if (CPU_ArchitectureType == CPU_ARCHTYPE_486OLD && (cpudecoder != &CPU_Core_Prefetch_Run))
+        return "80486 (old)";
+    else if (CPU_ArchitectureType == CPU_ARCHTYPE_486OLD && (cpudecoder == &CPU_Core_Prefetch_Run))
+        return "80486 (old) prefetch";
+    else if (CPU_ArchitectureType == CPU_ARCHTYPE_486NEW && (cpudecoder != &CPU_Core_Prefetch_Run))
+        return "80486";
+    else if (CPU_ArchitectureType == CPU_ARCHTYPE_486NEW && (cpudecoder == &CPU_Core_Prefetch_Run))
+        return "80486 Prefetch";
+    else if (CPU_ArchitectureType == CPU_ARCHTYPE_PENTIUM)
+        return "Pentium";
+    else if (CPU_ArchitectureType == CPU_ARCHTYPE_PMMXSLOW)
+        return "Pentium MMX";
+    else if (CPU_ArchitectureType == CPU_ARCHTYPE_PPROSLOW)
+        return "Pentium Pro";
+    else if (CPU_ArchitectureType == CPU_ARCHTYPE_PENTIUMII)
+        return "Pentium II";
+    else if (CPU_ArchitectureType == CPU_ARCHTYPE_PENTIUMIII)
+        return "Pentium III";
+    else if (CPU_ArchitectureType == CPU_ARCHTYPE_PENTIUM4)
+        return "Pentium 4";
+    else
+        return "Mixed/other x86";
+}
+
+int GetDynamicType() {
+    const Section_prop * section=static_cast<Section_prop *>(control->GetSection("cpu"));
+    std::string core(section->Get_string("core"));
+#if (C_DYNAMIC_X86) && (C_TARGETCPU == X86 || C_TARGETCPU == X86_64)
+    if (core == "dynamic_x86" || core == "dynamic_nodhfpu")
+        return 1;
+#endif
+#if (C_DYNREC)
+    if (core == "dynamic_rec")
+        return 2;
+#endif
+#if C_TARGETCPU == X86 || C_TARGETCPU == X86_64
+# if (C_DYNAMIC_X86)
+    return save_dynamic_rec?2:1;
+# elif (C_DYNREC)
+    return 2;
+# else
+    return 0;
+# endif
+#elif (C_DYNREC)
+    return 2;
+#else
+    return 0;
+#endif
+}
+
+#if (C_DYNAMIC_X86) && (C_DYNREC)
+#define BOTH_DYNAMIC 1
+#else
+#define BOTH_DYNAMIC 0
+#endif
+
+void menu_update_dynamic() {
+#if (C_DYNAMIC_X86) || (C_DYNREC)
+	const Section_prop * cpu_section = static_cast<Section_prop *>(control->GetSection("cpu"));
+    std::string core(cpu_section->Get_string("core"));
+    std::string text = mainMenu.get_item("mapper_dynamic").get_text();
+    size_t found = text.find_last_of(" ");
+    if (found != std::string::npos && text.substr(found+1).size() && *text.substr(found+1).c_str() == '(') text = text.substr(0, found);
+#if (C_DYNREC)
+    if ((core == "dynamic" && GetDynamicType()==2) || core == "dynamic_rec" || save_dynamic_rec || !BOTH_DYNAMIC) {
+        save_dynamic_rec = true;
+        mainMenu.get_item("mapper_dynamic").set_text(text+" (dynamic_rec)");
+    } else
+#endif
+    {
+        save_dynamic_rec = false;
+        mainMenu.get_item("mapper_dynamic").set_text(text+" (dynamic_x86)");
+    }
+#endif
+}
+
+void menu_update_core(void) {
+	const Section_prop * cpu_section = static_cast<Section_prop *>(control->GetSection("cpu"));
+	const std::string cpu_sec_type = cpu_section->Get_string("cputype");
+    bool allow_dynamic = false;
+
+    (void)cpu_section;
+    (void)cpu_sec_type;
+    (void)allow_dynamic;
+
+    /* cannot select Dynamic core if prefetch cpu types are in use */
+    allow_dynamic = (strstr(cpu_sec_type.c_str(),"_prefetch") == NULL);
+
+    mainMenu.get_item("mapper_normal").
+        check(cpudecoder == &CPU_Core_Normal_Run ||
+              cpudecoder == &CPU_Core286_Normal_Run ||
+              cpudecoder == &CPU_Core8086_Normal_Run ||
+              cpudecoder == &CPU_Core_Prefetch_Run ||
+              cpudecoder == &CPU_Core286_Prefetch_Run ||
+              cpudecoder == &CPU_Core8086_Prefetch_Run).
+        refresh_item(mainMenu);
+#if !defined(C_EMSCRIPTEN)//FIXME: Shutdown causes problems with Emscripten
+    mainMenu.get_item("mapper_simple").
+        check(cpudecoder == &CPU_Core_Simple_Run).
+        enable((cpudecoder != &CPU_Core_Prefetch_Run) &&
+               (cpudecoder != &CPU_Core286_Prefetch_Run) &&
+               (cpudecoder != &CPU_Core8086_Prefetch_Run) &&
+               (cpudecoder != &CPU_Core286_Normal_Run) &&
+               (cpudecoder != &CPU_Core8086_Normal_Run)).
+        refresh_item(mainMenu);
+    mainMenu.get_item("mapper_full").
+        check(cpudecoder == &CPU_Core_Full_Run).
+        enable((cpudecoder != &CPU_Core_Prefetch_Run) &&
+               (cpudecoder != &CPU_Core286_Prefetch_Run) &&
+               (cpudecoder != &CPU_Core8086_Prefetch_Run) &&
+               (cpudecoder != &CPU_Core286_Normal_Run) &&
+               (cpudecoder != &CPU_Core8086_Normal_Run)).
+        refresh_item(mainMenu);
+#endif
+#if (C_DYNAMIC_X86)
+    if (GetDynamicType()==1)
+    mainMenu.get_item("mapper_dynamic").
+        check(cpudecoder == &CPU_Core_Dyn_X86_Run).
+        enable(allow_dynamic &&
+               (cpudecoder != &CPU_Core_Prefetch_Run) &&
+               (cpudecoder != &CPU_Core286_Prefetch_Run) &&
+               (cpudecoder != &CPU_Core8086_Prefetch_Run) &&
+               (cpudecoder != &CPU_Core286_Normal_Run) &&
+               (cpudecoder != &CPU_Core8086_Normal_Run)).
+        refresh_item(mainMenu);
+#endif
+#if (C_DYNREC)
+    if (GetDynamicType()==2)
+    mainMenu.get_item("mapper_dynamic").
+        check(cpudecoder == &CPU_Core_Dynrec_Run).
+        enable(allow_dynamic &&
+               (cpudecoder != &CPU_Core_Prefetch_Run) &&
+               (cpudecoder != &CPU_Core286_Prefetch_Run) &&
+               (cpudecoder != &CPU_Core8086_Prefetch_Run) &&
+               (cpudecoder != &CPU_Core286_Normal_Run) &&
+               (cpudecoder != &CPU_Core8086_Normal_Run)).
+        refresh_item(mainMenu);
+#endif
+
+    menu_update_dynamic();
+}
+
+void menu_update_autocycle(void) {
+    DOSBoxMenu::item &item = mainMenu.get_item("mapper_cycauto");
+    if (CPU_CycleAutoAdjust)
+        item.set_text(MSG_Get("AUTO_CYCLE_MAX"));
+    else if (CPU_AutoDetermineMode&CPU_AUTODETERMINE_CYCLES)
+        item.set_text(MSG_Get("AUTO_CYCLE_AUTO"));
+    else
+        item.set_text(MSG_Get("AUTO_CYCLE_OFF"));
+
+    item.check(CPU_CycleAutoAdjust || (CPU_AutoDetermineMode&CPU_AUTODETERMINE_CYCLES));
+    item.refresh_item(mainMenu);
+}
 
 /* called to signal an NMI. */
 
@@ -563,6 +888,9 @@ public:
 		is386=desc.Is386();
 		return true;
 	}
+
+	void SaveState( std::ostream& stream );
+	void LoadState( std::istream& stream );
 
 	TSS_Descriptor desc;
 	Bitu selector = 0;
@@ -2269,6 +2597,7 @@ void CPU_Snap_Back_Forget() {
 	snap_cpu_snapped = false;
 }
 
+static bool printed_cycles_auto_info = false;
 void CPU_SET_CRX(Bitu cr,Bitu value) {
 	switch (cr) {
 		case 0:
@@ -2285,6 +2614,41 @@ void CPU_SET_CRX(Bitu cr,Bitu value) {
 					cpu.pmode=true;
 					LOG(LOG_CPU,LOG_NORMAL)("Protected mode");
 					PAGING_Enable((value&CR0_PAGING)? true:false);
+
+					if (!(CPU_AutoDetermineMode&CPU_AUTODETERMINE_MASK)) break;
+
+					if (CPU_AutoDetermineMode&CPU_AUTODETERMINE_CYCLES) {
+						CPU_CycleAutoAdjust=true;
+						CPU_CycleLeft=0;
+						CPU_Cycles=0;
+						CPU_OldCycleMax=CPU_CycleMax;
+						GFX_SetTitle((int32_t)CPU_CyclePercUsed,-1,-1,false);
+						if(!printed_cycles_auto_info) {
+							printed_cycles_auto_info = true;
+							LOG_MSG("DOSBox-X has switched to max cycles, because of the setting: cycles=auto.\nIf the game runs too fast, try a fixed cycles amount in DOSBox-X's options.");
+						}
+						menu_update_autocycle();
+					} else {
+						GFX_SetTitle(-1,-1,-1,false);
+					}
+#if (C_DYNAMIC_X86)
+					if (GetDynamicType()==1 && CPU_AutoDetermineMode&CPU_AUTODETERMINE_CORE) {
+						CPU_Core_Dyn_X86_Cache_Init(true);
+						cpudecoder=&CPU_Core_Dyn_X86_Run;
+						strcpy(core_mode, "dynamic");
+						mainMenu.get_item("mapper_normal").check(false).refresh_item(mainMenu);
+						mainMenu.get_item("mapper_dynamic").check(true).refresh_item(mainMenu);
+					}
+#endif
+#if (C_DYNREC)
+					if (GetDynamicType()==2 && CPU_AutoDetermineMode&CPU_AUTODETERMINE_CORE) {
+						CPU_Core_Dynrec_Cache_Init(true);
+						cpudecoder=&CPU_Core_Dynrec_Run;
+						mainMenu.get_item("mapper_normal").check(false).refresh_item(mainMenu);
+						mainMenu.get_item("mapper_dynamic").check(true).refresh_item(mainMenu);
+					}
+#endif
+					CPU_AutoDetermineMode<<=CPU_AUTODETERMINE_SHIFT;
 				} else {
 					cpu.pmode=false;
 					if (value & CR0_PAGING) LOG_MSG("Paging requested without PE=1");
@@ -2963,65 +3327,1176 @@ void CPU_ENTER(bool use32,Bitu bytes,Bitu level) {
 	reg_esp=(reg_esp&cpu.stack.notmask)|(sp_index&cpu.stack.mask);
 }
 
-void CPU_PreInit() {
-	cpudecoder = &CPU_Core_Normal_Run;
-	CPU_Cycles = 0;
-	CPU_CycleLeft = CPU_CycleMax;
-	cpu.mpl = 3;
-	cpu.cpl = 0;
-	cpu_regs = {};
+void CPU_SyncCycleMaxToProp(void) {
+    char tmp[64];
 
-	SegSet16(cs,0); Segs.limit[cs] = do_seg_limits ? 0xFFFF : ((PhysPt)(~0UL)); Segs.expanddown[cs] = false;
-	SegSet16(ds,0); Segs.limit[ds] = do_seg_limits ? 0xFFFF : ((PhysPt)(~0UL)); Segs.expanddown[ds] = false;
-	SegSet16(es,0); Segs.limit[es] = do_seg_limits ? 0xFFFF : ((PhysPt)(~0UL)); Segs.expanddown[es] = false;
-	SegSet16(fs,0); Segs.limit[fs] = do_seg_limits ? 0xFFFF : ((PhysPt)(~0UL)); Segs.expanddown[fs] = false;
-	SegSet16(gs,0); Segs.limit[gs] = do_seg_limits ? 0xFFFF : ((PhysPt)(~0UL)); Segs.expanddown[gs] = false;
-	SegSet16(ss,0); Segs.limit[ss] = do_seg_limits ? 0xFFFF : ((PhysPt)(~0UL)); Segs.expanddown[ss] = false;
+    Section* sec=control->GetSection("cpu");
+	const Section_prop * secprop = static_cast<Section_prop *>(sec);
+    Prop_multival* p = secprop->Get_multival("cycles");
+    Property* prop = p->GetSection()->Get_prop("type");
+    sprintf(tmp,"%llu",(unsigned long long)CPU_CycleMax);
+    prop->SetValue(tmp);
+}
 
-	CPU_SetFlags(FLAG_IF,FMASK_ALL);		//Enable interrupts
-	fpu.mxcsr=0x1F80; // The default MXCSR value is... [https://www.felixcloutier.com/x86/ldmxcsr]
-	cpu.cr0=0x00000000;
-	cpu.cr4=0xffffffff;
-	CPU_SET_CRX(0,0);						//Initialize
-	CPU_SET_CRX(4,0);
-	cpu.code.big=false;
-	cpu.stack.mask=0xffff;
-	cpu.stack.notmask=0xffff0000;
-	cpu.stack.big=false;
-	cpu.trap_skip=false;
-	cpu.idt.SetBase(0);
-	cpu.idt.SetLimit(1023);
+void CPU_CycleIncrease(bool pressed) {
+	if (!pressed) return;
 
-	for (Bitu i=0; i<7; i++) {
-		cpu.drx[i]=0;
-		cpu.trx[i]=0;
+	if (CPU_CycleAutoAdjust) {
+		CPU_CyclePercUsed+=5;
+		if (CPU_CyclePercUsed>105) CPU_CyclePercUsed=105;
+		LOG_MSG("CPU speed: max %ld percent.",(unsigned long)CPU_CyclePercUsed);
+		GFX_SetTitle((int32_t)CPU_CyclePercUsed,-1,-1,false);
+	} else {
+		RDTSC_rebase();
+		int32_t old_cycles= (int32_t)CPU_CycleMax;
+		if (CPU_CycleUp < 100) {
+			CPU_CycleMax = (int32_t)(CPU_CycleMax * (1 + (float)CPU_CycleUp / 100.0));
+		} else {
+			CPU_CycleMax = (int32_t)(CPU_CycleMax + CPU_CycleUp);
+		}
+
+		CPU_CycleLeft=0;CPU_Cycles=0;
+		if (CPU_CycleMax==old_cycles) CPU_CycleMax++;
+		if (CPU_AutoDetermineMode&CPU_AUTODETERMINE_CYCLES) {
+		    LOG_MSG("CPU:%ld cycles (auto)",(unsigned long)CPU_CycleMax);
+		} else {
+		    CPU_CyclesSet=CPU_CycleMax;
+#if (C_DYNAMIC_X86)
+            if (CPU_CycleMax > 15000 && cpudecoder != &CPU_Core_Dyn_X86_Run)
+                LOG_MSG("CPU speed: fixed %ld cycles. If you need more than 20000, try core=dynamic in DOSBox-X's options.",(unsigned long)CPU_CycleMax);
+            else
+// TODO: Add C_DYNREC version
+#endif
+                LOG_MSG("CPU speed: fixed %ld cycles.",(unsigned long)CPU_CycleMax);
+        }
+		GFX_SetTitle((int32_t)CPU_CycleMax,-1,-1,false);
+        CPU_SyncCycleMaxToProp();
 	}
-	cpu.drx[6]=0xffff1ff0;
-	cpu.drx[7]=0x00000400;
-	CPU_JMP(false,0,0,0);
+}
+
+void CPU_CycleDecrease(bool pressed) {
+	if (!pressed) return;
+	if (CPU_CycleAutoAdjust) {
+		CPU_CyclePercUsed-=5;
+		if (CPU_CyclePercUsed<=0) CPU_CyclePercUsed=1;
+		if(CPU_CyclePercUsed <=70)
+			LOG_MSG("CPU speed: max %ld percent. If the game runs too fast, try a fixed cycles amount in DOSBox-X's options.",(unsigned long)CPU_CyclePercUsed);
+		else
+			LOG_MSG("CPU speed: max %ld percent.",(unsigned long)CPU_CyclePercUsed);
+		GFX_SetTitle((int32_t)CPU_CyclePercUsed,-1,-1,false);
+	} else {
+		RDTSC_rebase();
+		if (CPU_CycleDown < 100) {
+			CPU_CycleMax = (int32_t)(CPU_CycleMax / (1 + (float)CPU_CycleDown / 100.0));
+		} else {
+			CPU_CycleMax = (int32_t)(CPU_CycleMax - CPU_CycleDown);
+		}
+		CPU_CycleLeft=0;CPU_Cycles=0;
+		if (CPU_CycleMax <= 0) CPU_CycleMax=1;
+		if (CPU_AutoDetermineMode&CPU_AUTODETERMINE_CYCLES) {
+		    LOG_MSG("CPU:%ld cycles (auto)",(unsigned long)CPU_CycleMax);
+		} else {
+		    CPU_CyclesSet=CPU_CycleMax;
+		    LOG_MSG("CPU speed: fixed %ld cycles.",(unsigned long)CPU_CycleMax);
+		}
+		GFX_SetTitle((int32_t)CPU_CycleMax,-1,-1,false);
+        CPU_SyncCycleMaxToProp();
+	}
+}
+
+static void CPU_ToggleAutoCycles(bool pressed) {
+    if (!pressed)
+        return;
+
+    Section* sec=control->GetSection("cpu");
+    if (sec) {
+        std::string tmp("cycles=");
+        if (CPU_CycleAutoAdjust) {
+            std::ostringstream str;
+            str << "fixed " << CPU_CyclesSet;
+            tmp.append(str.str());
+        } else if (CPU_AutoDetermineMode&CPU_AUTODETERMINE_CYCLES) {
+            tmp.append("max");
+        } else {
+            tmp.append("auto");
+        }
+
+        sec->HandleInputline(tmp);
+    }
+}
+
+#if !defined(C_EMSCRIPTEN)
+static void CPU_ToggleFullCore(bool pressed) {
+    if (!pressed) return;
+    Section* sec=control->GetSection("cpu");
+    if(sec) {
+	std::string tmp="core=full";
+	sec->HandleInputline(tmp);
+    }
+}
+
+static void CPU_ToggleSimpleCore(bool pressed) {
+    if (!pressed) return;
+    Section* sec=control->GetSection("cpu");
+    if(sec) {
+	std::string tmp="core=simple";
+	sec->HandleInputline(tmp);
+    }
+}
+#endif
+
+static void CPU_ToggleNormalCore(bool pressed) {
+    if (!pressed) return;
+    Section* sec=control->GetSection("cpu");
+    if(sec) {
+	std::string tmp="core=normal";
+	sec->HandleInputline(tmp);
+    }
+}
+
+#if (C_DYNAMIC_X86) || (C_DYNREC)
+static void CPU_ToggleDynamicCore(bool pressed) {
+    if (!pressed) return;
+    Section* sec=control->GetSection("cpu");
+    if(sec) {
+	std::string tmp="core=dynamic";
+#if (C_DYNAMIC_X86) && (C_DYNREC)
+	if (save_dynamic_rec) tmp="core=dynamic_rec";
+#endif
+	sec->HandleInputline(tmp);
+    }
+}
+#endif
+
+void CPU_Enable_SkipAutoAdjust(void) {
+	if (CPU_CycleAutoAdjust) {
+		RDTSC_rebase();
+		CPU_CycleMax /= 2;
+		if (CPU_CycleMax < CPU_CYCLES_LOWER_LIMIT)
+			CPU_CycleMax = CPU_CYCLES_LOWER_LIMIT;
+	}
+	CPU_SkipCycleAutoAdjust=true;
+}
+
+void CPU_Disable_SkipAutoAdjust(void) {
+	CPU_SkipCycleAutoAdjust=false;
+}
+
+
+extern int32_t ticksDone;
+extern uint32_t ticksScheduled;
+extern int dynamic_core_cache_block_size;
+
+void CPU_Reset_AutoAdjust(void) {
+	CPU_IODelayRemoved = 0;
+	ticksDone = 0;
+	ticksScheduled = 0;
+}
+
+class Weitek_PageHandler : public PageHandler {
+public:
+	Weitek_PageHandler(HostPt /*addr*/){
+		flags=PFLAG_NOCODE;
+	}
+
+	~Weitek_PageHandler() {
+	}
+
+	uint8_t readb(PhysPt addr) override;
+	void writeb(PhysPt addr,uint8_t val) override;
+	uint16_t readw(PhysPt addr) override;
+	void writew(PhysPt addr,uint16_t val) override;
+	uint32_t readd(PhysPt addr) override;
+	void writed(PhysPt addr,uint32_t val) override;
+};
+
+uint8_t Weitek_PageHandler::readb(PhysPt addr) {
+	LOG_MSG("Weitek stub: readb at 0x%lx",(unsigned long)addr);
+	return (uint8_t)-1;
+}
+void Weitek_PageHandler::writeb(PhysPt addr,uint8_t val) {
+	LOG_MSG("Weitek stub: writeb at 0x%lx val=0x%lx",(unsigned long)addr,(unsigned long)val);
+}
+
+uint16_t Weitek_PageHandler::readw(PhysPt addr) {
+	LOG_MSG("Weitek stub: readw at 0x%lx",(unsigned long)addr);
+	return (uint16_t)-1;
+}
+
+void Weitek_PageHandler::writew(PhysPt addr,uint16_t val) {
+	LOG_MSG("Weitek stub: writew at 0x%lx val=0x%lx",(unsigned long)addr,(unsigned long)val);
+}
+
+uint32_t Weitek_PageHandler::readd(PhysPt addr) {
+	LOG_MSG("Weitek stub: readd at 0x%lx",(unsigned long)addr);
+	return (uint32_t)-1;
+}
+
+void Weitek_PageHandler::writed(PhysPt addr,uint32_t val) {
+	LOG_MSG("Weitek stub: writed at 0x%lx val=0x%lx",(unsigned long)addr,(unsigned long)val);
+}
+
+Weitek_PageHandler weitek_pagehandler(nullptr);
+
+PageHandler* weitek_memio_cb(MEM_CalloutObject &co,Bitu phys_page) {
+    (void)co; // UNUSED
+    (void)phys_page; // UNUSED
+    return &weitek_pagehandler;
+}
+
+bool CpuType_Auto(DOSBoxMenu * const menu,DOSBoxMenu::item * const menuitem) {
+    (void)menu;//UNUSED
+    (void)menuitem;//UNUSED
+    Section* sec=control->GetSection("cpu");
+    if (sec) sec->HandleInputline("cputype=auto");
+    return true;
+}
+
+bool CpuType_ByName(DOSBoxMenu * const menu,DOSBoxMenu::item * const menuitem) {
+    (void)menu;//UNUSED
+
+    const char *name = menuitem->get_name().c_str();
+
+    /* name should be cputype_... */
+    if (!strncmp(name,"cputype_",8)) name += 8;
+    else abort();
+
+    Section* sec=control->GetSection("cpu");
+    if (sec) sec->HandleInputline(std::string("cputype=")+name);
+    return true;
+}
+
+static int pcpu_type = -1;
+
+static MEM_Callout_t weitek_lfb_cb = MEM_Callout_t_none;
+static Bitu weitek_lfb = 0xC0000000UL;
+static Bitu weitek_lfb_pages = 0x2000000UL >> 12UL; /* "The coprocessor will respond to memory addresses 0xC0000000-0xC1FFFFFF" */
+
+void Weitek_Init() {
+	// weitek coprocessor emulation?
+	if (CPU_ArchitectureType == CPU_ARCHTYPE_386 || CPU_ArchitectureType == CPU_ARCHTYPE_486OLD || CPU_ArchitectureType == CPU_ARCHTYPE_486NEW) {
+		const Section_prop *dsection = static_cast<Section_prop *>(control->GetSection("dosbox"));
+
+		enable_weitek = dsection->Get_bool("weitek");
+		if (enable_weitek) {
+			LOG_MSG("Weitek coprocessor emulation enabled");
+
+			if (weitek_lfb_cb == MEM_Callout_t_none) {
+				weitek_lfb_cb = MEM_AllocateCallout(MEM_TYPE_MB);
+				if (weitek_lfb_cb == MEM_Callout_t_none) E_Exit("Unable to allocate weitek cb for LFB");
+			}
+
+			{
+				MEM_CalloutObject *cb = MEM_GetCallout(weitek_lfb_cb);
+
+				assert(cb != NULL);
+				cb->Uninstall();
+				cb->Install(weitek_lfb>>12UL,MEMMASK_Combine(MEMMASK_FULL,MEMMASK_Range(weitek_lfb_pages)),weitek_memio_cb);
+
+				MEM_PutCallout(cb);
+			}
+		}
+	}
+	else {
+		enable_weitek = false;
+	}
+}
+
+class CPU: public Module_base {
+private:
+	static bool inited;
+public:
+	CPU(Section* configuration):Module_base(configuration) {
+		const Section_prop * section=static_cast<Section_prop *>(configuration);
+		DOSBoxMenu::item *item;
+
+		if(inited) {
+			CPU::Change_Config(configuration);
+			return;
+		}
+//		Section_prop * section=static_cast<Section_prop *>(configuration);
+		inited=true;
+		reg_eax=0;
+		reg_ebx=0;
+		reg_ecx=0;
+		reg_edx=0;
+		reg_edi=0;
+		reg_esi=0;
+		reg_ebp=0;
+		reg_esp=0;
+
+		do_lds_wraparound = section->Get_bool("lds wraparound");
+		do_seg_limits = section->Get_bool("segment limits");
+	
+		SegSet16(cs,0); Segs.limit[cs] = do_seg_limits ? 0xFFFF : ((PhysPt)(~0UL)); Segs.expanddown[cs] = false;
+		SegSet16(ds,0); Segs.limit[ds] = do_seg_limits ? 0xFFFF : ((PhysPt)(~0UL)); Segs.expanddown[ds] = false;
+		SegSet16(es,0); Segs.limit[es] = do_seg_limits ? 0xFFFF : ((PhysPt)(~0UL)); Segs.expanddown[es] = false;
+		SegSet16(fs,0); Segs.limit[fs] = do_seg_limits ? 0xFFFF : ((PhysPt)(~0UL)); Segs.expanddown[fs] = false;
+		SegSet16(gs,0); Segs.limit[gs] = do_seg_limits ? 0xFFFF : ((PhysPt)(~0UL)); Segs.expanddown[gs] = false;
+		SegSet16(ss,0); Segs.limit[ss] = do_seg_limits ? 0xFFFF : ((PhysPt)(~0UL)); Segs.expanddown[ss] = false;
+	
+		CPU_SetFlags(FLAG_IF,FMASK_ALL);		//Enable interrupts
+		fpu.mxcsr=0x1F80; // The default MXCSR value is... [https://www.felixcloutier.com/x86/ldmxcsr]
+		cpu.cr0=0x00000000;
+		cpu.cr4=0xffffffff;
+		CPU_SET_CRX(0,0);						//Initialize
+		CPU_SET_CRX(4,0);
+		cpu.code.big=false;
+		cpu.stack.mask=0xffff;
+		cpu.stack.notmask=0xffff0000;
+		cpu.stack.big=false;
+		cpu.trap_skip=false;
+		cpu.idt.SetBase(0);
+		cpu.idt.SetLimit(1023);
+
+		for (Bitu i=0; i<7; i++) {
+			cpu.drx[i]=0;
+			cpu.trx[i]=0;
+		}
+		if (CPU_ArchitectureType>=CPU_ARCHTYPE_PENTIUM) {
+			cpu.drx[6]=0xffff0ff0;
+		} else {
+			cpu.drx[6]=0xffff1ff0;
+		}
+		cpu.drx[7]=0x00000400;
+
+		/* Init the cpu cores */
+		CPU_Core_Normal_Init();
+#if !defined(C_EMSCRIPTEN)
+		CPU_Core_Simple_Init();
+		CPU_Core_Full_Init();
+#endif
+#if (C_DYNAMIC_X86)
+		CPU_Core_Dyn_X86_Init();
+#endif
+#if (C_DYNREC)
+		CPU_Core_Dynrec_Init();
+#endif
+
+		MAPPER_AddHandler(CPU_ToggleAutoCycles,MK_nothing,0,"cycauto","Toggle auto cycles",&item);
+		item->set_text("Auto cycles");
+		item->set_description("Enable automatic cycle count");
+
+		MAPPER_AddHandler(CPU_CycleDecrease,MK_minus,MMODHOST,"cycledown","Decrement cycles",&item);
+		item->set_text("Decrement cycles");
+
+		MAPPER_AddHandler(CPU_CycleIncrease,MK_equals,MMODHOST,"cycleup","Increment cycles",&item);
+		item->set_text("Increment cycles");
+
+		MAPPER_AddHandler(CPU_ToggleNormalCore,MK_nothing,0,"normal"  ,"CPU: normal core", &item);
+		item->set_text("Normal core");
+
+#if (C_DYNAMIC_X86) || (C_DYNREC)
+		MAPPER_AddHandler(CPU_ToggleDynamicCore,MK_nothing,0,"dynamic","CPU: dynamic core",&item);
+		item->set_text("Dynamic core");
+#endif
+#if !defined(C_EMSCRIPTEN)
+		MAPPER_AddHandler(CPU_ToggleSimpleCore,MK_nothing,0,"simple","CPU: simple core",&item);
+		item->set_text("Simple core");
+		MAPPER_AddHandler(CPU_ToggleFullCore,MK_nothing,0,"full","CPU: full core",&item);
+		item->set_text("Full core");
+#endif
+
+		/* these are not mapper shortcuts, and probably should not be mapper shortcuts */
+		mainMenu.alloc_item(DOSBoxMenu::item_type_id,"cputype_auto").
+			set_text("Auto").set_callback_function(CpuType_Auto);
+		mainMenu.alloc_item(DOSBoxMenu::item_type_id,"cputype_8086").
+			set_text("8086").set_callback_function(CpuType_ByName);
+		mainMenu.alloc_item(DOSBoxMenu::item_type_id,"cputype_8086_prefetch").
+			set_text("8086 with prefetch").set_callback_function(CpuType_ByName);
+		mainMenu.alloc_item(DOSBoxMenu::item_type_id,"cputype_80186").
+			set_text("80186").set_callback_function(CpuType_ByName);
+		mainMenu.alloc_item(DOSBoxMenu::item_type_id,"cputype_80186_prefetch").
+			set_text("80186 with prefetch").set_callback_function(CpuType_ByName);
+		mainMenu.alloc_item(DOSBoxMenu::item_type_id,"cputype_286").
+			set_text("286").set_callback_function(CpuType_ByName);
+		mainMenu.alloc_item(DOSBoxMenu::item_type_id,"cputype_286_prefetch").
+			set_text("286 with prefetch").set_callback_function(CpuType_ByName);
+		mainMenu.alloc_item(DOSBoxMenu::item_type_id,"cputype_386").
+			set_text("386").set_callback_function(CpuType_ByName);
+		mainMenu.alloc_item(DOSBoxMenu::item_type_id,"cputype_386_prefetch").
+			set_text("386 with prefetch").set_callback_function(CpuType_ByName);
+		mainMenu.alloc_item(DOSBoxMenu::item_type_id,"cputype_486old").
+			set_text("486 (old)").set_callback_function(CpuType_ByName);
+		mainMenu.alloc_item(DOSBoxMenu::item_type_id,"cputype_486old_prefetch").
+			set_text("486 (old) with prefetch").set_callback_function(CpuType_ByName);
+		mainMenu.alloc_item(DOSBoxMenu::item_type_id,"cputype_486").
+			set_text("486").set_callback_function(CpuType_ByName);
+		mainMenu.alloc_item(DOSBoxMenu::item_type_id,"cputype_486_prefetch").
+			set_text("486 with prefetch").set_callback_function(CpuType_ByName);
+
+		mainMenu.alloc_item(DOSBoxMenu::item_type_id,"cputype_pentium").
+			set_text("Pentium").set_callback_function(CpuType_ByName);
+		mainMenu.alloc_item(DOSBoxMenu::item_type_id,"cputype_pentium_mmx").
+			set_text("Pentium MMX").set_callback_function(CpuType_ByName);
+		mainMenu.alloc_item(DOSBoxMenu::item_type_id,"cputype_ppro_slow").
+			set_text("Pentium Pro").set_callback_function(CpuType_ByName);
+		mainMenu.alloc_item(DOSBoxMenu::item_type_id,"cputype_pentium_ii").
+			set_text("Pentium II").set_callback_function(CpuType_ByName);
+		mainMenu.alloc_item(DOSBoxMenu::item_type_id,"cputype_pentium_iii").
+			set_text("Pentium III").set_callback_function(CpuType_ByName);
+
+		mainMenu.alloc_item(DOSBoxMenu::item_type_id,"cputype_experimental").
+			set_text("Experimental").set_callback_function(CpuType_ByName);
+
+		do_pse = false;
+		enable_pse = false;
+
+		CPU::Change_Config(configuration);	
+		CPU_JMP(false,0,0,0);					//Setup the first cpu core
+		menu_update_dynamic();
+
+		if(CPU_ArchitectureType >= CPU_ARCHTYPE_486NEW) {
+			cpu.cr4 = 0;
+		}
+	}
+	bool Change_Config(Section* newconfig) override {
+		const Section_prop * section=static_cast<Section_prop *>(newconfig);
+		CPU_AutoDetermineMode=CPU_AUTODETERMINE_NONE;
+		//CPU_CycleLeft=0;//needed ?
+		CPU_Cycles=0;
+		CPU_SkipCycleAutoAdjust=false;
+
+		report_fdiv_bug = section->Get_bool("report fdiv bug");
+		ignore_opcode_63 = section->Get_bool("ignore opcode 63");
+		cpu_double_fault_enable = section->Get_bool("double fault");
+		cpu_triple_fault_reset = section->Get_bool("reset on triple fault");
+		dos_clear_tf_on_int01 = section->Get_bool("clear trap flag on unhandled int 1");
+		cpu_allow_big16 = section->Get_bool("realbig16");
+
+		const char *dynamic_core_paging = section->Get_string("use dynamic core with paging on");
+		auto_determine_dynamic_core_paging = !strlen(dynamic_core_paging) || !strcasecmp(dynamic_core_paging, "auto") || !strcasecmp(dynamic_core_paging, "-1");
+		if (auto_determine_dynamic_core_paging) {
+#ifdef NBOX_X
+			use_dynamic_core_with_paging = PAGING_Enabled();
+#else
+			int coretype=CPU_IsDynamicCore();
+			use_dynamic_core_with_paging = coretype==1?PAGING_Enabled()&&dos_kernel_disabled:(coretype==2?PAGING_Enabled()&&!dos_kernel_disabled:PAGING_Enabled());
+#endif
+		} else {
+			use_dynamic_core_with_paging = !strcasecmp(dynamic_core_paging, "true") || !strcasecmp(dynamic_core_paging, "1");
+		}
+
+		if (cpu_allow_big16) {
+			/* FIXME: GCC 4.8: How is this an empty body? Explain. */
+			LOG(LOG_CPU,LOG_DEBUG)("Emulation of the B (big) bit in real mode enabled\n");
+		}
+
+		always_report_double_fault = section->Get_bool("always report double fault");
+		always_report_triple_fault = section->Get_bool("always report triple fault");
+
+		dynamic_core_cache_block_size = section->Get_int("dynamic core cache block size");
+		if (dynamic_core_cache_block_size < 1 || dynamic_core_cache_block_size > 65536) dynamic_core_cache_block_size = 32;
+
+		Prop_multival* p = section->Get_multival("cycles");
+		std::string type = p->GetSection()->Get_string("type");
+		std::string str ;
+		CommandLine cmd(nullptr,p->GetSection()->Get_string("parameters"));
+		if (type=="max") {
+			RDTSC_rebase();
+			CPU_CycleMax=0;
+			CPU_CyclePercUsed=100;
+			CPU_CycleAutoAdjust=true;
+			CPU_CycleLimit=-1;
+			for (Bitu cmdnum=1; cmdnum<=cmd.GetCount(); cmdnum++) {
+				if (cmd.FindCommand((unsigned int)cmdnum,str)) {
+					if (str.find('%')==str.length()-1) {
+						str.erase(str.find('%'));
+						int percval=0;
+						std::istringstream stream(str);
+						stream >> percval;
+						if ((percval>0) && (percval<=105)) CPU_CyclePercUsed=(int32_t)percval;
+					} else if (str=="limit") {
+						cmdnum++;
+						if (cmd.FindCommand((unsigned int)cmdnum,str)) {
+							int cyclimit=0;
+							std::istringstream stream(str);
+							stream >> cyclimit;
+							if (cyclimit>0) CPU_CycleLimit=cyclimit;
+						}
+					}
+				}
+			}
+		} else {
+			if (type=="auto") {
+				RDTSC_rebase();
+				CPU_AutoDetermineMode|=CPU_AUTODETERMINE_CYCLES;
+				CPU_CycleMax=3000;
+				CPU_OldCycleMax=3000;
+				CPU_CyclePercUsed=100;
+				for (Bitu cmdnum=0; cmdnum<=cmd.GetCount(); cmdnum++) {
+					if (cmd.FindCommand((unsigned int)cmdnum,str)) {
+						if (str.find('%')==str.length()-1) {
+							str.erase(str.find('%'));
+							int percval=0;
+							std::istringstream stream(str);
+							stream >> percval;
+							if ((percval>0) && (percval<=105)) CPU_CyclePercUsed=(int32_t)percval;
+						} else if (str=="limit") {
+							cmdnum++;
+							if (cmd.FindCommand((unsigned int)cmdnum,str)) {
+								int cyclimit=0;
+								std::istringstream stream(str);
+								stream >> cyclimit;
+								if (cyclimit>0) CPU_CycleLimit=cyclimit;
+							}
+						} else {
+							int rmdval=0;
+							std::istringstream stream(str);
+							stream >> rmdval;
+							if (rmdval>0) {
+								RDTSC_rebase();
+								CPU_CycleMax=(int32_t)rmdval;
+								CPU_OldCycleMax=(int32_t)rmdval;
+							}
+						}
+					}
+				}
+			} else if(type =="fixed") {
+				cmd.FindCommand(1,str);
+				int rmdval=0;
+				std::istringstream stream(str);
+				stream >> rmdval;
+				RDTSC_rebase();
+				CPU_CycleMax=(int32_t)rmdval;
+			} else {
+				std::istringstream stream(type);
+				int rmdval=0;
+				stream >> rmdval;
+				if(rmdval) {
+					RDTSC_rebase();
+					CPU_CycleMax=(int32_t)rmdval;
+					CPU_CyclesSet=(int32_t)rmdval;
+				}
+			}
+			CPU_CycleAutoAdjust=false;
+		}
+
+		menu_update_autocycle();
+
+		cpu_rep_max=section->Get_int("interruptible rep string op");
+		ignore_undefined_msr=section->Get_bool("ignore undefined msr");
+		enable_msr=section->Get_bool("enable msr");
+		enable_syscall=section->Get_bool("enable syscall");
+		enable_cmpxchg8b=section->Get_bool("enable cmpxchg8b");
+		enable_sse2=section->Get_bool("enable sse2");
+		CPU_CycleUp=section->Get_int("cycleup");
+		CPU_CycleDown=section->Get_int("cycledown");
+		std::string core(section->Get_string("core"));
+		cpudecoder=&CPU_Core_Normal_Run;
+		safe_strncpy(core_mode,core.c_str(),15);
+
+		if (enable_syscall && !enable_msr) {
+			UNBLOCKED_LOG(LOG_CPU,LOG_WARN)("syscall (SYSENTER/SYSEXIT) requires that model specific registers (RDMSR/WRMSR) are enabled");
+			enable_syscall = false;
+		}
+
+		core_mode[15] = '\0';
+		if (core == "normal") {
+			cpudecoder=&CPU_Core_Normal_Run;
+		} else if (core =="simple") {
+#if defined(C_EMSCRIPTEN)
+			cpudecoder=&CPU_Core_Normal_Run;
+#else
+			cpudecoder=&CPU_Core_Simple_Run;
+#endif
+		} else if (core == "full") {
+#if defined(C_EMSCRIPTEN)
+			cpudecoder=&CPU_Core_Normal_Run;
+#else
+			cpudecoder=&CPU_Core_Full_Run;
+#endif
+		} else if (core == "auto") {
+			cpudecoder=&CPU_Core_Normal_Run;
+			CPU_AutoDetermineMode|=CPU_AUTODETERMINE_CORE;
+			mainMenu.get_item("mapper_normal").check(true).refresh_item(mainMenu);
+#if defined(C_DYNAMIC_X86) || defined(C_DYNREC)
+			mainMenu.get_item("mapper_dynamic").check(false).refresh_item(mainMenu);
+#endif
+#if (C_DYNAMIC_X86)
+		} else if ((core == "dynamic" && GetDynamicType()==1) || core == "dynamic_x86") {
+			cpudecoder=&CPU_Core_Dyn_X86_Run;
+			CPU_Core_Dyn_X86_SetFPUMode(true);
+		} else if (core == "dynamic_nodhfpu") {
+			cpudecoder=&CPU_Core_Dyn_X86_Run;
+			CPU_Core_Dyn_X86_SetFPUMode(false);
+#endif
+#if (C_DYNREC)
+		} else if ((core == "dynamic" && GetDynamicType()==2) || core == "dynamic_rec") {
+			cpudecoder=&CPU_Core_Dynrec_Run;
+#endif
+		} else {
+			strcpy(core_mode,"normal");
+			cpudecoder=&CPU_Core_Normal_Run;
+			LOG_MSG("CPU:Unknown core type %s, switching back to normal.",core.c_str());
+		}
+
+#if (C_DYNAMIC_X86)
+		CPU_Core_Dyn_X86_Cache_Init((core == "dynamic" && GetDynamicType()==1) || (core == "dynamic_x86") || (core == "dynamic_nodhfpu"));
+#endif
+#if (C_DYNREC)
+		CPU_Core_Dynrec_Cache_Init((core == "dynamic" && GetDynamicType()==2) || (core == "dynamic_rec"));
+#endif
+
+		CPU_ArchitectureType = CPU_ARCHTYPE_MIXED;
+		std::string cputype(section->Get_string("cputype"));
+		if (cputype == "auto") {
+			CPU_ArchitectureType = CPU_ARCHTYPE_MIXED;
+		} else if (cputype == "experimental") {
+			CPU_ArchitectureType = CPU_ARCHTYPE_EXPERIMENTAL;
+		} else if (cputype == "8086") {
+			CPU_ArchitectureType = CPU_ARCHTYPE_8086;
+			cpudecoder=&CPU_Core8086_Normal_Run;
+		} else if (cputype == "8086_prefetch") { /* 6-byte prefetch queue ref [http://www.phatcode.net/res/224/files/html/ch11/11-02.html] */
+			CPU_ArchitectureType = CPU_ARCHTYPE_8086;
+			if (core == "normal") {
+				cpudecoder=&CPU_Core8086_Prefetch_Run;
+				CPU_PrefetchQueueSize = 4; /* Emulate the 8088, which was more common in home PCs than having an 8086 */
+			} else if (core == "auto") {
+				cpudecoder=&CPU_Core8086_Prefetch_Run;
+				CPU_PrefetchQueueSize = 4; /* Emulate the 8088, which was more common in home PCs than having an 8086 */
+				CPU_AutoDetermineMode&=(~CPU_AUTODETERMINE_CORE);
+			} else {
+				E_Exit("prefetch queue emulation requires the normal core setting.");
+			}
+		} else if (cputype == "80186") {
+			CPU_ArchitectureType = CPU_ARCHTYPE_80186;
+			cpudecoder=&CPU_Core286_Normal_Run;
+		} else if (cputype == "80186_prefetch") { /* 6-byte prefetch queue ref [http://www.phatcode.net/res/224/files/html/ch11/11-02.html] */
+			CPU_ArchitectureType = CPU_ARCHTYPE_80186;
+			if (core == "normal") {
+				cpudecoder=&CPU_Core286_Prefetch_Run; /* TODO: Alternate 16-bit only decoder for 286 that does NOT include 386+ instructions */
+				CPU_PrefetchQueueSize = 6;
+			} else if (core == "auto") {
+				cpudecoder=&CPU_Core286_Prefetch_Run; /* TODO: Alternate 16-bit only decoder for 286 that does NOT include 386+ instructions */
+				CPU_PrefetchQueueSize = 6;
+				CPU_AutoDetermineMode&=(~CPU_AUTODETERMINE_CORE);
+			} else {
+				E_Exit("prefetch queue emulation requires the normal core setting.");
+			}
+		} else if (cputype == "286") {
+			CPU_ArchitectureType = CPU_ARCHTYPE_286;
+			cpudecoder=&CPU_Core286_Normal_Run;
+		} else if (cputype == "286_prefetch") { /* 6-byte prefetch queue ref [http://www.phatcode.net/res/224/files/html/ch11/11-02.html] */
+			CPU_ArchitectureType = CPU_ARCHTYPE_286;
+			if (core == "normal") {
+				cpudecoder=&CPU_Core286_Prefetch_Run; /* TODO: Alternate 16-bit only decoder for 286 that does NOT include 386+ instructions */
+				CPU_PrefetchQueueSize = 6;
+			} else if (core == "auto") {
+				cpudecoder=&CPU_Core286_Prefetch_Run; /* TODO: Alternate 16-bit only decoder for 286 that does NOT include 386+ instructions */
+				CPU_PrefetchQueueSize = 6;
+				CPU_AutoDetermineMode&=(~CPU_AUTODETERMINE_CORE);
+			} else {
+				E_Exit("prefetch queue emulation requires the normal core setting.");
+			}
+		} else if (cputype == "386") {
+			CPU_ArchitectureType = CPU_ARCHTYPE_386;
+		} else if (cputype == "386_prefetch") {
+			CPU_ArchitectureType = CPU_ARCHTYPE_386;
+			if (core == "normal") {
+				cpudecoder=&CPU_Core_Prefetch_Run;
+				CPU_PrefetchQueueSize = 16;
+			} else if (core == "auto") {
+				cpudecoder=&CPU_Core_Prefetch_Run;
+				CPU_PrefetchQueueSize = 16;
+				CPU_AutoDetermineMode&=(~CPU_AUTODETERMINE_CORE);
+			} else {
+				E_Exit("prefetch queue emulation requires the normal core setting.");
+			}
+		} else if (cputype == "486") {
+			CPU_ArchitectureType = CPU_ARCHTYPE_486NEW;
+		} else if (cputype == "486_prefetch") {
+			CPU_ArchitectureType = CPU_ARCHTYPE_486NEW;
+			if (core == "normal") {
+				cpudecoder=&CPU_Core_Prefetch_Run;
+				CPU_PrefetchQueueSize = 32;
+			} else if (core == "auto") {
+				cpudecoder=&CPU_Core_Prefetch_Run;
+				CPU_PrefetchQueueSize = 32;
+				CPU_AutoDetermineMode&=(~CPU_AUTODETERMINE_CORE);
+			} else {
+				E_Exit("prefetch queue emulation requires the normal core setting.");
+			}
+		} else if (cputype == "486old") {
+			CPU_ArchitectureType = CPU_ARCHTYPE_486OLD;
+		} else if (cputype == "486old_prefetch") {
+			CPU_ArchitectureType = CPU_ARCHTYPE_486OLD;
+			if (core == "normal") {
+				cpudecoder=&CPU_Core_Prefetch_Run;
+				CPU_PrefetchQueueSize = 16;
+			} else if (core == "auto") {
+				cpudecoder=&CPU_Core_Prefetch_Run;
+				CPU_PrefetchQueueSize = 16;
+				CPU_AutoDetermineMode&=(~CPU_AUTODETERMINE_CORE);
+			} else {
+				E_Exit("prefetch queue emulation requires the normal core setting.");
+			}
+		} else if (cputype == "pentium") {
+			CPU_ArchitectureType = CPU_ARCHTYPE_PENTIUM;
+		} else if (cputype == "pentium_mmx") {
+#if C_FPU
+			CPU_ArchitectureType = CPU_ARCHTYPE_PMMXSLOW;
+#else
+			E_Exit("Pentium MMX emulation requires FPU emulation, which was not compiled into this binary");
+#endif
+		} else if (cputype == "ppro_slow") {
+			CPU_ArchitectureType = CPU_ARCHTYPE_PPROSLOW;
+		} else if (cputype == "pentium_ii") {
+			CPU_ArchitectureType = CPU_ARCHTYPE_PENTIUMII;
+		} else if (cputype == "pentium_iii") {
+			CPU_ArchitectureType = CPU_ARCHTYPE_PENTIUMIII;
+		} else if (cputype == "pentium_4") {
+			CPU_ArchitectureType = CPU_ARCHTYPE_PENTIUM4;
+		}
+
+		cpu_custom_cpuid[0] = 0;
+
+		CPU_fixed_RDTSC_rate = section->Get_int("rdtsc rate");
+
+		const char *fpus = section->Get_string("fpu");
+
+		{
+			size_t o=0;
+			const char *s = section->Get_string("cpuid string");
+			if (s != NULL && *s != 0) {
+				const char *os = s;
+
+				while (*s != 0 && o < 12) cpu_custom_cpuid[o++] = *s++;
+				while (o < 12) cpu_custom_cpuid[o++] = ' ';
+
+				if (*s != 0 && o == 12)
+					LOG_MSG("WARNING: CPUID string '%s' truncated. Maximum 12 characters",os);
+			}
+		}
+
+		if (CPU_ArchitectureType >= CPU_ARCHTYPE_486OLD)
+			FPU_ArchitectureType = FPU_ARCHTYPE_BEST;
+		else if (CPU_ArchitectureType >= CPU_ARCHTYPE_386)
+			FPU_ArchitectureType = FPU_ARCHTYPE_387;
+		else if (CPU_ArchitectureType >= CPU_ARCHTYPE_286)
+			FPU_ArchitectureType = FPU_ARCHTYPE_287;
+		else
+			FPU_ArchitectureType = FPU_ARCHTYPE_8087;
+
+		if (!strcmp(fpus,"true") || !strcmp(fpus,"1"))
+			enable_fpu=true;
+		else if (!strcmp(fpus,"false") || !strcmp(fpus,"0"))
+			enable_fpu=false;
+		else if (!strcmp(fpus,"auto"))
+			enable_fpu=(CPU_ArchitectureType >= CPU_ARCHTYPE_486OLD);
+		else if (!strcmp(fpus,"8087"))
+			{ enable_fpu=true; FPU_ArchitectureType = FPU_ARCHTYPE_8087; }
+		else if (!strcmp(fpus,"287"))
+			{ enable_fpu=true; FPU_ArchitectureType = FPU_ARCHTYPE_287; }
+		else if (!strcmp(fpus,"387"))
+			{ enable_fpu=true; FPU_ArchitectureType = FPU_ARCHTYPE_387; }
+		else
+			enable_fpu=true;
+
+		if (enable_fpu) {
+			if (CPU_ArchitectureType >= CPU_ARCHTYPE_486OLD) {
+				if (FPU_ArchitectureType < FPU_ARCHTYPE_BEST) {
+					LOG_MSG("WARNING: 486 or higher with 387 or lower FPU is an unusual combination");
+				}
+			}
+			else if (CPU_ArchitectureType >= CPU_ARCHTYPE_286) {
+				if (FPU_ArchitectureType == FPU_ARCHTYPE_8087 || FPU_ArchitectureType > FPU_ARCHTYPE_387) {
+					LOG_MSG("WARNING: 286/386 with either 8087 or higher than 387 is an unusual combination");
+				}
+			}
+			else { /* 8086/80186 */
+				if (FPU_ArchitectureType >= FPU_ARCHTYPE_287) {
+					LOG_MSG("WARNING: 8086/80186 with anything higher than 8087 is an unusual combination");
+				}
+			}
+		}
+
+		if (!enable_fpu && (cputype == "pentium" || cputype == "pentium_mmx" || cputype == "ppro_slow" || cputype == "pentium_ii"))
+			LOG_MSG("WARNING: Disabling FPU support for this CPU type is unusual, may confuse DOS programs");
+
+		/* WARNING */
+		if (CPU_ArchitectureType == CPU_ARCHTYPE_8086) {
+			LOG_MSG("CPU warning: 8086 cpu type is experimental at this time");
+		}
+		else if (CPU_ArchitectureType == CPU_ARCHTYPE_80186) {
+			LOG_MSG("CPU warning: 80186 cpu type is experimental at this time");
+		}
+
+		{
+			const char *pse = section->Get_string("enable pse");
+			if (!strcmp(pse,"pse40")) {
+				enable_pse = true;
+				enable_pse_extbits = 8;
+			}
+			else if (!strcmp(pse,"pse36")) {
+				enable_pse = true;
+				enable_pse_extbits = 4;
+			}
+			else if (!strcmp(pse,"pse")) {
+				enable_pse = true;
+				enable_pse_extbits = 0;
+			}
+			else if (!strcmp(pse,"none") || !strcmp(pse,"false")) {
+				enable_pse = false;
+			}
+			else {
+				/* auto/true */
+				if (CPU_ArchitectureType >= CPU_ARCHTYPE_PENTIUMII) {
+					enable_pse = true;
+					enable_pse_extbits = 4; // 36-bit
+				}
+				else if (CPU_ArchitectureType >= CPU_ARCHTYPE_486NEW) {
+					enable_pse = true;
+					enable_pse_extbits = 0;
+				}
+				else {
+					enable_pse = false;
+				}
+			}
+
+			if (enable_pse_extbits != 0)
+				enable_pse_extmask = (1u << enable_pse_extbits) - 1u;
+			else
+				enable_pse_extmask = 0;
+
+			LOG(LOG_CPU,LOG_DEBUG)("PSE extensions: enabled=%u bits=%u",enable_pse,enable_pse_extbits);
+		}
+
+		/* because of the way the BIOS writes certain entry points, a reboot is required
+		 * if changing between specific levels of CPU. These entry points will fault the
+		 * CPU otherwise. */
+		bool reboot_now = false;
+
+		if (pcpu_type >= 0 && pcpu_type != CPU_ArchitectureType) {
+			if (CPU_ArchitectureType >= CPU_ARCHTYPE_386) {
+				if (pcpu_type < CPU_ARCHTYPE_386) /* from 8086/286, to 386+ */
+					reboot_now = true;
+			}
+			else if (CPU_ArchitectureType >= CPU_ARCHTYPE_286) {
+				if (pcpu_type >= CPU_ARCHTYPE_386) /* from 386, to 286 */
+					reboot_now = true;
+				else if (pcpu_type < CPU_ARCHTYPE_286) /* from 8086, to 286 */
+					reboot_now = true;
+			}
+			else if (CPU_ArchitectureType >= CPU_ARCHTYPE_80186) {
+				if (pcpu_type >= CPU_ARCHTYPE_286) /* from 286, to 80186 */
+					reboot_now = true;
+				else if (pcpu_type < CPU_ARCHTYPE_80186) /* from 8086, to 80186 */
+					reboot_now = true;
+			}
+			else if (CPU_ArchitectureType >= CPU_ARCHTYPE_8086) {
+				if (pcpu_type >= CPU_ARCHTYPE_80186) /* from 186, to 8086 */
+					reboot_now = true;
+			}
+		}
+
+		pcpu_type = CPU_ArchitectureType;
+
+		if (CPU_ArchitectureType>=CPU_ARCHTYPE_486NEW) CPU_extflags_toggle=(FLAG_ID|FLAG_AC);
+		else if (CPU_ArchitectureType>=CPU_ARCHTYPE_486OLD) CPU_extflags_toggle=FLAG_AC;
+		else CPU_extflags_toggle=0;
+
+		const char *raw_psn = section->Get_string("processor serial number");
+		if (*raw_psn && CPU_ArchitectureType == CPU_ARCHTYPE_PENTIUMIII) {
+			const char *scan = raw_psn;
+			uint16_t w[4];
+			int c=0;
+
+			while (*scan != 0 && c < 4) {
+				if (*scan == ' ') {
+					scan++;
+				}
+				else if (*scan == '-') {
+					scan++;
+				}
+				else if (isxdigit(*scan)) {
+					w[c++] = strtoul(scan,(char**)(&scan),16);
+				}
+				else {
+					break;
+				}
+			}
+
+			while (c < 4) w[c++] = 0;
+
+			p3psn.hi  = (w[0] << 16u) + w[1];
+			p3psn.lo  = (w[2] << 16u) + w[3];
+			p3psn.enabled = true;
+		}
+		else {
+			p3psn.enabled = false;
+		}
+
+		if (cpu_rep_max < 0) cpu_rep_max = 4;	/* compromise to help emulation speed without too much loss of accuracy */
+
+		RDTSC_rebase();
+		if(CPU_CycleMax <= 0) CPU_CycleMax = 3000;
+		if(CPU_CycleUp <= 0)   CPU_CycleUp = 500;
+		if(CPU_CycleDown <= 0) CPU_CycleDown = 20;
+
+		if (enable_cmpxchg8b && CPU_ArchitectureType >= CPU_ARCHTYPE_PENTIUM) LOG_MSG("Pentium CMPXCHG8B emulation is enabled");
+		if (enable_sse2 && CPU_ArchitectureType < CPU_ARCHTYPE_PENTIUMIII) LOG_MSG("enable sse2 has no effect below cputype=pentium_iii");
+
+		if (CPU_ArchitectureType < CPU_ARCHTYPE_486NEW) {
+			do_pse = false;
+			enable_pse = false;
+		}
+
+		menu_update_core();
+		menu_update_cputype();
+
+		void CPU_Core_Prefetch_reset(void);
+		CPU_Core_Prefetch_reset();
+		void CPU_Core286_Prefetch_reset(void);
+		CPU_Core286_Prefetch_reset();
+		void CPU_Core8086_Prefetch_reset(void);
+		CPU_Core8086_Prefetch_reset();
+
+		if (reboot_now) {
+			LOG_MSG("CPU change requires guest system reboot");
+			throw int(3);
+		}
+
+		const char *mask_stack_ptr_enter_leave = section->Get_string("mask stack pointer for enter leave instructions");
+		if (!strcmp(mask_stack_ptr_enter_leave,"true") || !strcmp(mask_stack_ptr_enter_leave,"1")) {
+			mask_stack_ptr_on_enter = true;
+		}
+		else if (!strcmp(mask_stack_ptr_enter_leave,"false") || !strcmp(mask_stack_ptr_enter_leave,"0")) {
+			mask_stack_ptr_on_enter = false;
+		}
+		else {
+			/* auto, which is currently off */
+			mask_stack_ptr_on_enter = false;
+		}
+
+		const char *lmsw_allow_pe_clear = section->Get_string("allow lmsw to exit protected mode");
+		if (!strcmp(lmsw_allow_pe_clear,"true") || !strcmp(lmsw_allow_pe_clear,"1")) {
+			lmsw_allow_clear_pe_bit = true;
+		}
+		else if (!strcmp(lmsw_allow_pe_clear,"false") || !strcmp(lmsw_allow_pe_clear,"0")) {
+			lmsw_allow_clear_pe_bit = false;
+		}
+		else {
+			/* Unless I see otherwise, all x86 architectures do not allow LMSW to clear the PE bit.
+			 * This is required for our VCPI implementation to work because DOS4GW when using VCPI
+			 * likes to SMSW CX, and off the PE bit, and LMSW back, then continue on using the
+			 * PROTECTED MODE segment values. If allowed to clear PE, this would cause a crash.
+			 * Why is DOS4GW masking off PE when it clearly understands it cannot anyway? It does
+			 * this before every protected mode call to VCPI for some reason. */
+			lmsw_allow_clear_pe_bit = false;
+		}
+
+		if (CPU_CycleAutoAdjust) GFX_SetTitle((int32_t)CPU_CyclePercUsed,-1,-1,false);
+		else GFX_SetTitle((int32_t)CPU_CycleMax,-1,-1,false);
+		// savestate support
+		cpu.hlt.old_decoder=cpudecoder;
+		return true;
+	}
+	~CPU(){ /* empty */};
+};
+	
+static CPU * test;
+
+void CPU_ShutDown(Section* sec) {
+    (void)sec;//UNUSED
+
+#if (C_DYNAMIC_X86)
+	CPU_Core_Dyn_X86_Cache_Close();
+#endif
+#if (C_DYNREC)
+	CPU_Core_Dynrec_Cache_Close();
+#endif
+	delete test;
 }
 
 void CPU_OnReset(Section* sec) {
     (void)sec;//UNUSED
     CPU_Exception_Level_Reset();
-	cpudecoder = &CPU_Core_Normal_Run;
+
+	LOG(LOG_CPU,LOG_DEBUG)("CPU reset");
 
 	CPU_Snap_Back_To_Real_Mode();
 	CPU_Snap_Back_Forget();
 	CPU_SetFlags(0,~0UL);
 
 	do_pse = false;
-	cpu.cr4 = 0;
+	if(CPU_ArchitectureType >= CPU_ARCHTYPE_486NEW) {
+		cpu.cr4 = 0;
+	}
+
 	Segs.limit[cs]=0xFFFF;
 	Segs.expanddown[cs]=false;
-	SegSet16(cs,0xF000);
-	reg_eip=0xFFF0;
-	Segs.phys[cs]=0xFFFF0000;
+	if (CPU_ArchitectureType >= CPU_ARCHTYPE_386) {
+		/* 386 and later start at F000:FFF0 with CS base set to FFFF0000 (really?) */
+		SegSet16(cs,0xF000);
+		reg_eip=0xFFF0;
+		Segs.phys[cs]=0xFFFF0000;
+	}
+	else if (CPU_ArchitectureType == CPU_ARCHTYPE_286) {
+		/* 286 starts at F000:FFF0 (FFFF0) */
+		SegSet16(cs,0xF000);
+		reg_eip=0xFFF0;
+	}
+	else {
+		/* 8086 starts at FFFF:0000 (FFFF0) */
+		SegSet16(cs,0xFFFF);
+		reg_eip=0x0000;
+	}
+}
+
+void CPU_OnSectionPropChange(Section *x) {
+	if (test != NULL) test->Change_Config(x);
+}
+
+void CPU_PreInit() {
+	LOG(LOG_MISC,LOG_DEBUG)("Pre-initializing CPU");
+
+	assert(test == NULL);
+	test = new CPU(control->GetSection("cpu"));
+	AddExitFunction(AddExitFunctionFuncPair(CPU_ShutDown),true);
 }
 
 void CPU_Init() {
+	LOG(LOG_MISC,LOG_DEBUG)("Initializing CPU");
+
+	control->GetSection("cpu")->onpropchange.push_back(&CPU_OnSectionPropChange);
+
 	AddVMEventFunction(VM_EVENT_RESET,AddVMEventFunctionFuncPair(CPU_OnReset));
 }
+//initialize static members
+bool CPU::inited=false;
+
+//save state support
+void DescriptorTable::SaveState( std::ostream& stream )
+{
+	WRITE_POD( &table_base, table_base );
+	WRITE_POD( &table_limit, table_limit );
+}
+ 
+ 
+void DescriptorTable::LoadState( std::istream& stream )
+{
+	READ_POD( &table_base, table_base );
+	READ_POD( &table_limit, table_limit );
+}
+
+
+void GDTDescriptorTable::SaveState(std::ostream& stream)
+{
+	this->DescriptorTable::SaveState(stream);
+
+
+	WRITE_POD( &ldt_base, ldt_base );
+	WRITE_POD( &ldt_limit, ldt_limit );
+	WRITE_POD( &ldt_value, ldt_value );
+}
+
+
+void GDTDescriptorTable::LoadState(std::istream& stream)
+{
+	this->DescriptorTable::LoadState(stream);
+
+
+	READ_POD( &ldt_base, ldt_base );
+	READ_POD( &ldt_limit, ldt_limit );
+	READ_POD( &ldt_value, ldt_value );
+}
+
+
+void TaskStateSegment::SaveState( std::ostream& stream )
+{
+	WRITE_POD( &desc.saved, desc.saved );
+	WRITE_POD( &selector, selector );
+	WRITE_POD( &base, base );
+	WRITE_POD( &limit, limit );
+	WRITE_POD( &is386, is386 );
+	WRITE_POD( &valid, valid );
+}
+
+
+void TaskStateSegment::LoadState( std::istream& stream )
+{
+	READ_POD( &desc.saved, desc.saved );
+	READ_POD( &selector, selector );
+	READ_POD( &base, base );
+	READ_POD( &limit, limit );
+	READ_POD( &is386, is386 );
+	READ_POD( &valid, valid );
+}
+
+// TODO: This looks to be unused
+uint16_t CPU_FindDecoderType( CPU_Decoder *decoder )
+{
+    (void)decoder;//UNUSED
+
+	uint16_t decoder_idx;
+
+	decoder_idx = 0xffff;
+
+
+	if(0) {}
+	else if( cpudecoder == &CPU_Core_Normal_Run ) decoder_idx = 0;
+	else if( cpudecoder == &CPU_Core_Prefetch_Run ) decoder_idx = 1;
+#if !defined(C_EMSCRIPTEN)
+	else if( cpudecoder == &CPU_Core_Simple_Run ) decoder_idx = 2;
+	else if( cpudecoder == &CPU_Core_Full_Run ) decoder_idx = 3;
+	else if( cpudecoder == &CPU_Core_Normal_Trap_Run ) decoder_idx = 100;
+#endif
+#if C_DYNAMIC_X86
+	else if( cpudecoder == &CPU_Core_Dyn_X86_Run ) decoder_idx = 4;
+#endif
+#if (C_DYNREC)
+	else if( cpudecoder == &CPU_Core_Dynrec_Run ) decoder_idx = 5;
+#endif
+	else if( cpudecoder == &CPU_Core_Normal_Trap_Run ) decoder_idx = 100;
+#if C_DYNAMIC_X86
+	else if( cpudecoder == &CPU_Core_Dyn_X86_Trap_Run ) decoder_idx = 101;
+#endif
+#if(C_DYNREC)
+	else if( cpudecoder == &CPU_Core_Dynrec_Trap_Run ) decoder_idx = 102;
+#endif
+	else if( cpudecoder == &HLT_Decode ) decoder_idx = 200;
+
+
+	return decoder_idx;
+}
+
+// TODO: This looks to be unused
+CPU_Decoder* CPU_IndexDecoderType(uint16_t decoder_idx)
+{
+    switch (decoder_idx) {
+	    case 0: return &CPU_Core_Normal_Run;
+	    case 1: return &CPU_Core_Prefetch_Run;
+#if !defined(C_EMSCRIPTEN)
+	    case 2: return &CPU_Core_Simple_Run;
+	    case 3: return &CPU_Core_Full_Run;
+#endif
+#if C_DYNAMIC_X86
+	    case 4: return &CPU_Core_Dyn_X86_Run;
+#endif
+#if (C_DYNREC)
+	    case 5: return &CPU_Core_Dynrec_Run;
+#endif
+	    case 100: return &CPU_Core_Normal_Trap_Run;
+#if C_DYNAMIC_X86
+	    case 101: return &CPU_Core_Dyn_X86_Trap_Run;
+#endif
+#if(C_DYNREC)
+	    case 102: return &CPU_Core_Dynrec_Trap_Run;
+#endif
+	    case 200: return &HLT_Decode;
+	    default: return nullptr;
+    }
+}
+
+extern void POD_Save_CPU_Flags( std::ostream& stream );
+extern void POD_Save_CPU_Paging( std::ostream& stream );
+extern void POD_Load_CPU_Flags( std::istream& stream );
+extern void POD_Load_CPU_Paging( std::istream& stream );
+
+#if (C_DYNAMIC_X86)
+extern void CPU_Core_Dyn_X86_Cache_Reset(void);
+#endif
 
 Bitu vm86_fake_io_seg = 0xF000;	/* unused area in BIOS for IO instruction */
 Bitu vm86_fake_io_off = 0x0700;
@@ -3110,12 +4585,38 @@ void CPU_ForceV86FakeIO_Out(Bitu port,Bitu val,Bitu len) {
 	reg_edx = old_edx;
 }
 
+bool break_sysenter = false;
+bool break_sysexit = false;
+
+Bitu DEBUG_EnableDebugger(void);
+
+bool Toggle_BreakSYSEnter() {
+	break_sysenter = !break_sysenter;
+	return break_sysenter;
+}
+
+bool Toggle_BreakSYSExit() {
+	break_sysexit = !break_sysexit;
+	return break_sysexit;
+}
+
+bool Clear_SYSENTER_Debug() {
+	break_sysenter = false;
+	break_sysexit = false;
+	return true;
+}
+
 /* pentium II fast system call */
 /* NTS: Windows XP does not set MSR 0x175, which means the SYSENTER entry point begins to run with ESP == 0. But it loads ESP right away. */
 /* FIXME: Why does this occasionally cause Windows XP to crash? */
 bool CPU_SYSENTER() {
 	if (!enable_syscall) return false;
 	if (!cpu.pmode || cpu_sep_cs == 0) return false; /* CS != 0 and not real mode */
+
+#if !defined(HX_DOS) && C_DEBUG
+	if (break_sysenter)
+		DEBUG_EnableDebugger();
+#endif
 
 //	UNBLOCKED_LOG(LOG_CPU,LOG_DEBUG)("SYSENTER: From CS=%04x EIP=%08x",(unsigned int)Segs.val[cs],(unsigned int)reg_eip - 2);
 
@@ -3154,6 +4655,11 @@ bool CPU_SYSENTER() {
 bool CPU_SYSEXIT() {
 	if (!enable_syscall) return false;
 	if (!cpu.pmode || cpu_sep_cs == 0 || cpu.cpl != 0) return false; /* CS != 0 and not real mode, or not ring 0 */
+
+#if !defined(HX_DOS) && C_DEBUG
+	if (break_sysexit)
+		DEBUG_EnableDebugger();
+#endif
 
 //	UNBLOCKED_LOG(LOG_CPU,LOG_DEBUG)("SYSEXIT: From CS=%04x EIP=%08x",(unsigned int)Segs.val[cs],(unsigned int)reg_eip - 2);
 
@@ -3437,6 +4943,18 @@ bool FPU_NumericException(void)
 	return true;
 }
 
+bool FPU_NumericExceptionWithContext(uint32_t instruction_pointer_offset,
+                                     uint16_t opcode)
+{
+	if (!FPU_UnmaskedExceptionPending()) return false;
+
+	FPU_RecordExceptionContextFromDynCPU(instruction_pointer_offset, opcode);
+	if (!FPU_NumericExceptionPending()) return false;
+	cpu.exception.which = EXCEPTION_MF;
+	cpu.exception.error = 0;
+	return true;
+}
+
 bool MMX_CoprocessorException(void) {
 	/* If EM bit set, undefined code.
 	 * Else if TS set, exception 7 */
@@ -3453,4 +4971,185 @@ bool MMX_CoprocessorException(void) {
 	}
 
 	return false;
+}
+
+namespace
+{
+class SerializeCPU : public SerializeGlobalPOD
+{
+public:
+SerializeCPU() : SerializeGlobalPOD("CPU")
+{}
+
+private:
+void getBytes(std::ostream& stream) override
+{
+    uint16_t decoder_idx;
+
+// UNUSED
+//  extern Bits PageFaultCore(void);
+//  extern Bits IOFaultCore(void);
+
+
+
+    decoder_idx = CPU_FindDecoderType( cpudecoder );
+
+    //********************************************
+    //********************************************
+    //********************************************
+
+    SerializeGlobalPOD::getBytes(stream);
+
+
+    // - pure data
+    WRITE_POD( &cpu_regs, cpu_regs );
+
+    WRITE_POD( &cpu.cpl, cpu.cpl );
+    WRITE_POD( &cpu.mpl, cpu.mpl );
+    WRITE_POD( &cpu.cr0, cpu.cr0 );
+    WRITE_POD( &cpu.pmode, cpu.pmode );
+    cpu.gdt.SaveState(stream);
+    cpu.idt.SaveState(stream);
+    WRITE_POD( &cpu.stack, cpu.stack );
+    WRITE_POD( &cpu.code, cpu.code );
+    WRITE_POD( &cpu.hlt.cs, cpu.hlt.cs );
+    WRITE_POD( &cpu.hlt.eip, cpu.hlt.eip );
+    WRITE_POD( &cpu.exception, cpu.exception );
+    WRITE_POD( &cpu.direction, cpu.direction );
+    WRITE_POD( &cpu.trap_skip, cpu.trap_skip );
+    WRITE_POD( &cpu.drx, cpu.drx );
+    WRITE_POD( &cpu.trx, cpu.trx );
+
+    WRITE_POD( &Segs, Segs );
+    WRITE_POD( &CPU_Cycles, CPU_Cycles );
+    WRITE_POD( &CPU_CycleLeft, CPU_CycleLeft );
+    WRITE_POD( &CPU_IODelayRemoved, CPU_IODelayRemoved );
+    cpu_tss.SaveState(stream);
+    WRITE_POD( &lastint, lastint );
+
+    //********************************************
+    //********************************************
+    //********************************************
+
+    // - reloc func ptr
+    WRITE_POD( &decoder_idx, decoder_idx );
+
+    POD_Save_CPU_Flags(stream);
+	POD_Save_CPU_Paging(stream);
+}
+
+void setBytes(std::istream& stream) override
+{
+    uint16_t decoder_idx;
+    uint16_t decoder_old;
+
+
+
+
+
+    decoder_old = CPU_FindDecoderType( cpudecoder );
+
+    //********************************************
+    //********************************************
+    //********************************************
+
+    SerializeGlobalPOD::setBytes(stream);
+
+
+    // - pure data
+    READ_POD( &cpu_regs, cpu_regs );
+
+    READ_POD( &cpu.cpl, cpu.cpl );
+    READ_POD( &cpu.mpl, cpu.mpl );
+    READ_POD( &cpu.cr0, cpu.cr0 );
+    READ_POD( &cpu.pmode, cpu.pmode );
+    cpu.gdt.LoadState(stream);
+    cpu.idt.LoadState(stream);
+    READ_POD( &cpu.stack, cpu.stack );
+    READ_POD( &cpu.code, cpu.code );
+    READ_POD( &cpu.hlt.cs, cpu.hlt.cs );
+    READ_POD( &cpu.hlt.eip, cpu.hlt.eip );
+    READ_POD( &cpu.exception, cpu.exception );
+    READ_POD( &cpu.direction, cpu.direction );
+    READ_POD( &cpu.trap_skip, cpu.trap_skip );
+    READ_POD( &cpu.drx, cpu.drx );
+    READ_POD( &cpu.trx, cpu.trx );
+
+    READ_POD( &Segs, Segs );
+    READ_POD( &CPU_Cycles, CPU_Cycles );
+    READ_POD( &CPU_CycleLeft, CPU_CycleLeft );
+    READ_POD( &CPU_IODelayRemoved, CPU_IODelayRemoved );
+    cpu_tss.LoadState(stream);
+    READ_POD( &lastint, lastint );
+
+    //********************************************
+    //********************************************
+    //********************************************
+
+    // - reloc func ptr
+    READ_POD( &decoder_idx, decoder_idx );
+
+
+
+    POD_Load_CPU_Flags(stream);
+	POD_Load_CPU_Paging(stream);
+
+    //*******************************************
+    //*******************************************
+    //*******************************************
+
+    // switch to running core
+    if( decoder_idx < 100 ) {
+        switch( decoder_old ) {
+            // run -> run (0-99)
+
+            // trap -> run
+            case 100: cpudecoder = CPU_IndexDecoderType(0); break;
+            case 101: cpudecoder = CPU_IndexDecoderType(4); break;
+            case 102: cpudecoder = CPU_IndexDecoderType(5); break;
+
+            // hlt -> run
+            case 200: cpudecoder = cpu.hlt.old_decoder; break;
+        }
+    }
+
+    // switch to trap core
+    else if( decoder_idx < 200 ) {
+        switch( decoder_old ) {
+            // run -> trap
+            case 0:
+            case 1:
+            case 2:
+            case 3: cpudecoder = CPU_IndexDecoderType(100); break;
+            case 4: cpudecoder = CPU_IndexDecoderType(101); break;
+            case 5: cpudecoder = CPU_IndexDecoderType(102); break;
+
+            // trap -> trap (100-199)
+
+            // hlt -> trap
+            case 200: {
+                switch( CPU_FindDecoderType(cpu.hlt.old_decoder) ) {
+                    case 0:
+                    case 1:
+                    case 2:
+                    case 3: cpudecoder = CPU_IndexDecoderType(100); break;
+                    case 4: cpudecoder = CPU_IndexDecoderType(101); break;
+                    case 5: cpudecoder = CPU_IndexDecoderType(102); break;
+                }
+            }
+        }
+    }
+
+    // switch to hlt core
+    else if( decoder_idx < 300 ) {
+        cpudecoder = CPU_IndexDecoderType(200);
+    }
+#if (C_DYNAMIC_X86)
+    CPU_Core_Dyn_X86_Cache_Reset();
+#endif
+#if (C_DYNREC)
+    CPU_Core_Dynrec_Cache_Reset();
+#endif
+}
+} dummy;
 }

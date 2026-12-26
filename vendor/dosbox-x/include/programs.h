@@ -1,5 +1,3 @@
-/* Modified for nBOX-X on 2026-12-18. */
-
 /*
  *  Copyright (C) 2002-2021  The DOSBox Team
  *
@@ -110,15 +108,16 @@ class Program {
 		bool SetEnv(const char * entry,const char * new_string); //! Set environment variable
 		bool FirstEnv(const char * entry);
 		bool EraseEnv(void);
+		virtual void WriteOut(const char *format, const char * arguments);
 		void WriteOut(const char * format,...);				//! Write to standard output 
-		virtual int WriteOut_NoParsing(const char *format);
-		virtual int WriteCON(const char *str);
+		virtual int WriteOut_NoParsing(const char * format, bool dbcs = false); //! Write to standard output, no parsing
+        virtual int WriteCON(const char* str, bool dbcs);   //! Direct write to CON device, no parsing 
         void ChangeToLongCmd();                             //! Get command line from shell instead of PSP
 		void DebugDumpEnv();                                //! Dump environment block to log
 		void WriteExitStatus();                             //! Write exit status to CPU register AL for return to MS-DOS
 };
 
 typedef void (PROGRAMS_Main)(Program * * make);
-void PROGRAMS_MakeFile(const char *name,PROGRAMS_Main *main);
+void PROGRAMS_MakeFile(char const * const name,PROGRAMS_Main * SDL_main,const char *dir="");
 
 #endif

@@ -1,5 +1,3 @@
-/* Modified for nBOX-X on 2026-12-19. */
-
 /*
  *  Copyright (C) 2002-2021  The DOSBox Team
  *
@@ -46,15 +44,24 @@ static void FPU_FNSTCW(PhysPt addr){
 	mem_writew(addr,fpu.cw);
 }
 
-static INLINE void dyn_fpu_top(HostReg top = FC_OP1, HostReg other = FC_OP2) {
-	gen_mov_word_to_reg(top, &FPUSW, false);
-	gen_shr_imm(top, 11);
-	gen_and_imm(top, 7);
-	gen_mov_regs(other, top);
-	if (decode.modrm.rm) {
-		gen_add_imm(other, decode.modrm.rm);
-		gen_and_imm(other, 7);
-	}
+static INLINE void dyn_fpu_top() {
+	gen_mov_word_to_reg(FC_OP2,(void*)(&FPUSW),true);
+	gen_shr_imm(FC_OP2,11); /* stack top is 3-bit value starting at bit 11 */
+	gen_add_imm(FC_OP2,decode.modrm.rm);
+	gen_and_imm(FC_OP2,7);
+	gen_mov_word_to_reg(FC_OP1,(void*)(&FPUSW),true);
+	gen_shr_imm(FC_OP1,11); /* stack top is 3-bit value starting at bit 11 */
+	gen_and_imm(FC_OP1,7);
+}
+
+static INLINE void dyn_fpu_top_swapped() {
+	gen_mov_word_to_reg(FC_OP1,(void*)(&FPUSW),true);
+	gen_shr_imm(FC_OP1,11); /* stack top is 3-bit value starting at bit 11 */
+	gen_add_imm(FC_OP1,decode.modrm.rm);
+	gen_and_imm(FC_OP1,7);
+	gen_mov_word_to_reg(FC_OP2,(void*)(&FPUSW),true);
+	gen_shr_imm(FC_OP2,11); /* stack top is 3-bit value starting at bit 11 */
+	gen_and_imm(FC_OP2,7);
 }
 
 static void dyn_eatree() {
@@ -468,11 +475,11 @@ static void dyn_fpu_esc4(){
 	if (decode.modrm.mod == 3) {
 		switch(decode.modrm.reg){
 		case 0x00:	/* FADD STi,ST*/
-			dyn_fpu_top(FC_OP2, FC_OP1);
+			dyn_fpu_top_swapped();
 			gen_call_function_RR(FPU_FADD,FC_OP1,FC_OP2);
 			break;
 		case 0x01:	/* FMUL STi,ST*/
-			dyn_fpu_top(FC_OP2, FC_OP1);
+			dyn_fpu_top_swapped();
 			gen_call_function_RR(FPU_FMUL,FC_OP1,FC_OP2);
 			break;
 		case 0x02:  /* FCOM*/
@@ -485,19 +492,19 @@ static void dyn_fpu_esc4(){
 			gen_call_function_raw(FPU_FPOP);
 			break;
 		case 0x04:  /* FSUBR STi,ST*/
-			dyn_fpu_top(FC_OP2, FC_OP1);
+			dyn_fpu_top_swapped();
 			gen_call_function_RR(FPU_FSUBR,FC_OP1,FC_OP2);
 			break;
 		case 0x05:  /* FSUB  STi,ST*/
-			dyn_fpu_top(FC_OP2, FC_OP1);
+			dyn_fpu_top_swapped();
 			gen_call_function_RR(FPU_FSUB,FC_OP1,FC_OP2);
 			break;
 		case 0x06:  /* FDIVR STi,ST*/
-			dyn_fpu_top(FC_OP2, FC_OP1);
+			dyn_fpu_top_swapped();
 			gen_call_function_RR(FPU_FDIVR,FC_OP1,FC_OP2);
 			break;
 		case 0x07:  /* FDIV STi,ST*/
-			dyn_fpu_top(FC_OP2, FC_OP1);
+			dyn_fpu_top_swapped();
 			gen_call_function_RR(FPU_FDIV,FC_OP1,FC_OP2);
 			break;
 		default:
@@ -589,11 +596,11 @@ static void dyn_fpu_esc6(){
 	if (decode.modrm.mod == 3) {
 		switch(decode.modrm.reg){
 		case 0x00:	/*FADDP STi,ST*/
-			dyn_fpu_top(FC_OP2, FC_OP1);
+			dyn_fpu_top_swapped();
 			gen_call_function_RR(FPU_FADD,FC_OP1,FC_OP2);
 			break;
 		case 0x01:	/* FMULP STi,ST*/
-			dyn_fpu_top(FC_OP2, FC_OP1);
+			dyn_fpu_top_swapped();
 			gen_call_function_RR(FPU_FMUL,FC_OP1,FC_OP2);
 			break;
 		case 0x02:  /* FCOMP5*/
@@ -616,19 +623,19 @@ static void dyn_fpu_esc6(){
 			gen_call_function_raw(FPU_FPOP); /* extra pop at the bottom*/
 			break;
 		case 0x04:  /* FSUBRP STi,ST*/
-			dyn_fpu_top(FC_OP2, FC_OP1);
+			dyn_fpu_top_swapped();
 			gen_call_function_RR(FPU_FSUBR,FC_OP1,FC_OP2);
 			break;
 		case 0x05:  /* FSUBP  STi,ST*/
-			dyn_fpu_top(FC_OP2, FC_OP1);
+			dyn_fpu_top_swapped();
 			gen_call_function_RR(FPU_FSUB,FC_OP1,FC_OP2);
 			break;
 		case 0x06:	/* FDIVRP STi,ST*/
-			dyn_fpu_top(FC_OP2, FC_OP1);
+			dyn_fpu_top_swapped();
 			gen_call_function_RR(FPU_FDIVR,FC_OP1,FC_OP2);
 			break;
 		case 0x07:  /* FDIVP STi,ST*/
-			dyn_fpu_top(FC_OP2, FC_OP1);
+			dyn_fpu_top_swapped();
 			gen_call_function_RR(FPU_FDIV,FC_OP1,FC_OP2);
 			break;
 		default:

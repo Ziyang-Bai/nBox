@@ -1,5 +1,3 @@
-/* Modified for nBOX-X on 2026-12-18. */
-
 /*
  *  Copyright (C) 2002-2021  The DOSBox Team
  *
@@ -38,13 +36,15 @@ Bitu UMB_START_SEG = 0x9FFF;
  *        That means 0x9FFF if 640KB or more, or a lesser value if less than 640KB */
 //#define UMB_START_SEG 0x9fff
 
+#if !defined(OSFREE)
 uint16_t first_umb_seg = 0xd000;
 uint16_t first_umb_size = 0x2000;
+#endif
 
 static uint16_t memAllocStrategy = 0x00;
 
 void DOS_Mem_MCBdump(void) {
-	uint16_t mcb_segment=dos.firstMCB;
+	uint16_t mcb_segment=dos_kernel_disabled ? guest_msdos_mcb_chain : dos.firstMCB;
 	Bitu counter=0;
 	std::string name;
 	char c;
@@ -167,8 +167,11 @@ bool DOS_SetMemAllocStrategy(uint16_t strat) {
 	return false;
 }
 
-static constexpr bool dbg_zero_on_dos_allocmem = false;
+#if !defined(OSFREE)
+extern bool dbg_zero_on_dos_allocmem;
+#endif
 
+#if !defined(OSFREE)
 void DOS_zeromem(uint16_t seg,uint16_t para) {
 	uint32_t ofs,cnt;
 
@@ -182,6 +185,7 @@ void DOS_zeromem(uint16_t seg,uint16_t para) {
 		cnt--;
 	}
 }
+#endif
 
 static uint16_t GetMaximumMCBFreeSize(uint16_t mcb_segment)
 {
@@ -246,7 +250,9 @@ bool DOS_AllocateMemory(uint16_t * segment,uint16_t * blocks) {
 				mcb.SetPSPSeg(dos.psp());
 				*segment=mcb_segment+1;
 
+#if !defined(OSFREE)
 				if (dbg_zero_on_dos_allocmem) DOS_zeromem(*segment,*blocks);
+#endif
 #ifdef DEBUG_ALLOC
 				LOG(LOG_DOSMISC,LOG_DEBUG)("DOS_AllocateMemory(blocks=0x%04x) = 0x%04x-0x%04x",*blocks,*segment,*segment+*blocks-1);
 #endif
@@ -265,7 +271,9 @@ bool DOS_AllocateMemory(uint16_t * segment,uint16_t * blocks) {
 						//TODO Filename
 						*segment=mcb_segment+1;
 
+#if !defined(OSFREE)
 						if (dbg_zero_on_dos_allocmem) DOS_zeromem(*segment,*blocks);
+#endif
 #ifdef DEBUG_ALLOC
 						LOG(LOG_DOSMISC,LOG_DEBUG)("DOS_AllocateMemory(blocks=0x%04x) = 0x%04x-0x%04x",*blocks,*segment,*segment+*blocks-1);
 #endif
@@ -320,7 +328,9 @@ bool DOS_AllocateMemory(uint16_t * segment,uint16_t * blocks) {
 							mcb.SetFileName(psp_name);
 							*segment = found_seg+1;
 
+#if !defined(OSFREE)
 							if (dbg_zero_on_dos_allocmem) DOS_zeromem(*segment,*blocks);
+#endif
 #ifdef DEBUG_ALLOC
 							LOG(LOG_DOSMISC,LOG_DEBUG)("DOS_AllocateMemory(blocks=0x%04x) = 0x%04x-0x%04x",*blocks,*segment,*segment+*blocks-1);
 #endif
@@ -338,7 +348,9 @@ bool DOS_AllocateMemory(uint16_t * segment,uint16_t * blocks) {
 						mcb.SetType(DOS_MCB::MCBType::ValidBlock);
 					}
 
+#if !defined(OSFREE)
 					if (dbg_zero_on_dos_allocmem) DOS_zeromem(*segment,*blocks);
+#endif
 #ifdef DEBUG_ALLOC
 					LOG(LOG_DOSMISC,LOG_DEBUG)("DOS_AllocateMemory(blocks=0x%04x) = 0x%04x-0x%04x",*blocks,*segment,*segment+*blocks-1);
 #endif
@@ -491,6 +503,7 @@ bool DOS_FreeMemory(uint16_t segment) {
 
 Bitu GetEMSPageFrameSegment(void);
 
+#if !defined(OSFREE)
 void DOS_BuildUMBChain(bool umb_active,bool /*ems_active*/) {
 	unsigned int seg_limit = (unsigned int)(MEM_ConventionalPages()*256);
 
@@ -498,6 +511,17 @@ void DOS_BuildUMBChain(bool umb_active,bool /*ems_active*/) {
 	if (umb_active && (machine!=MCH_TANDY) && seg_limit >= (0x10000+0x1000-1) && first_umb_seg < GetEMSPageFrameSegment()) {
 		/* XMS emulation sets UMB size now.
 		 * PCjr mode disables UMB emulation */
+#if 0
+		if (ems_active) {
+			/* we can use UMBs up to the EMS page frame */
+			/* FIXME: when we make the EMS page frame configurable this will need to be updated */
+			first_umb_size = GetEMSPageFrameSegment() - first_umb_seg;
+		}
+		else if (machine == MCH_PCJR) {
+			/* we can use UMBs up to where PCjr wants cartridge ROM */
+			first_umb_size = 0xE000 - first_umb_seg;
+		}
+#endif
 
 		dos_infoblock.SetStartOfUMBChain((uint16_t)UMB_START_SEG);
 		dos_infoblock.SetUMBChainState(0);		// UMBs not linked yet
@@ -529,8 +553,10 @@ void DOS_BuildUMBChain(bool umb_active,bool /*ems_active*/) {
 		dos_infoblock.SetUMBChainState(0);
 	}
 }
+#endif
 
 bool DOS_LinkUMBsToMemChain(uint16_t linkstate) {
+#if !defined(OSFREE)
 	/* Get start of UMB-chain */
 	uint16_t umb_start=dos_infoblock.GetStartOfUMBChain();
 	if (umb_start!=UMB_START_SEG) {
@@ -584,6 +610,9 @@ bool DOS_LinkUMBsToMemChain(uint16_t linkstate) {
 	}
 
 	return true;
+#else
+	return false;
+#endif
 }
 
 
@@ -592,7 +621,7 @@ bool DOS_LinkUMBsToMemChain(uint16_t linkstate) {
 extern uint16_t DOS_IHSEG;
 
 extern bool enable_dummy_device_mcb;
-static constexpr bool dos_clear_tf_on_int01 = true;
+extern bool dos_clear_tf_on_int01;
 extern bool dos_umb;
 
 void DOS_SetupIHSEG(void) {
@@ -805,4 +834,17 @@ void DOS_SetupMemory(void) {
 
 	dos.firstMCB=DOS_MEM_START;
 	dos_infoblock.SetFirstMCB(DOS_MEM_START);
+}
+
+// save state support
+void POD_Save_DOS_Memory( std::ostream& stream )
+{
+	// - pure data
+	WRITE_POD( &memAllocStrategy, memAllocStrategy );
+}
+
+void POD_Load_DOS_Memory( std::istream& stream )
+{
+	// - pure data
+	READ_POD( &memAllocStrategy, memAllocStrategy );
 }

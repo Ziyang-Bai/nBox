@@ -1,6 +1,5 @@
 /*
  *  Copyright (C) 2002-2021  The DOSBox Team
- *  Modified for nBOX 2026-12-19: identify EXEPACK stubs by checksum instead of embedding them.
  *
  *  This program is free software; you can redistribute it and/or modify
  *  it under the terms of the GNU General Public License as published by
@@ -32,21 +31,36 @@
 #include "callback.h"
 #include "debug.h"
 #include "cpu.h"
+#include "menu.h"
 #include "crc32.h"
 #include "drives.h"
+#if !defined(OSFREE)
 #include "exepack.h"
+#include "exepackv1.h"
+#include "exepackv2.h"
+#include "exepackv3.h"
+#include "exepackv4.h"
+#include "exepackv5.h"
+#endif
 
+#if !defined(OSFREE)
 extern bool xms_init;
 extern bool a20_off_if_loading_low;
+#endif
 
+#if !defined(OSFREE)
 Bitu XMS_EnableA20(bool enable);
 Bitu XMS_GetEnabledA20(void);
+#endif
 
 uint32_t RunningProgramHash[4] = {0,0,0,0};
 uint32_t RunningProgramLoadAddress = 0;
 
 std::string RunningProgram="DOSBOX-X";
 
+#ifdef _MSC_VER
+#pragma pack(1)
+#endif
 struct EXE_Header {
 	uint16_t signature;					/* EXE Signature MZ or ZM */
 	uint16_t extrabytes;					/* Bytes on the last page */
@@ -63,6 +77,9 @@ struct EXE_Header {
 	uint16_t reloctable;
 	uint16_t overlay;
 } GCC_ATTRIBUTE(packed);
+#ifdef _MSC_VER
+#pragma pack()
+#endif
 
 #define MAGIC1 0x5a4d
 #define MAGIC2 0x4d5a
@@ -80,6 +97,7 @@ unsigned int ENV_KEEPFREE = 83;
 void RDTSC_rebase();
 
 extern uint8_t ZDRIVE_NUM;
+extern void GFX_SetTitle(int32_t cycles, int frameskip, Bits timing, bool paused), menu_update_autocycle(void);
 void DOS_UpdatePSPName(void) {
 	DOS_MCB mcb(dos.psp()-1);
 	std::string name = mcb.GetFileName();
@@ -88,6 +106,7 @@ void DOS_UpdatePSPName(void) {
 		if ( !isprint(*reinterpret_cast<unsigned char*>(&name[i])) ) name[i] = '?';
 	}
 	RunningProgram = name;
+	GFX_SetTitle(-1,-1,-1,false);
 }
 
 void DOS_Terminate(uint16_t pspseg,bool tsr,uint8_t exitcode) {
@@ -101,6 +120,9 @@ void DOS_Terminate(uint16_t pspseg,bool tsr,uint8_t exitcode) {
     if(!tsr)
         DriveManager::CloseSearches(pspseg);
 
+	/* the UTF-8 modes of the AMIS providers end with the process */
+	DOS_UTF8_ProcessEnded(pspseg);
+	DOS_UTF8Names_ProcessEnded(pspseg);
 	/* Free Files owned by process */
 	if (!tsr) curpsp.CloseFiles();
 	
@@ -137,6 +159,30 @@ void DOS_Terminate(uint16_t pspseg,bool tsr,uint8_t exitcode) {
 	DOS_UpdatePSPName();
 
 	dos.errorcode=0;
+
+	if ((!(CPU_AutoDetermineMode>>CPU_AUTODETERMINE_SHIFT)) || (cpu.pmode)) return;
+
+	CPU_AutoDetermineMode>>=CPU_AUTODETERMINE_SHIFT;
+	if (CPU_AutoDetermineMode&CPU_AUTODETERMINE_CYCLES) {
+		RDTSC_rebase();
+		CPU_CycleAutoAdjust=false;
+		CPU_CycleLeft=0;
+		CPU_Cycles=0;
+		CPU_CycleMax=CPU_OldCycleMax;
+		GFX_SetTitle((int32_t)CPU_OldCycleMax,-1,-1,false);
+		menu_update_autocycle();
+	} else {
+		GFX_SetTitle(-1,-1,-1,false);
+	}
+#if (C_DYNAMIC_X86) || (C_DYNREC)
+	if (CPU_AutoDetermineMode&CPU_AUTODETERMINE_CORE) {
+		cpudecoder=&CPU_Core_Normal_Run;
+		mainMenu.get_item("mapper_normal").check(true).refresh_item(mainMenu);
+		mainMenu.get_item("mapper_dynamic").check(false).refresh_item(mainMenu);
+		CPU_CycleLeft=0;
+		CPU_Cycles=0;
+	}
+#endif
 
 	return;
 }
@@ -483,72 +529,167 @@ bool DOS_Execute(const char* name, PhysPt block_pt, uint16_t flags) {
 		}
 	}
 
-	/* is this executable EXEPACK compressed? */
+#if !defined(OSFREE)
+	/* is this executable EXEPACK compressed (v1 check)? */
+	/* NTS: The reason for the "versions" is that I anticipate finding variations of EXEPACK in the wild
+	 *      depending on when the EXE was made and which version of the Microsoft linker was used, etc.
+	 *      Surely they've made bug fixes to it over time, right? */
+	/* assume loadbuf is 64K large */
+	/* this code may run in virtual 8086 mode so we cannot just use MemBase+x to check */
 	if (!iscom && memimagesize >= 0x100 && memsize > 0x10) {
-		/* CS:IP points just past the variables. The relocation table starts
-		 * immediately after the stub, including its error message. */
-		struct EXEPACKVariant {
-			unsigned int version;
-			uint16_t varssz, relocofs;
-			uint32_t first_crc, second_crc;
-		};
-		static constexpr EXEPACKVariant variants[] = {
-			{1, sizeof(EXEPACKVARSv1), 0x12d, 0x69df3a77, 0x5e546d5c},
-			{2, sizeof(EXEPACKVARSv2), 0x125, 0xcf821aa2, 0x9bdf0d53},
-			{3, sizeof(EXEPACKVARSv3), 0x132, 0x41803296, 0x56b93757},
-			{4, sizeof(EXEPACKVARSv4), 0x112, 0x0c63f1ac, 0x1a76e453},
-			{5, sizeof(EXEPACKVARSv5), 0x127, 0xa0e4f039, 0x9cafe83f},
-		};
-		const EXEPACKVariant *variant = nullptr;
+		/* make sure we're staying within the allocated memory for the EXE, even if Microsoft's
+		 * EXEPACK code never checks. The linker making these does set the min/max sizes in the
+		 * EXE header correctly. */
+		const uint32_t exelimit = RunningProgramLoadAddress + ((memsize - 0x10)/*exclude PSP segment*/ * 0x10u);
 		const uint32_t exepkstart = ((uint32_t)head.initCS << 4u) + (uint32_t)head.initIP;
-		const uint32_t entry = RunningProgramLoadAddress + exepkstart;
+		uint32_t packed_len = 0;
+		uint16_t exepacksz = 0; // size of EXEPACK code including "Packed file is corrupt"
+		uint16_t exevarssz = 0;
+		uint16_t relocofs = 0; // offset in relocated segment of packed relocation table
+		EXEPACKVARSv1 pkvars;
+		bool exepack = false;
 
-		/* Use the bytes actually loaded, not the rounded size from the EXE header. */
-		if (exepkstart >= 2 && exepkstart < checksum_bytes && mem_readw(entry-2) == 0x4252/*RB*/) {
-			uint16_t bytes_read = 0;
-			for (const auto& v : variants) {
-				const uint16_t codesz = v.relocofs - v.varssz;
-				if (head.initIP != v.varssz || exepkstart + codesz > checksum_bytes)
-					continue;
+		/* look for "RB" just before the entry point */
+		/* Usually, CS:IP is set so that CS=exepack decompression and IP=0x12 aka sizeof(EXEPACKv1).
+		 * Then the code just sets DS == CS and directly access the vars. In every variant I am aware
+		 * of, the EXE starts with CS=EXEPACK code and IP=sizeof(EXEPACKVARS). For v1 variants that
+		 * means CS:IP = EXEPACK code:0x12 for example. */
+		if (exepkstart >= 2 && mem_readw(RunningProgramLoadAddress+exepkstart-2) == 0x4252/*RB*/) {
+			MEM_BlockRead(RunningProgramLoadAddress+exepkstart,loadbuf,0x180/*more than enough*/);
 
-				/* Use guest memory reads even in virtual 8086 mode. */
-				if (codesz > bytes_read) {
-					MEM_BlockRead(entry+bytes_read,loadbuf+bytes_read,codesz-bytes_read);
-					bytes_read = codesz;
+			if (head.initIP == sizeof(EXEPACKVARSv1) && memimagesize >= sizeof(EXEPACKv1) && memcmp(loadbuf,EXEPACKv1,sizeof(EXEPACKv1)) == 0) {
+				/* Very common variant */
+				if (exepack_handling == EXEPACK_NONE) {
+					LOG(LOG_DOSMISC,LOG_DEBUG)("EXEPACK (variant 1) detected, doing nothing");
 				}
-				/* Check both halves independently; an odd byte goes in the second half. */
-				const uint16_t half = codesz / 2;
-				if (crc32(0,loadbuf,half) == v.first_crc && crc32(0,loadbuf+half,codesz-half) == v.second_crc) {
-					variant = &v;
-					break;
+				else if (exepack_handling == EXEPACK_A20OFF) {
+					LOG(LOG_DOSMISC,LOG_DEBUG)("EXEPACK (variant 1) detected, switching off A20 gate");
+					XMS_EnableA20(false);
+				}
+				else {
+					MEM_BlockRead(RunningProgramLoadAddress+exepkstart-sizeof(EXEPACKVARSv1),&pkvars,sizeof(EXEPACKVARSv1));
+					pkvars.mem_start = (RunningProgramLoadAddress >> 4u);
+					MEM_BlockWrite(RunningProgramLoadAddress+exepkstart-sizeof(EXEPACKVARSv1),&pkvars,sizeof(EXEPACKVARSv1));
+					packed_len = exepkstart-sizeof(EXEPACKVARSv1);
+					exevarssz = sizeof(EXEPACKVARSv1);
+					exepacksz = sizeof(EXEPACKv1); /* EXEPACK code + "Packed File is Corrupt" */
+					relocofs = 0x12D;
+					exepack = true;
+
+					LOG(LOG_DOSMISC,LOG_DEBUG)("EXEPACK (variant 1) detected");
+				}
+			}
+			else if (head.initIP == sizeof(EXEPACKVARSv2) && memimagesize >= sizeof(EXEPACKv2) && memcmp(loadbuf,EXEPACKv2,sizeof(EXEPACKv2)) == 0) {
+				/* Variant seen in Microsoft Flight Simulator 4 that removes the skip_len field */
+				if (exepack_handling == EXEPACK_NONE) {
+					LOG(LOG_DOSMISC,LOG_DEBUG)("EXEPACK (variant 2) detected, doing nothing");
+				}
+				else if (exepack_handling == EXEPACK_A20OFF) {
+					LOG(LOG_DOSMISC,LOG_DEBUG)("EXEPACK (variant 2) detected, switching off A20 gate");
+					XMS_EnableA20(false);
+				}
+				else {
+					MEM_BlockRead(RunningProgramLoadAddress+exepkstart-sizeof(EXEPACKVARSv2),&pkvars,sizeof(EXEPACKVARSv2));
+					pkvars.mem_start = (RunningProgramLoadAddress >> 4u);
+					MEM_BlockWrite(RunningProgramLoadAddress+exepkstart-sizeof(EXEPACKVARSv2),&pkvars,sizeof(EXEPACKVARSv2));
+					packed_len = exepkstart-sizeof(EXEPACKVARSv2);
+					exevarssz = sizeof(EXEPACKVARSv2);
+					exepacksz = sizeof(EXEPACKv2); /* EXEPACK code + "Packed File is Corrupt" */
+					relocofs = 0x125;
+					exepack = true;
+
+					/* the code below expects the v1 struct so convert in place. skip_len is missing so put it in place and move aside "RB" */
+					pkvars.skip_len = 1;
+					pkvars.signature = 0x4252;
+
+					LOG(LOG_DOSMISC,LOG_DEBUG)("EXEPACK (variant 2) detected");
+				}
+			}
+			else if (head.initIP == sizeof(EXEPACKVARSv3) && memimagesize >= sizeof(EXEPACKv3) && memcmp(loadbuf,EXEPACKv3,sizeof(EXEPACKv3)) == 0) {
+				/* Variant seen in "PGA Golf" that removes the skip_len field, and fixes the segment wraparound A20 gate issue */
+				if (exepack_handling == EXEPACK_NONE) {
+					LOG(LOG_DOSMISC,LOG_DEBUG)("EXEPACK (variant 3) detected, doing nothing");
+				}
+				else if (exepack_handling == EXEPACK_A20OFF) {
+					/* this variant fixes the A20 gate wraparound issue, so, there's really no point to this unless of course
+					 * the code within has similar bugs. */
+					LOG(LOG_DOSMISC,LOG_DEBUG)("EXEPACK (variant 3) detected, switching off A20 gate");
+					XMS_EnableA20(false);
+				}
+				else {
+					MEM_BlockRead(RunningProgramLoadAddress+exepkstart-sizeof(EXEPACKVARSv3),&pkvars,sizeof(EXEPACKVARSv3));
+					pkvars.mem_start = (RunningProgramLoadAddress >> 4u);
+					MEM_BlockWrite(RunningProgramLoadAddress+exepkstart-sizeof(EXEPACKVARSv3),&pkvars,sizeof(EXEPACKVARSv3));
+					packed_len = exepkstart-sizeof(EXEPACKVARSv3);
+					exevarssz = sizeof(EXEPACKVARSv3);
+					exepacksz = sizeof(EXEPACKv3); /* EXEPACK code + "Packed File is Corrupt" */
+					relocofs = 0x132;
+					exepack = true;
+
+					/* the code below expects the v1 struct so convert in place. skip_len is missing so put it in place and move aside "RB" */
+					pkvars.skip_len = 1;
+					pkvars.signature = 0x4252;
+
+					LOG(LOG_DOSMISC,LOG_DEBUG)("EXEPACK (variant 3) detected");
+				}
+			}
+			else if (head.initIP == sizeof(EXEPACKVARSv4) && memimagesize >= sizeof(EXEPACKv4) && memcmp(loadbuf,EXEPACKv4,sizeof(EXEPACKv4)) == 0) {
+				/* Variant seen in "Popcorn" that removes the skip_len field, and fixes the segment wraparound A20 gate issue */
+				if (exepack_handling == EXEPACK_NONE) {
+					LOG(LOG_DOSMISC,LOG_DEBUG)("EXEPACK (variant 4) detected, doing nothing");
+				}
+				else if (exepack_handling == EXEPACK_A20OFF) {
+					/* this variant fixes the A20 gate wraparound issue, so, there's really no point to this unless of course
+					 * the code within has similar bugs. */
+					LOG(LOG_DOSMISC,LOG_DEBUG)("EXEPACK (variant 4) detected, switching off A20 gate");
+					XMS_EnableA20(false);
+				}
+				else {
+					MEM_BlockRead(RunningProgramLoadAddress+exepkstart-sizeof(EXEPACKVARSv4),&pkvars,sizeof(EXEPACKVARSv4));
+					pkvars.mem_start = (RunningProgramLoadAddress >> 4u);
+					MEM_BlockWrite(RunningProgramLoadAddress+exepkstart-sizeof(EXEPACKVARSv4),&pkvars,sizeof(EXEPACKVARSv4));
+					packed_len = exepkstart-sizeof(EXEPACKVARSv4);
+					exevarssz = sizeof(EXEPACKVARSv4);
+					exepacksz = sizeof(EXEPACKv4); /* EXEPACK code + "Packed File is Corrupt" */
+					relocofs = 0x112;
+					exepack = true;
+
+					/* the code below expects the v1 struct so convert in place. skip_len is missing so put it in place and move aside "RB" */
+					pkvars.skip_len = 1;
+					pkvars.signature = 0x4252;
+
+					LOG(LOG_DOSMISC,LOG_DEBUG)("EXEPACK (variant 4) detected");
+				}
+			}
+			else if (head.initIP == sizeof(EXEPACKVARSv5) && memimagesize >= sizeof(EXEPACKv5) && memcmp(loadbuf,EXEPACKv5,sizeof(EXEPACKv5)) == 0) {
+				/* Variant seen in "Adlib test" */
+				if (exepack_handling == EXEPACK_NONE) {
+					LOG(LOG_DOSMISC,LOG_DEBUG)("EXEPACK (variant 5) detected, doing nothing");
+				}
+				else if (exepack_handling == EXEPACK_A20OFF) {
+					LOG(LOG_DOSMISC,LOG_DEBUG)("EXEPACK (variant 5) detected, switching off A20 gate");
+					XMS_EnableA20(false);
+				}
+				else {
+					MEM_BlockRead(RunningProgramLoadAddress+exepkstart-sizeof(EXEPACKVARSv5),&pkvars,sizeof(EXEPACKVARSv5));
+					pkvars.mem_start = (RunningProgramLoadAddress >> 4u);
+					MEM_BlockWrite(RunningProgramLoadAddress+exepkstart-sizeof(EXEPACKVARSv5),&pkvars,sizeof(EXEPACKVARSv5));
+					packed_len = exepkstart-sizeof(EXEPACKVARSv5);
+					exevarssz = sizeof(EXEPACKVARSv5);
+					exepacksz = sizeof(EXEPACKv5); /* EXEPACK code + "Packed File is Corrupt" */
+					relocofs = 0x127;
+					exepack = true;
+
+					/* the code below expects the v1 struct so convert in place. skip_len is missing so put it in place and move aside "RB" */
+					pkvars.skip_len = 1;
+					pkvars.signature = 0x4252;
+
+					LOG(LOG_DOSMISC,LOG_DEBUG)("EXEPACK (variant 5) detected");
 				}
 			}
 		}
 
-		if (variant && exepack_handling == EXEPACK_NONE) {
-			LOG(LOG_DOSMISC,LOG_DEBUG)("EXEPACK (variant %u) detected, doing nothing",variant->version);
-		}
-		else if (variant && exepack_handling == EXEPACK_A20OFF) {
-			LOG(LOG_DOSMISC,LOG_DEBUG)("EXEPACK (variant %u) detected, switching off A20 gate",variant->version);
-			XMS_EnableA20(false);
-		}
-		else if (variant) {
-			const uint32_t exelimit = RunningProgramLoadAddress + ((memsize - 0x10)/*exclude PSP segment*/ * 0x10u);
-			const uint16_t exevarssz = variant->varssz;
-			const uint16_t relocofs = variant->relocofs;
-			const uint32_t packed_len = exepkstart - exevarssz;
-			EXEPACKVARSv1 pkvars;
-			MEM_BlockRead(entry-exevarssz,&pkvars,exevarssz);
-			pkvars.mem_start = (RunningProgramLoadAddress >> 4u);
-			MEM_BlockWrite(entry-exevarssz,&pkvars,exevarssz);
-
-			/* Variants 2-5 omit skip_len. Convert only the local copy to v1. */
-			if (exevarssz == sizeof(EXEPACKVARSv2)) {
-				pkvars.skip_len = 1;
-				pkvars.signature = 0x4252;
-			}
-
-			LOG(LOG_DOSMISC,LOG_DEBUG)("EXEPACK (variant %u) detected",variant->version);
+		if (exepack) {
 			LOG(LOG_DOSMISC,LOG_DEBUG)("real_start=%04x:%04x exepack_size=%04x real_stack=%04x:%04x dest_len=%04x skip_len=%04x",
 				pkvars.real_CS,pkvars.real_IP,pkvars.exepack_size,
 				pkvars.real_SS,pkvars.real_SP,pkvars.dest_len,pkvars.skip_len);
@@ -563,7 +704,7 @@ bool DOS_Execute(const char* name, PhysPt block_pt, uint16_t flags) {
 			/* then sets DS:SI where SI |= 0xFFF0 and DS -= 0xFFF. This is why when loaded below < 0x1000 with A20
 			 * enabled the Packed File is Corrupt message appears. */
 			{
-				if (pkvars.exepack_size < (relocofs+0x20/*16words minsz relocation table*/) || pkvars.exepack_size > 0xF000u) {
+				if (pkvars.exepack_size < (exevarssz+exepacksz+0x20/*16words minsz relocation table*/) || pkvars.exepack_size > 0xF000u) {
 					LOG(LOG_DOSMISC,LOG_WARN)("EXEPACK exepack_size invalid");
 					delete[] loadbuf;
 					DOS_CloseFile(fhandle);
@@ -705,6 +846,7 @@ bool DOS_Execute(const char* name, PhysPt block_pt, uint16_t flags) {
 			}
 		}
 	}
+#endif
 
 	delete[] loadbuf;
 	DOS_CloseFile(fhandle);
@@ -808,10 +950,12 @@ bool DOS_Execute(const char* name, PhysPt block_pt, uint16_t flags) {
 		}
 	}
 
+#if !defined(OSFREE)
 	if (a20_off_if_loading_low && pspseg < 0x1000 && xms_init && XMS_GetEnabledA20() && !(cpu.cr0 & CR0_PROTECTION)/*not protected/vm86 mode*/) {
 		LOG(LOG_EXEC,LOG_DEBUG)("Program is being loaded below 64KB, disabling A20 gate to try to avoid some common crashes");
 		XMS_EnableA20(false);
 	}
+#endif
 
 	if (flags==LOAD) {
 		/* First word on the stack is the value ax should contain on startup */

@@ -3,6 +3,10 @@
 #include <initializer_list>
 #include <stdio.h>
 #include <string.h>
+#ifdef NBOX_X
+#include <algorithm>
+#include <strings.h>
+#endif
 
 struct Key {
     const char *name;
@@ -69,6 +73,42 @@ static const KeyRow commonKeys[] = {
      {"KP0", KBD_kp0}, {"KP.", KBD_kpperiod}, {"KPEnter", KBD_kpenter}}
 };
 
+#ifdef NBOX_X
+static const KeyRow windows[] = {
+    {{"Win", KBD_lwindows}, {"RWin", KBD_rwindows}, {"Menu", KBD_rwinmenu}}
+};
+
+int KeyCharacter(KBD_KEYS code, bool shift)
+{
+    switch (code) {
+    case KBD_space: return ' ';
+    case KBD_kpplus: return '+';
+    case KBD_kpminus: return '-';
+    case KBD_kpmultiply: return '*';
+    case KBD_kpperiod: return '.';
+    default: break;
+    }
+    for (const KeyRow &row : typingKeys)
+        for (const Key &key : row)
+            if (key.code == code && key.shifted) return shift ? key.shifted : key.name[0];
+    return 0;
+}
+
+KBD_KEYS KeyByName(const char *name)
+{
+    auto find = [name](const auto &rows) {
+        for (const KeyRow &row : rows)
+            for (const Key &key : row)
+                if (!key.mods && !strcasecmp(name, key.name)) return key.code;
+        return KBD_NONE;
+    };
+    if (auto key = find(typingKeys)) return key;
+    if (auto key = find(specialKeys)) return key;
+    if (auto key = find(commonKeys)) return key;
+    return find(windows);
+}
+#endif
+
 static const KeyRow actions[] = {
     {{"Special keys"}, {"Tap mods"}, {"Send"}},
     {{"QWERTY"}, {"Tap mods"}, {"Send"}}
@@ -82,28 +122,51 @@ struct Stroke {
 static const int capacity = 128;
 static Stroke queue[capacity];
 static int first, count;
+static bool pressed;
+static unsigned held;
+
+#ifdef NBOX_X
+void KeysHeld(bool *keys)
+{
+    if (!count) return;
+    for (unsigned i = 0; i < modifiers.size(); ++i)
+        if (held & (1u << i)) keys[modifiers.begin()[i].code] = true;
+    if (pressed && queue[first].key->code) keys[queue[first].key->code] = true;
+}
+
+void KeysClear()
+{
+    first = count = 0;
+    pressed = false;
+    held = 0;
+}
+#endif
 
 void KeysTick(uint32_t now)
 {
     static uint32_t last;
-    static bool pressed;
-    static unsigned held;
     if (!count || now - last < (pressed ? 32u : 16u)) return;
     last = now;
     const Stroke &s = queue[first];
     if (!pressed) {
+#ifndef NBOX_X
         for (unsigned i = 0; i < modifiers.size(); ++i)
             if ((s.mods & ~held) & (1u << i)) KEYBOARD_AddKey(modifiers.begin()[i].code, true);
-        held = s.mods;
         if (s.key->code) KEYBOARD_AddKey(s.key->code, true);
+#endif
+        held = s.mods;
     } else {
+#ifndef NBOX_X
         if (s.key->code) KEYBOARD_AddKey(s.key->code, false);
+#endif
         first = (first + 1) % capacity;
         --count;
         // Keep Alt down across a numeric keypad sequence, for example.
         const unsigned keep = count && s.key->code && queue[first].key->code ? queue[first].mods : 0;
+#ifndef NBOX_X
         for (int i = modifiers.size() - 1; i >= 0; --i)
             if ((held & ~keep) & (1u << i)) KEYBOARD_AddKey(modifiers.begin()[i].code, false);
+#endif
         held &= keep;
     }
     pressed = !pressed;
@@ -124,6 +187,63 @@ static void drawRow(int row, const KeyRow &keys, int selected, unsigned mods)
         ++i;
     }
 }
+
+#ifdef NBOX_X
+void EditKeymap(const char *name, std::string &value)
+{
+    static const KeyRow *rows[] = {
+        &typingKeys[0], &typingKeys[1], &typingKeys[2], &typingKeys[3], &typingKeys[4],
+        &modifiers, &commonKeys[1], &windows[0],
+        &specialKeys[0], &specialKeys[1], &specialKeys[2], &specialKeys[3],
+        &commonKeys[3], &commonKeys[4], &commonKeys[5]
+    };
+    constexpr int last = sizeof rows / sizeof *rows - 1;
+    const Key *keys[KBD_LAST];
+    int n = 0, row = 0, col = 0;
+    std::string chord;
+    for (;;) {
+        PanelPage();
+        PanelDivider(0, name);
+        const int width = rows[row]->size();
+        if (col >= width) col = width - 1;
+        for (int i = 0; i <= last; ++i)
+            drawRow(i + 1, *rows[i], row == i ? col : -1, 0);
+        PanelDivider(16);
+        char line[38];
+        snprintf(line, sizeof line, "Old: %.32s", value.empty() ? "Default" : value.c_str());
+        PanelLine(16, line);
+        const char *text = chord.c_str();
+        if (chord.size() > 32) text += chord.size() - 32;
+        snprintf(line, sizeof line, "New: %s", text);
+        PanelLine(17, line);
+        PanelFooter("Enter Add    Del Undo    Tab Set");
+        switch (PanelKey()) {
+        case P_UP: row = row ? row - 1 : last; break;
+        case P_DOWN: row = row == last ? 0 : row + 1; break;
+        case P_LEFT: col = (col + width - 1) % width; break;
+        case P_RIGHT: col = (col + 1) % width; break;
+        case P_DEL:
+            if (n) {
+                --n;
+                chord.resize(chord.size() - strlen(keys[n]->name) - (n != 0));
+            }
+            break;
+        case P_BACK: return;
+        case P_TAB:
+            if (n) value.swap(chord);
+            return;
+        case P_OK: {
+            const Key *key = rows[row]->begin() + col;
+            if (std::find(keys, keys + n, key) != keys + n) break;
+            if (n) chord += '+';
+            chord += key->name;
+            keys[n++] = key;
+            break;
+        }
+        }
+    }
+}
+#endif
 
 static void preview(int start)
 {
@@ -192,8 +312,7 @@ void KeysMenu(bool special)
         }
         PanelLine(16, mods ? locked : "Mod: -");
         preview(start);
-        PanelFooter("Arrows Select    Enter Add / Toggle",
-                    "Del Undo      Tab Send    Esc Cancel");
+        PanelFooter("Enter Add    Del Undo    Tab Send");
         switch (PanelKey()) {
         case P_UP: row = row ? row - 1 : last; break;
         case P_DOWN: row = row == last ? 0 : row + 1; break;
@@ -213,7 +332,7 @@ void KeysMenu(bool special)
             } else if (!key->code && !mods) {
                 PanelMessage("Select Ctrl, Alt or Shift first.");
             } else if (count == capacity) {
-                PanelMessage("Key queue full. Press Tab to send, then reopen the keyboard.");
+                PanelMessage("Queue full. Tab to send.");
             } else {
                 const unsigned selectedMods = row < 2 ? shifted : mods;
                 queue[(first + count) % capacity] = {key, key->mods ? key->mods : selectedMods};

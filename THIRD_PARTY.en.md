@@ -7,7 +7,7 @@ Both editions include modified DOSBox code. The core source files permit use und
 ## Emulator cores
 
 - `nBOX.tns`: [DOSBox 0.74-3](https://deb.debian.org/debian/pool/main/d/dosbox/dosbox_0.74-3.orig.tar.gz), Copyright (C) 2002–2018 [The DOSBox Team](vendor/dosbox/AUTHORS). Contributors to the dynamic recompiler include crazyc, gulikoza, and M-HT.
-- `nBOX-X.tns`: [DOSBox-X 2026.12.01](https://github.com/joncampbell123/dosbox-x/tree/9a9f97e98453ffc8fa5f270ad6a30b57c6f0a4fc), Copyright (C) 2002–2021 The DOSBox Team and 2011–2026 [The DOSBox-X Team](vendor/dosbox-x/AUTHORS). See also the [upstream credits](https://github.com/joncampbell123/dosbox-x/blob/9a9f97e98453ffc8fa5f270ad6a30b57c6f0a4fc/CREDITS.md). Under `vendor/dosbox-x/src/`, `dos/dev_con.h`, `dos/dos_programs.cpp`, `dos/drive_local.cpp`, and the input handling in `shell/shell_misc.cpp` use code from DOSBox 0.74-3.
+- `nBOX-X.tns`: [DOSBox-X 2026.12.01](https://github.com/joncampbell123/dosbox-x/tree/9a9f97e98453ffc8fa5f270ad6a30b57c6f0a4fc), Copyright (C) 2002–2021 The DOSBox Team and 2011–2026 [The DOSBox-X Team](vendor/dosbox-x/AUTHORS). See the [upstream credits and component sources](vendor/dosbox-x/CREDITS.md).
 
 `nBOX.tns` also includes:
 
@@ -15,7 +15,9 @@ Both editions include modified DOSBox code. The core source files permit use und
 - The DOSBox OPL2/OPL3 emulation library, Copyright (C) 2002–2010 The DOSBox Team, derived from Ken Silverman’s ADLIBEMU.C, Copyright (C) 1998–2001. See [LGPL 2.1 or later](licenses/LGPL-2.1.txt), [opl.cpp](vendor/dosbox/src/hardware/opl.cpp), and [opl.h](vendor/dosbox/src/hardware/opl.h).
 - FreeDOS [code pages](vendor/dosbox/src/dos/dos_codepages.h) and [keyboard layouts](vendor/dosbox/src/dos/dos_keyboard_layout_data.h) by Henrique Peron (GPL 2 or later). The file headers credit CPIadd, UPX, and FreeDOS KC.
 
-DOSBox-X uses Gary S. Brown’s [CRC32 table](vendor/dosbox-x/src/dos/crc32.h) (1986, unrestricted use). The source tree also contains headers for Google’s [GoogleTest](vendor/dosbox-x/include/gtest/gtest.h), Aaron Giles’s [CHD](vendor/dosbox-x/src/libs/libchdr/chd.h) (both BSD 3-Clause), and Ryan C. Gordon’s [SDL_sound](vendor/dosbox-x/src/libs/decoders/SDL_sound.h) (LGPL 2.1 or later). Neither executable links these three libraries.
+nBOX-X links Jörg Walter’s [gui_tk](vendor/dosbox-x/src/libs/gui_tk/), licensed under [GPL version 3 or later](licenses/GPL-3.0.txt).
+
+nBOX-X uses Aaron Giles’s [CHD](vendor/dosbox-x/src/libs/libchdr/chd.h) (BSD 3-Clause) and Ryan C. Gordon’s [SDL_sound](vendor/dosbox-x/src/libs/decoders/SDL_sound.h) (LGPL 2.1 or later) for CD images. See also the [libpng license](vendor/dosbox-x/vs/libpng/LICENSE) and [FreeType licenses](https://freetype.org/license.html).
 
 ## Runtime components in both editions
 

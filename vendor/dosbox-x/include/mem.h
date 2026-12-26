@@ -1,5 +1,4 @@
-/* Modified for nBOX-X on 2026-12-19. */
-
+/* Modified for nBOX-X on 2026-12-23. */
 /*
  *  Copyright (C) 2002-2021  The DOSBox Team
  *
@@ -24,8 +23,12 @@
 #include "dosbox.h"
 
 #include "byteorder.h"
+
+#ifdef NBOX_X
+#include <algorithm>
 #include <cstring>
 #include <memory>
+#endif
 
 #define MEM_PAGESIZE        (4096U)
 
@@ -52,22 +55,28 @@ typedef uint64_t              PhysPt64;           /* guest physical memory point
 
 typedef int32_t               MemHandle;
 
+#ifdef NBOX_X
+// Keep the first MiB contiguous for BIOS and video hardware using MemBase.
+// Extended RAM only needs contiguous pages, not a single large allocation.
 class GuestRAM {
     using Chunk = std::unique_ptr<uint8_t[]>;
     std::unique_ptr<Chunk[]> chunks;
     size_t bytes = 0;
-
 public:
+    static constexpr size_t low_size = 1024 * 1024;
     static constexpr size_t chunk_size = 64 * 1024;
 
-    bool allocate(unsigned mib) {
-        const size_t size = size_t(mib) * 1024 * 1024;
-        const size_t count = size / chunk_size;
+    bool allocate(size_t size) {
+        if (size < low_size) return false;
+        const size_t count = 1 + (size - low_size + chunk_size - 1) / chunk_size;
         std::unique_ptr<Chunk[]> blocks(new(std::nothrow) Chunk[count]);
         if (!blocks) return false;
+        size_t left = size;
         for (size_t i = 0; i < count; ++i) {
-            blocks[i].reset(new(std::nothrow) uint8_t[chunk_size]());
+            const size_t n = i ? std::min(left, chunk_size) : low_size;
+            blocks[i].reset(new(std::nothrow) uint8_t[n]());
             if (!blocks[i]) return false;
+            left -= n;
         }
         chunks = std::move(blocks);
         bytes = size;
@@ -81,16 +90,18 @@ public:
     }
 
     static size_t remaining(PhysPt addr) {
-        return chunk_size - (addr % chunk_size);
+        return addr < low_size ? low_size - addr : chunk_size - addr % chunk_size;
     }
 
-    // A TLB entry covers one 4 KiB page, always within a single chunk.
     HostPt ptr(PhysPt addr) const {
-        return chunks[addr / chunk_size].get() + addr % chunk_size;
+        if (addr < low_size) return chunks[0].get() + addr;
+        return chunks[1 + (addr - low_size) / chunk_size].get() + addr % chunk_size;
     }
 
     void fill(PhysPt addr, uint8_t value, size_t length) {
-        while (length && addr < bytes) {
+        if (addr >= bytes) return;
+        length = std::min<size_t>(length, bytes - addr);
+        while (length) {
             const size_t n = std::min(length, remaining(addr));
             std::memset(ptr(addr), value, n);
             addr += n;
@@ -100,15 +111,21 @@ public:
 };
 
 extern GuestRAM guest_ram;
+PageNum MEM_ResolvePage(PageNum page);
+#endif
 
+extern HostPt                 MemBase;
+extern size_t                 MemSize;
+
+HostPt                      GetMemBase(void);
 bool                        MEM_A20_Enabled(void);
-Bitu                        MEM_PageMaskActive(void);
 void                        MEM_A20_Enable(bool enabled);
 
 /* Memory management / EMS mapping */
 Bitu                        MEM_FreeTotal(void);           //Free 4 kb pages
 Bitu                        MEM_FreeLargest(void);         //Largest free 4 kb pages block
 Bitu                        MEM_TotalPages(void);          //Total amount of 4 kb pages
+Bitu                        MEM_TotalPagesAt4GB(void);          //Total amount of 4 kb pages starting at 4GB
 Bitu                        MEM_ConventionalPages(void);
 Bitu                        MEM_AllocatedPages(MemHandle handle); // amount of allocated pages of handle
 MemHandle                   MEM_AllocatePages(Bitu pages,bool sequence);
@@ -119,6 +136,8 @@ bool                        MEM_ReAllocatePages(MemHandle & handle,Bitu pages,bo
 
 MemHandle                   MEM_NextHandle(MemHandle handle);
 MemHandle                   MEM_NextHandleAt(MemHandle handle,Bitu where);
+
+uint32_t                    MEM_HardwareAllocate(const char *name,uint32_t sz);
 
 static constexpr bool build_memlimit_32bit(void) {
 	return sizeof(void*) < 8;
@@ -256,7 +275,39 @@ static INLINE void mem_writeq(const LinearPt address,const uint64_t val) {
 
 void phys_writes(PhysPt addr, const char* string, Bitu length);
 
-// Physical accesses bypass paging and MMIO. Out-of-range writes are all-or-nothing.
+/* WARNING: These will cause a segfault or out of bounds access IF
+ *          addr is beyond the end of memory */
+/* 2024/12/22: Looking across the DOSBox-X codebase, these functions
+ *             aren't used TOO often, and where they are used, some
+ *             code has memory range checks anyway. So it doesn't hurt
+ *             performance very much if at all to just put the range
+ *             check here instead, in order not to segfault if somehow
+ *             the address given is beyond end of system memory. --J.C.
+ *
+ *             There is one more important detail here. These functions
+ *             take only a 32-bit physical address. Which means if more
+ *             than 32 address bits are enabled on the CPU and the OS
+ *             has PSE/PAE page tables enabled, these functions will not
+ *             be able to reach above 4GB. Given how memory will be
+ *             segmented between the 'below 4GB' and 'above 4GB' regions,
+ *             if emulating 4GB or more, that is perfectly fine. S3 XGA
+ *             and ISA DMA emulation will never reach above 4GB anyway.
+ *
+ *             The way the range check is done is ideal for performance,
+ *             yet may fail to work correctly if MemSize is very close
+ *             to zero, low enough that subtraction would cause it to
+ *             wrap back around to the largest possible value. The code,
+ *             when MemBase is a valid pointer, will never set MemSize
+ *             that small. */
+/* NTS: Technically these phys_ functions are misnamed. They don't read/write
+ *      all physically addressable memory and MMIO attached to the CPU. These
+ *      functions can only address system RAM. So perhaps they should be named
+ *      physmem_read/physmem_write instead and a physmmio_read/physmmio_write
+ *      function should be added that addresses the "physical" memory addresses
+ *      accessible to the CPU. That hackery in the debugger to dump by physical
+ *      memory addresse could be a useful guide on how to do that. --J.C. */
+
+#ifdef NBOX_X
 static INLINE void phys_writeb(const PhysPt addr,const uint8_t val) {
     if (addr < guest_ram.size())
         host_writeb(guest_ram.ptr(addr),val);
@@ -295,6 +346,42 @@ static INLINE uint32_t phys_readd(const PhysPt addr) {
         return host_readd(guest_ram.ptr(addr));
     return phys_readw(addr) | (uint32_t(phys_readw(addr+2)) << 16);
 }
+#else
+static INLINE void phys_writeb(const PhysPt addr,const uint8_t val) {
+    if (addr < MemSize)
+        host_writeb(MemBase+addr,val);
+}
+static INLINE void phys_writew(const PhysPt addr,const uint16_t val) {
+    if (addr < (MemSize-1u))
+        host_writew(MemBase+addr,val);
+}
+static INLINE void phys_writed(const PhysPt addr,const uint32_t val) {
+    if (addr < (MemSize-3u))
+        host_writed(MemBase+addr,val);
+}
+
+static INLINE uint8_t phys_readb(const PhysPt addr) {
+    if (addr < MemSize)
+        return host_readb(MemBase+addr);
+    else
+        return 0xFF;
+}
+static INLINE uint16_t phys_readw(const PhysPt addr) {
+    if (addr < (MemSize-1u))
+        return host_readw(MemBase+addr);
+    else
+        return 0xFFFFu;
+}
+static INLINE uint32_t phys_readd(const PhysPt addr) {
+    if (addr < (MemSize-3u))
+        return host_readd(MemBase+addr);
+    else
+        return 0xFFFFFFFFu;
+}
+
+#endif
+
+/* These don't check for alignment, better be sure it's correct */
 
 void MEM_BlockWrite(LinearPt pt, const void *data, size_t size);
 void MEM_BlockRead(LinearPt pt,void * data,Bitu size);

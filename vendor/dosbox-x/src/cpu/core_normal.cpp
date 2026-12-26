@@ -1,5 +1,3 @@
-/* Modified for nBOX-X on 2026-12-18. */
-
 /*
  *  Copyright (C) 2002-2021  The DOSBox Team
  *
@@ -71,7 +69,7 @@ Bitu cycle_count;
 #define CPU_PIC_CHECK 1u
 #define CPU_TRAP_CHECK 1u
 
-#define CPU_TRAP_DECODER	(cpudecoder == CPU_Core_Dynrec_Run ? CPU_Core_Dynrec_Trap_Run : CPU_Core_Normal_Trap_Run)
+#define CPU_TRAP_DECODER	CPU_Core_Normal_Trap_Run
 
 #define OPCODE_NONE			0x000u
 #define OPCODE_0F			0x100u
@@ -241,4 +239,10 @@ Bits CPU_Core_Normal_Trap_Run(void) {
 	cpudecoder = &CPU_Core_Normal_Run;
 
 	return ret;
+}
+
+
+
+void CPU_Core_Normal_Init(void) {
+
 }

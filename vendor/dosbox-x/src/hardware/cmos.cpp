@@ -1,5 +1,3 @@
-/* Modified for nBOX-X on 2026-12-18. */
-
 /*
  *  Copyright (C) 2002-2021  The DOSBox Team
  *
@@ -30,7 +28,13 @@
 #include "mem.h"
 #include "bios_disk.h"
 #include "setup.h"
-#include "dos_inc.h"
+#include "cross.h" //fmod on certain platforms
+#include "control.h"
+#if defined (WIN32) && !defined (__MINGW32__)
+#include "sys/timeb.h"
+#else
+#include "sys/time.h"
+#endif
 
 static struct {
     uint8_t regs[0x40];
@@ -245,7 +249,10 @@ void DEBUG_PrintRTC(void) {
 void cmos_selreg(Bitu port,Bitu val,Bitu iolen) {
     (void)port;//UNUSED
     (void)iolen;//UNUSED
-    CPU_NMI_gate = (val & 0x80) == 0;
+    if (machine != MCH_PCJR) {
+        /* bit 7 also controls NMI masking, if set, NMI is disabled */
+        CPU_NMI_gate = (val&0x80) ? false : true;
+    }
 
     cmos.reg=val & 0x3f;
     cmos.nmi=(val & 0x80)>0;
@@ -532,6 +539,10 @@ static Bitu cmos_readreg(Bitu port,Bitu iolen) {
     case 0x31:      /* Extended memory in KB High Byte */
 //      LOG(LOG_BIOS,LOG_NORMAL)("CMOS:Read from reg %X : %04X",cmos.reg,cmos.regs[cmos.reg]);
         return cmos.regs[cmos.reg];
+    case 0x2F:
+        extern bool PS1AudioCard;
+        if( PS1AudioCard )
+            return 0xFF;
     default:
         LOG(LOG_BIOS,LOG_NORMAL)("CMOS:Reading from register %X",cmos.reg);
         return cmos.regs[cmos.reg];
@@ -543,8 +554,12 @@ void CMOS_SetRegister(Bitu regNr, uint8_t val) {
 }
 
 
-static IO_ReadHandleObject ReadHandler;
+static IO_ReadHandleObject ReadHandler[2];
 static IO_WriteHandleObject WriteHandler[2];
+
+void CMOS_Destroy(Section* sec) {
+    (void)sec;//UNUSED
+}
 
 void CMOS_Reset(Section* sec) {
     (void)sec;//UNUSED
@@ -552,12 +567,16 @@ void CMOS_Reset(Section* sec) {
 
     WriteHandler[0].Uninstall();
     WriteHandler[1].Uninstall();
-    ReadHandler.Uninstall();
+    ReadHandler[0].Uninstall();
+    ReadHandler[1].Uninstall();
+
+    if (IS_PC98_ARCH)
+        return;
 
     cmos.last.ended = PIC_FullIndex() - 1000; /* PIC time resets when the guest VM is reset */
     WriteHandler[0].Install(0x70,cmos_selreg,IO_MB);
     WriteHandler[1].Install(0x71,cmos_writereg,IO_MB);
-    ReadHandler.Install(0x71,cmos_readreg,IO_MB);
+    ReadHandler[0].Install(0x71,cmos_readreg,IO_MB);
     cmos.timer.acknowledged=true;
     cmos.reg=0xa;
     cmos_writereg(0x71,0x26,1);
@@ -585,5 +604,27 @@ void CMOS_Init() {
 
     cmos_sync_time(time(NULL));
 
+    AddExitFunction(AddExitFunctionFuncPair(CMOS_Destroy),true);
     AddVMEventFunction(VM_EVENT_RESET,AddVMEventFunctionFuncPair(CMOS_Reset));
+}
+
+// save state support
+void *cmos_timerevent_PIC_Event = (void*)((uintptr_t)cmos_timerevent);
+
+namespace
+{
+class SerializeCmos : public SerializeGlobalPOD
+{
+public:
+    SerializeCmos() : SerializeGlobalPOD("CMOS")
+    {
+        registerPOD(cmos.regs);
+        registerPOD(cmos.nmi);
+        registerPOD(cmos.reg);
+        registerPOD(cmos.timer.div);
+        registerPOD(cmos.timer.delay);
+        registerPOD(cmos.timer.acknowledged);
+        registerPOD(cmos.last.ended);
+    }
+} dummy;
 }

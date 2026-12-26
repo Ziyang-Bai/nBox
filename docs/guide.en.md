@@ -6,20 +6,18 @@ English · [简体中文](guide.md)
 
 ## Controls
 
-Hold `Doc` to see shortcuts. Press `Doc + Menu` to open Setup. Use the left and right arrows to switch tabs and the up and down arrows to select an option. Press `+` or `−` to change a value, `Enter` to open an item, or `Esc` to go back.
+Hold `Doc` to see shortcuts. Press `Doc + Menu` to open Setup.
 
 | Action | Controls |
 | --- | --- |
 | F1–F12 | Hold `Doc` and press `1` through `9` for F1–F9, `0` for F10, `−` for F11, or `+` for F12. |
 | Windows key | Press Home (the house key) to open Start. Hold Home and press `R` to open Run. |
-| Special keys and symbols | Press `Scratchpad` or `Doc + K`. Use the arrows to select a key, `Enter` to add it, and `Tab` to send the sequence. |
+| Special keys and symbols | `Scratchpad` |
 | Num Lock, Caps Lock, Break, Insert | Press `10ˣ`, `x²`, `eˣ`, or Catalog, respectively. |
 | `?` or `!` | Press `?!` or `Shift + ?!`. |
 | On-screen display (OSD) | Press `Doc + H` to cycle through off, compact, and detailed views. |
 | `:`, `\`, or `/` | Press `Trig`, the Math Templates key, or `÷`, respectively. |
 | Mouse speed | `Doc + ×` speeds up the pointer, `Doc + ÷` slows it down, and `Doc + =` restores the configured speed. |
-| Follow the mouse pointer or text cursor while zoomed in | Choose a mode under **Display → Zoom follow**. |
-| Left and right margins | Adjust **Display → Side margin**. |
 
 ## Mounting folders and disk images
 
@@ -28,6 +26,23 @@ Copy a game folder or disk image to your calculator. Press `Doc + Menu` and open
 Drives are read-only by default. To save your progress, back up the folder or FAT image first. Use the left and right arrows or `+` and `−` to set **Access** to **Read / write**. ISO images are always read-only. Back in DOS, type the drive letter followed by a colon, then run `DIR` to list the files.
 
 To swap or eject a disk, exit the game and switch to another drive in DOS. Open **Drives** again and select a different image to swap disks, or press `Del` to unmount the drive.
+
+### Creating a game disk in nBOX-X
+
+`Z:` is the read-only system drive. To install a game or save progress, append `.tns` to each game file on your computer (for example, `DATA.DAT.tns`) and transfer the game folder to your calculator.
+
+1. In **Tools → Drives**, select `C:` and press `Enter`. Open the folder where you want to store the image. Select **New FAT16 image**, choose a size with `+` or `−`, and press `Enter`. nBOX-X creates `DISK1.IMG.tns` and mounts it for reading and writing. If the name is taken, it uses the next available number.
+2. Press `Tab` on `C:` and select **Import folder into image**. Open your game folder and select **Import this folder**. nBOX-X copies its contents to `C:\` and strips one `.tns` suffix from each filename. Use DOS 8.3 filenames such as `GAME.EXE`.
+3. Press `Tab` and select **Save C: for startup** to save the path and access mode. On the next launch, nBOX-X mounts C before running `[autoexec]`. Select **Clear startup drive** to disable this.
+4. Return to DOS, type `C:`, then run `DIR` to list the files. To back up your saves, exit the game and press `Tab` on the drive in **Drives**. Select **Export image files**, open an empty folder, and select **Export here**. Exported files get a `.tns` suffix.
+
+Both operations merge subfolders and skip existing files. Choose a new empty folder for each backup.
+
+### CD images and built-in tools
+
+In nBOX-X, run `imgmount d DISC.ISO -t iso` to mount `DISC.ISO.tns` from the program folder. For CUE images, transfer the track files alongside the cue sheet, appending `.tns` to each original name. Run `DIR Z:\DOS` or `DIR Z:\BIN` to list the built-in tools.
+
+### Booting an image
 
 In nBOX-X, use `BOOT disk.img` to boot an image directly. If you know the hard disk geometry, you can mount the image first:
 
@@ -40,13 +55,11 @@ Replace the four values after `-size` with the image’s bytes per sector, secto
 
 ## Saving and restoring settings
 
-Press `Doc + 0` (F10) or select **Exit → Exit Saving Changes** to save and return to DOS. Press `Esc` to discard changes. Setup asks for confirmation if you have unsaved changes. Drive mounts take effect immediately.
+Press `Doc + 0` to save. Restart to apply changes under **More** or to options marked `*`. If startup fails, press `Esc` at the startup prompt to use defaults for that session.
 
-In nBOX-X, **Main → Cycle mode → Auto** adjusts the emulation speed to the workload. Set the initial speed with `Start cycles / ms`. Choose `Fixed` for games that depend on a specific CPU speed.
+In nBOX-X, **Tools** lets you edit key bindings and startup commands. **More → DOS → Country,CP** takes a country number and code page, such as `1,437` for US English.
 
-In classic nBOX, the **More** tab lets you select the CPU model, graphics scaler, sound card, and serial port settings. Restart the emulator to apply changes on this tab or to any option marked `*`.
-
-Select **Exit → Load Setup Defaults** to reset the values in Setup, then save to apply them. If a configuration prevents startup, press `Esc` at the startup prompt to use the defaults for that session.
+Keep each machine’s configuration and images in a separate folder, such as `VMs/Win95/`. Each machine has its own save slots. `Doc + S` saves a state and `Doc + L` loads it. Loading a state does not roll back disk files.
 
 ## Windows 3.1
 

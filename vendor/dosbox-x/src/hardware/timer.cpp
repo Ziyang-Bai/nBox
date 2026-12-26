@@ -1,5 +1,3 @@
-/* Modified for nBOX-X on 2026-12-18. */
-
 /*
  *  Copyright (C) 2002-2021  The DOSBox Team
  *
@@ -28,8 +26,52 @@
 #include "logging.h"
 #include "pic.h"
 #include "cpu.h"
+#include "mem.h"
+#include "mixer.h"
 #include "timer.h"
 #include "setup.h"
+#include "control.h"
+
+extern bool VGA_PITsync;
+extern double vga_fps;
+
+// "Descent to Undermountain" has an unusual Timer ISR that
+// checks the status of Counter 2 to make sure the mode (status)
+// is what it expects. However, the programmer make a mistake
+// that requests Counter 1 status, and then reads it from Counter 2,
+// and if it doesn't match the value it expects, resets PIT Counter 2 with
+// a new value. There is a software delay loop using Pit Counter 2
+// to count time. With the timer ISR behavior described, that loop
+// never ends because the counter is constantly reset, and the timer
+// ISR's attempt to track the change in PIT counter never counts
+// time either because the ISR writes command byte (new counter) and
+// counter == 0 to reset the counter, THEN reads back the counter
+// which (to nobody's surprise is counter == 0!), compared that to
+// the value it got the last time it did this (which of course the
+// delta == 0!) and then adds that to a base counter!
+//
+// The easiest way to make this game work is to allow a request for
+// status, and then any I/O read from any counter returns that
+// counter's status even when it was not requested by the command.
+//
+// On real hardware, if you want status from a counter, you have
+// to explicitly set the bit for that counter in the command written
+// to port 43h, to then read a status byte. Reads from counters not
+// requested by the command will return hi/lo bytes from the counter
+// as normal. Therefore "Descent to Undermountain" *should* hang
+// during FMV playback on real hardware, unless some DOS machines or
+// perhaps quirks in Windows 95 timer virtualization allowed that
+// kind of behavior. There's an excellent example of a demoscene
+// entry that only works correctly in a Windows 95/98 DOS VM yet
+// crashes on real MS-DOS systems (and it uses MMX instructions too!).
+bool pit_status_latch_read_anywhere = false;
+
+// This is only set in PC-98 mode and only if emulating PC-9801.
+// There is at least one game (PC-98 port of Thexder) that depends on PC-9801 PIT 1
+// behavior where the counter cycles at all times whether or not the PC speaker is
+// "on". This does not force the PC speaker output on (does not force an audible beep),
+// it only forces the clock gate on and PIT 1 to cycle.
+bool speaker_clock_lock_on = false;
 
 static INLINE void BIN2BCD(uint16_t& val) {
 	uint16_t temp=val%10 + (((val/10)%10)<<4)+ (((val/100)%10)<<8) + (((val/1000)%10)<<12);
@@ -354,6 +396,8 @@ static PIT_Block pit[3];
 
 unsigned long PIT_TICK_RATE = PIT_TICK_RATE_IBM;
 
+pic_tickindex_t VGA_PITSync_delay();
+
 static void PIT0_Event(Bitu /*val*/) {
 	/* HACK: Despite edge trigger, force IRQ */
 	PIC_DeActivateIRQ(0);
@@ -363,6 +407,17 @@ static void PIT0_Event(Bitu /*val*/) {
 	 *      For any non-periodic mode, this code would falsely detect an ever increasing error and act badly. */
 	if (pit[0].mode == 2 || pit[0].mode == 3) {
 		pit[0].track_time(PIC_FullIndex());
+
+		/* If enabled option and VGA refresh rate is close to PIT 0 timer tick rate,
+		 * make them line up so that demos that use PIT0 for vsync can run without
+		 * shearing artifacts */
+		if (VGA_PITsync) {
+			pic_tickindex_t vga_delay = 1000.0 / vga_fps;
+			if (fabs(vga_delay - pit[0].delay) < (vga_delay * 0.05)) {
+				PIC_AddEvent(PIT0_Event,VGA_PITSync_delay());
+				return;
+			}
+		}
 
 		/* event timing error checking */
 		pic_tickindex_t err = PIC_GetCurrentEventTime() - pit[0].start;
@@ -453,6 +508,25 @@ void TIMER_IRQ0Poll() {
     counter_latch(0,false/*do not latch*/);
 }
 
+pic_tickindex_t speaker_pit_delta() {
+    unsigned int speaker_pit = IS_PC98_ARCH ? 1 : 2;
+    return pic_tickfmod(pit[speaker_pit].now - pit[speaker_pit].start, pit[speaker_pit].delay);
+}
+
+void speaker_pit_update() {
+    unsigned int speaker_pit = IS_PC98_ARCH ? 1 : 2;
+    pit[speaker_pit].track_time(PIC_FullIndex());
+}
+
+void PCSPEAKER_UpdateType();
+
+bool TIMER2_ClockGateEnabled() {
+    /* PC speaker emulation should treat "new mode" as if the clock gate is disabled.
+     * On real hardware, mode 3 does not cycle if you write a control word but then
+     * do not write a counter value. */
+    return !pit[IS_PC98_ARCH ? 1 : 2].new_mode;
+}
+
 // 8254 real hardware notes:
 // True to Intel documentation, mode 0 halts the count upon writing the mode byte, and it also
 // halts the count when given the first byte of a 16-bit count written to the timer. Reading
@@ -488,6 +562,21 @@ void TIMER_IRQ0Poll() {
 //   write the second byte. This race condition confused the 8254. Fixing the code not to do
 //   that fixes the demo crash.
 static void write_latch(Bitu port,Bitu val,Bitu /*iolen*/) {
+//LOG(LOG_PIT,LOG_ERROR)("port %X write:%X state:%X",port,val,pit[port-0x40].write_state);
+
+	// HACK: Port translation for this code PC-98 mode.
+	//       0x71,0x73,0x75,0x77 => 0x40-0x43
+	if (IS_PC98_ARCH) {
+		if (port >= 0x3FD9)
+			port = ((port - 0x3FD9) >> 1) + 0x40;
+		else if (port >=0x71 && port <= 0x75)
+			port = ((port - 0x71) >> 1) + 0x40;
+		else {
+			E_Exit("PIT: PC-98 port in write_latch is out of range.");
+			return;
+		}
+	}
+
 	Bitu counter=port-0x40;
 	PIT_Block * p=&pit[counter];
 
@@ -514,6 +603,8 @@ static void write_latch(Bitu port,Bitu val,Bitu /*iolen*/) {
 	if (p->bcd && p->write_state != PIT_Block::WriteState::WAIT_MSB)
 		BCD2BIN(p->write_latch);
 	if (p->write_state != PIT_Block::WriteState::WAIT_MSB) {
+		Bitu old_cntr = p->cntr;
+
 		// Intel 8254 datasheet says the counter output latch holds the count
 		// until it is read or *the counter is reprogrammed*. This counts as
 		// reprogramming the counter. Therefore...
@@ -554,8 +645,19 @@ static void write_latch(Bitu port,Bitu val,Bitu /*iolen*/) {
 			}
 		}
 		else {
-			// In periodic modes a replacement count takes effect on the next cycle.
-			if (p->mode == 2 || p->mode == 3) {
+			if ((p->mode == 2/*common IBM PC mode*/ || p->mode == 3/*common PC-98 mode*/) && (counter == 0)) {
+				// In mode 2 writing another value has no direct effect on the count
+				// until the old one has run out. This might apply to other modes too.
+				// This is not fixed for PIT2 yet!!
+				p->update_count=true;
+				return;
+			}
+			else if ((p->mode == 2/*Descent to Undermountain uses Mode 2 and PC speaker PIT as time delay*/ || p->mode == 3) &&
+				(counter == (IS_PC98_ARCH ? 1 : 2))) {
+				void PCSPEAKER_SetCounter_NoNewMode(Bitu cntr);
+
+				// PC speaker
+				PCSPEAKER_SetCounter_NoNewMode(p->cntr);
 				p->update_count=true;
 				return;
 			}
@@ -577,6 +679,30 @@ static void write_latch(Bitu port,Bitu val,Bitu /*iolen*/) {
 
 
 		p->new_mode=false;
+		switch (counter) {
+			case 0x00:			/* Timer hooked to IRQ 0 */
+#if 0//change to #if 1 if you want to debug Mode 0 one-shot events
+				if (p->mode == 0)
+					LOG(LOG_PIT,LOG_NORMAL)("PIT 0 Timer one-shot event %.3fms",p->delay);
+#endif
+
+				//please do not spam the log and console if a game is writing the SAME counter value constantly,
+				//and do not spam the console if Mode 0 is used because events are not consistent.
+				if (p->cntr != old_cntr && p->mode != 0)
+					LOG(LOG_PIT,LOG_NORMAL)("PIT 0 Timer at %.4f Hz mode %d",(double)(1000.0/p->delay),p->mode);
+
+				break;
+			case 0x01:          /* Timer hooked to PC-Speaker (NEC-PC98) */
+				if (IS_PC98_ARCH)
+					PCSPEAKER_SetCounter(p->cntr,p->mode);
+				break;
+			case 0x02:			/* Timer hooked to PC-Speaker (IBM PC) */
+				if (!IS_PC98_ARCH)
+					PCSPEAKER_SetCounter(p->cntr,p->mode);
+				break;
+			default:
+				LOG(LOG_PIT,LOG_ERROR)("PIT:Illegal timer selected for writing");
+		}
 	}
 	else { /* write state == 0 */
 		/* If a new count is written to the Counter, it will be
@@ -602,9 +728,46 @@ static void write_latch(Bitu port,Bitu val,Bitu /*iolen*/) {
 	}
 }
 
+static bool pit_any_status() {
+	for (unsigned int c=0;c < 3;c++) {
+		if (pit[c].counterstatus_set)
+			return true;
+	}
+
+	return false;
+}
+
 static Bitu read_latch(Bitu port,Bitu /*iolen*/) {
+//LOG(LOG_PIT,LOG_ERROR)("port read %X",port);
+
+    // HACK: Port translation for this code PC-98 mode.
+    //       0x71,0x73,0x75,0x77 => 0x40-0x43
+    if (IS_PC98_ARCH) {
+        if (port >= 0x3FD9)
+            port = ((port - 0x3FD9) >> 1) + 0x40;
+        else if (port >=0x71 && port <= 0x75)
+            port = ((port - 0x71) >> 1) + 0x40;
+        else {
+            E_Exit("PIT: PC-98 port in read_latch is out of range.");
+            return 0;
+        }
+    }
+
 	uint32_t counter=(uint32_t)(port-0x40);
 	uint8_t ret=0;
+
+        /* HACK: If option set, and counter status is waiting, ANY READ from 40h-42h
+         *       will return the status of that counter, even if the command to read status was for any other counter!
+	 *
+	 *       Hack for Descent to Undermountain which asks to latch status for Counter 1 when the timer ISR is checking
+	 *       to make sure Counter 2 is programmed correctly (or else it resets Counter 2 to count==0), oops! */
+        if (pit_status_latch_read_anywhere && pit_any_status()) {
+		if (!pit[counter].counterstatus_set) {
+			LOG(LOG_PIT,LOG_DEBUG)("Returning status for counter %u when a different counter was asked to latch status!",counter);
+			for (unsigned int c=0;c < 3;c++) pit[c].counterstatus_set = pit[c].latched_timerstatus_locked = false;//clear all others
+			status_latch(counter);
+		}
+        }
 
 	/* FIXME: This design does make it very difficult to return one status per counter if the guest
 	 *        asks the PIT to latch status for more than one counter! */
@@ -713,6 +876,9 @@ static void write_p43(Bitu /*port*/,Bitu val,Bitu /*iolen*/) {
 			 * counter_output tells if the current counter is high or low 
 			 * So actually a mode 3 timer enables and disables irq al the time. (not handled) */
 
+			/* Jon C: Oh yeah? Nobody abuses counter == 0 on IBM PC that way, but there is a PC-98
+			 *        game that relies on that behavior: Steel Gun Nyan! */
+
 			if (latch == 0) {
 				PIC_RemoveEvents(PIT0_Event);
 
@@ -723,6 +889,13 @@ static void write_p43(Bitu /*port*/,Bitu val,Bitu /*iolen*/) {
 					PIC_DeActivateIRQ(0);
 			}
 			pit[latch].new_mode = true;
+			if (latch == (IS_PC98_ARCH ? 1 : 2)) {
+				// notify pc speaker code that the control word was written.
+				// until a counter value is written, the PC speaker should
+				// treat the timer as if the clock gate were disabled.
+				PCSPEAKER_UpdateType();
+				PCSPEAKER_SetPITControl(mode);
+			}
 		}
 		break;
     case 3:
@@ -742,17 +915,87 @@ static void write_p43(Bitu /*port*/,Bitu val,Bitu /*iolen*/) {
 	}
 }
 
+// FIXME: I am assuming that the "buzzer inhibit" on PC-98 controls the "trigger" pin
+//        that either enables the PIT to count or stops it and resets the counter.
+//        Verify this on real hardware (DOSLIB TPCRAPI6.EXE)
+//
+//        Note that on IBM PC/XT hardware, ports 60h-63h are the same PPI used in the
+//        PC-98 systems, though wired differently. It is configured (According to IBM).
+//           - Port A (input)           Keyboard scan code / SW1 dip switches (depends on port 61h bit 7)
+//           - Port B (output)          Timer 2 gate speaker / Speaker data aka output gate / ... / bit 7 set to clear keyboard and read SW1
+//           - Port C (input)           I/O Read/Write Memory SW2 / Cassette Data In / Timer Channel 2 Out / ...
+//           - Command byte             0x99 (IBM Technical Ref listing)
+//
+//        This is the picture I have of the hardware:
+//
+//        IBM PC/XT:
+//
+//        Port 61h
+//        - bit 0 PIT 2 counter gate (write)
+//        - bit 1 PIT 2 counter output gate (write)
+//        Port 62h
+//        - bit 5 PIT 2 counter output (read). The connection point lies BEFORE the AND gate.
+//            You will see the output toggle even if the speaker was muted by clearing the output gate bit.
+//
+//        IBM PC/AT:
+//
+//        Port 61h
+//        - bit 0 PIT 2 counter gate (write)
+//        - bit 1 PIT 2 counter output gate (write)
+//        - bit 5 PIT 2 counter output (read). The connection point lies BEFORE the AND gate.
+//            You will see the output toggle even if the speaker was muted by clearing the output gate bit.
+//
+//        PC-98:
+//
+//        Port 35h (Intel 8255 PPI Port C)
+//        - bit 3 PIT 1 counter gate (there is no output gate). Setting the bit inhibits the counter (and therefore PC speaker)
+//        - On PC-9821, this bit controls the clock gate of PIT 1 and therefore whether the PC speaker makes sound
+//        - On PC-9801, the clock gate of PIT 1 is always on, and this bit controls whether the PC speaker makes sound
+//
+//        IBM PC/XT/AT:
+//
+//        counter output readback <- --------+
+//                                           |
+//                        +------+           |        +----------+
+//        counter gate -> | 8254 | -> PIT 2 output -> | AND GATE | -> PC speaker
+//                        +------+                    +----------+
+//                                                         |
+//        counter output gate -> --------------------------+
+//
+//        PC-9821:
+//
+//                        +------+
+//        counter gate -> | 8254 | -> PC speaker
+//                        +------+
+//
+//        PC-9801:
+//
+//                        +------+    +----------+
+//        logic high ->   | 8254 | -> | AND GATE | -> PC speaker
+//         (always on)    +------+    +----------+
+//                                         |
+//        inverse of bit 3 of port 37h ----+
+//          (bit 3 is inhibit)
 void TIMER_SetGate2(bool in) {
-	pit[2].track_time(PIC_FullIndex());
-	pit[2].set_gate(in);
+    unsigned int speaker_pit = IS_PC98_ARCH ? 1 : 2;
+    pit[speaker_pit].track_time(PIC_FullIndex());
+    pit[speaker_pit].set_gate(in || speaker_clock_lock_on);
 }
 
 bool TIMER_GetOutput2() {
-	return counter_output(2);
+    unsigned int speaker_pit = IS_PC98_ARCH ? 1 : 2;//NTS: For completion sake, even though there is no readback bit on PC-98
+
+	return counter_output(speaker_pit);
 }
 
-static IO_ReadHandleObject ReadHandler;
-static IO_WriteHandleObject WriteHandler[3];
+#include "programs.h"
+
+static IO_ReadHandleObject ReadHandler[4];
+static IO_WriteHandleObject WriteHandler[4];
+
+/* PC-98 alias */
+static IO_ReadHandleObject ReadHandler2[4];
+static IO_WriteHandleObject WriteHandler2[4];
 
 void TIMER_BIOS_INIT_Configure() {
 	PIC_RemoveEvents(PIT0_Event);
@@ -787,32 +1030,213 @@ void TIMER_BIOS_INIT_Configure() {
 	pit[1].reset_count_at(PIC_FullIndex());
     pit[1].track_time(PIC_FullIndex());
 
-	pit[2].output = true;
-	pit[2].gate = false;
-	pit[2].cntr = PIT_TICK_RATE / 903; // IBM PC speaker default
-	pit[2].read_latch = pit[2].cntr;
-	pit[2].write_state = PIT_Block::WriteState::WAIT_LSB;
-	pit[2].read_state = 3;
-	pit[2].mode = 3;
+    pit[2].output = true;
+    pit[2].gate = false;
 	pit[2].bcd = false;
+	pit[2].read_state = 1;
 	pit[2].go_read_latch = true;
+	pit[2].cntr = 18;
+	pit[2].mode = 2;
+	pit[2].write_state = PIT_Block::WriteState::WAIT_LSB;
 	pit[2].counterstatus_set = false;
-	pit[2].counting = false;
 	pit[2].reset_count_at(PIC_FullIndex());
+    pit[2].track_time(PIC_FullIndex());
+
+    {
+        Section_prop *sec = static_cast<Section_prop *>(control->GetSection("dosbox"));
+        pit_status_latch_read_anywhere = sec->Get_bool("pit any read returns status latch");
+    }
+
+    /* TODO: I have observed that on real PC-98 hardware:
+     * 
+     *   Output 1 (speaker) does not cycle if inhibited by port 35h
+     *
+     *   Output 2 (RS232C) does not cycle until programmed to cycle
+     *   to operate the 8251 for data transfer. It is configured by
+     *   the BIOS to countdown and stop, thus the UART is not cycling
+     *   until put into active use. */
+
+    int pcspeaker_pit = IS_PC98_ARCH ? 1 : 2; /* IBM: PC speaker on output 2   PC-98: PC speaker on output 1 */
+
+	{
+		Section_prop *pcsec = static_cast<Section_prop *>(control->GetSection("speaker"));
+		int freq = pcsec->Get_int("initial frequency"); /* original code: 1320 */
+		unsigned int div;
+
+        /* IBM PC defaults to 903Hz.
+         * NEC PC-98 defaults to 2KHz */
+        if (freq < 0)
+            freq = IS_PC98_ARCH ? 2000 : 903;
+
+		if (freq < 1) {
+			div = 65535;
+		}
+		else {
+			div = (unsigned int)PIT_TICK_RATE / (unsigned int)freq;
+			if (div > 65535) div = 65535;
+		}
+
+		pit[pcspeaker_pit].cntr = div;
+		pit[pcspeaker_pit].read_latch = div;
+		pit[pcspeaker_pit].write_state = PIT_Block::WriteState::WAIT_LSB; /* Chuck Yeager */
+		pit[pcspeaker_pit].read_state = 3;
+		pit[pcspeaker_pit].mode = 3;
+		pit[pcspeaker_pit].bcd = false;
+		pit[pcspeaker_pit].go_read_latch = true;
+		pit[pcspeaker_pit].counterstatus_set = false;
+		pit[pcspeaker_pit].counting = false;
+	    pit[pcspeaker_pit].reset_count_at(PIC_FullIndex());
+	}
 
 	pit[0].latch_next_counter();
 	pit[1].latch_next_counter();
 	pit[2].latch_next_counter();
+
+	PCSPEAKER_SetCounter(pit[pcspeaker_pit].cntr,pit[pcspeaker_pit].mode);
 	PIC_AddEvent(PIT0_Event,pit[0].delay);
+
+    if (IS_PC98_ARCH) {
+    /* BIOS data area at 0x501 tells the DOS application which clock rate to use */
+        phys_writeb(0x501,
+            (phys_readb(0x501) & 0x7F) |
+            ((PIT_TICK_RATE == PIT_TICK_RATE_PC98_8MHZ) ? 0x80 : 0x00)      /* bit 7: 1=8MHz  0=5MHz/10MHz */
+            );
+
+        /* Turn off PC speaker.
+         * Note for PC9801 behavior this will help start the PIT cycling anyway. */
+        TIMER_SetGate2(false);
+
+        /* The timer is always on, there's no clock gate that I know of.
+         * There's a bit 6 port 434h that might gate it on some hardware, but that doesn't seem to be the case on anything I have.
+         *
+         * NTS: If you run 8254.EXE from DOSLIB on PC-98 hardware and notice PIT 2 isn't cycling, try writing values to 75h
+         *      and see if it begins counting again. A PC-9821Lt2 laptop seems to have a bios that writes a mode byte for
+         *      it to 77h but then never writes to 75h, which leaves the timer idle. */
+        pit[2].track_time(PIC_FullIndex());
+        pit[2].set_gate(true);
+    }
 }
 
 void TIMER_OnPowerOn(Section*) {
-	ReadHandler.Uninstall();
-	for (auto &handler : WriteHandler) handler.Uninstall();
-	WriteHandler[0].Install(0x40,write_latch,IO_MB);
-	WriteHandler[1].Install(0x42,write_latch,IO_MB);
-	WriteHandler[2].Install(0x43,write_p43,IO_MB);
-	ReadHandler.Install(0x40,read_latch,IO_MB,3);
+	Section_prop * pc98_section=static_cast<Section_prop *>(control->GetSection("pc98"));
+	assert(pc98_section != NULL);
+
+	// log
+	LOG(LOG_MISC,LOG_DEBUG)("TIMER_OnPowerOn(): Reinitializing PIT timer emulation");
+
+	PIC_RemoveEvents(PIT0_Event);
+
+        /* I/O port map (8254)
+         *
+         * IBM PC/XT/AT      NEC-PC98     A1-A0
+         * -----------------------------------
+         *  0x40              0x71        0
+         *  0x41              0x73        1
+         *  0x42              0x75        2
+         *  0x43              0x77        3
+         */
+        /* Timer output connection
+         * 
+         * IBM PC/XT/AT      NEC-PC98     Timer
+         * ------------------------------------
+         * Timer int.        Timer int.   0
+         * DRAM refresh      Speaker      1
+         * Speaker           RS-232C clk  2
+         *
+         * If I read documentation correctly, PC-98 wires timer output 2
+         * to the clock pin of the 8251 UART for COM1 as a way to set the
+         * baud rate. */
+
+	WriteHandler[0].Uninstall();
+	WriteHandler[1].Uninstall();
+	WriteHandler[2].Uninstall();
+	WriteHandler[3].Uninstall();
+	ReadHandler[0].Uninstall();
+	ReadHandler[1].Uninstall();
+	ReadHandler[2].Uninstall();
+	ReadHandler[3].Uninstall();
+
+	WriteHandler2[0].Uninstall();
+	WriteHandler2[1].Uninstall();
+	WriteHandler2[2].Uninstall();
+	WriteHandler2[3].Uninstall();
+	ReadHandler2[0].Uninstall();
+	ReadHandler2[1].Uninstall();
+	ReadHandler2[2].Uninstall();
+	ReadHandler2[3].Uninstall();
+
+    if (IS_PC98_ARCH) {
+        /* This code is written to eventually copy-paste out in general */
+        WriteHandler[0].Install(0x71,write_latch,IO_MB);
+        WriteHandler[1].Install(0x73,write_latch,IO_MB);
+        WriteHandler[2].Install(0x75,write_latch,IO_MB);
+        WriteHandler[3].Install(0x77,write_p43,IO_MB);
+        ReadHandler[0].Install(0x71,read_latch,IO_MB);
+        ReadHandler[1].Install(0x73,read_latch,IO_MB);
+        ReadHandler[2].Install(0x75,read_latch,IO_MB);
+
+        /* Apparently all but the first PC-9801 systems have an alias of these
+         * ports at 0x3FD9-0x3FDF odd. This alias is required for games that
+         * rely on this alias. */
+        WriteHandler2[0].Install(0x3FD9,write_latch,IO_MB);
+        WriteHandler2[1].Install(0x3FDB,write_latch,IO_MB);
+        WriteHandler2[2].Install(0x3FDD,write_latch,IO_MB);
+        WriteHandler2[3].Install(0x3FDF,write_p43,IO_MB);
+        ReadHandler2[0].Install(0x3FD9,read_latch,IO_MB);
+        ReadHandler2[1].Install(0x3FDB,read_latch,IO_MB);
+        ReadHandler2[2].Install(0x3FDD,read_latch,IO_MB);
+    }
+    else {
+        WriteHandler[0].Install(0x40,write_latch,IO_MB);
+//	    WriteHandler[1].Install(0x41,write_latch,IO_MB);
+        WriteHandler[2].Install(0x42,write_latch,IO_MB);
+        WriteHandler[3].Install(0x43,write_p43,IO_MB);
+        ReadHandler[0].Install(0x40,read_latch,IO_MB);
+        ReadHandler[1].Install(0x41,read_latch,IO_MB);
+        ReadHandler[2].Install(0x42,read_latch,IO_MB);
+    }
+
+    if (IS_PC98_ARCH) {
+        int pc98rate;
+
+        {
+            const char *s = pc98_section->Get_string("pc-98 timer always cycles");
+
+            if (!strcmp(s,"true") || !strcmp(s,"1"))
+                speaker_clock_lock_on = true; // PC-9801 behavior
+            else if (!strcmp(s,"false") || !strcmp(s,"0"))
+                speaker_clock_lock_on = false; // PC-9821 behavior
+            else // anything else is handled as "auto"
+                speaker_clock_lock_on = false; // PC-9821 behavior
+        }
+
+        /* PC-98 has two different rates: 5/10MHz base or 8MHz base. Let the user choose via dosbox-x.conf */
+        pc98rate = pc98_section->Get_int("pc-98 timer master frequency");
+        if (pc98rate > 6) pc98rate /= 2;
+        if (pc98rate == 0) pc98rate = 5; /* Pick the most likely to work with DOS games (FIXME: This is a GUESS!! Is this correct?) */
+        else if (pc98rate < 5) pc98rate = 4;
+        else pc98rate = 5;
+
+        if (pc98rate >= 5)
+            PIT_TICK_RATE = PIT_TICK_RATE_PC98_10MHZ;
+        else
+            PIT_TICK_RATE = PIT_TICK_RATE_PC98_8MHZ;
+
+        LOG_MSG("PC-98 PIT master clock rate %luHz",PIT_TICK_RATE);
+    }
+}
+
+void TIMER_OnEnterPC98_Phase2_UpdateBDA() {
+	if (!cpu.pmode) {
+		/* BIOS data area at 0x501 tells the DOS application which clock rate to use */
+		phys_writeb(0x501,
+            (phys_readb(0x501) & 0x7F) |
+			((PIT_TICK_RATE == PIT_TICK_RATE_PC98_8MHZ) ? 0x80 : 0x00)      /* bit 7: 1=8MHz  0=5MHz/10MHz */
+		);
+	}
+	else {
+		LOG_MSG("PC-98 warning: PIT timer change cannot be reflected to BIOS data area in protected/vm86 mode");
+	}
 }
 
 void TIMER_Destroy(Section*) {
@@ -842,4 +1266,20 @@ void TIMER_Init() {
 
 	AddExitFunction(AddExitFunctionFuncPair(TIMER_Destroy));
 	AddVMEventFunction(VM_EVENT_POWERON, AddVMEventFunctionFuncPair(TIMER_OnPowerOn));
+}
+
+//save state support
+void *PIT0_Event_PIC_Event = (void*)((uintptr_t)PIT0_Event);
+
+namespace
+{
+class SerializeTimer : public SerializeGlobalPOD
+{
+public:
+    SerializeTimer() : SerializeGlobalPOD("IntTimer10")
+    {
+        registerPOD(pit);
+        //registerPOD(gate2);
+    }
+} dummy;
 }

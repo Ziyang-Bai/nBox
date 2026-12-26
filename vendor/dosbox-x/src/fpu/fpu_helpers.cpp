@@ -3,7 +3,6 @@
 #include "dosbox.h"
 #if C_FPU
 
-#include <cfenv>
 #include <cstdint>
 #include <cmath>
 
@@ -149,19 +148,6 @@ bool UsesLinearRealModePointers()
     return IsRealMode() && FPU_ArchitectureType != FPU_ARCHTYPE_287;
 }
 
-#if FE_ALL_EXCEPT
-void SetStatusFromHostExceptions()
-{
-    const auto exceptions = std::fetestexcept(FE_ALL_EXCEPT);
-
-    if (exceptions & FE_INVALID)   fpu.sw.IE = 1;
-    if (exceptions & FE_DIVBYZERO) fpu.sw.ZE = 1;
-    if (exceptions & FE_OVERFLOW)  fpu.sw.OE = 1;
-    if (exceptions & FE_UNDERFLOW) fpu.sw.UE = 1;
-    if (exceptions & FE_INEXACT)   fpu.sw.PE = 1;
-}
-#endif
-
 uint16_t GetTag()
 {
     uint16_t tags = 0;
@@ -301,13 +287,15 @@ void PartialRemainder(long double& dividend, long double divisor, RemainderMode 
 bool CheckInputs(int op)
 {
     if (!StackValid(op)) return true;
-    if (!InputIsNaN(op)) return false;
-    if (InputIsSignalingNaN(op)) {
+    const auto is_nan = InputIsNaN(op);
+    const auto is_signaling_nan = InputIsSignalingNaN(op);
+
+    if (is_signaling_nan) {
         fpu.sw.IE = 1;
         if (CheckException()) return true;
         QuietInputNaN(op);
     }
-    return true;
+    return is_nan;
 }
 
 bool CheckInputs(int op1, int op2, bool propagate_nan)
@@ -317,7 +305,6 @@ bool CheckInputs(int op1, int op2, bool propagate_nan)
     if (!op1_valid || !op2_valid) return true;
     const auto op1_is_nan = InputIsNaN(op1);
     const auto op2_is_nan = InputIsNaN(op2);
-    if (!op1_is_nan && !op2_is_nan) return false;
     const auto op1_is_signaling_nan = InputIsSignalingNaN(op1);
     const auto op2_is_signaling_nan = InputIsSignalingNaN(op2);
 
@@ -332,7 +319,7 @@ bool CheckInputs(int op1, int op2, bool propagate_nan)
     if (op2_is_nan && propagate_nan) {
         SetQNaN(op1);
     }
-    return true;
+    return op1_is_nan || op2_is_nan;
 }
 
 void RaiseLoadExceptions(bool denormal, bool signaling_nan)
@@ -348,6 +335,18 @@ void RaiseLoadExceptions(bool denormal, bool signaling_nan)
 
 bool Compare(int op1, int op2, bool ordered)
 {
+#if !C_FPU_X86 && !defined(HAS_LONG_DOUBLE)
+    if (NormalOperand(op1) && NormalOperand(op2)) {
+        const auto& a = fpu.regs[op1];
+        const auto& b = fpu.regs[op2];
+        // Extended normals can narrow to signed zero; both zeros compare equal.
+        const bool equal = a.raw == b.raw || (IsZero(a) && IsZero(b));
+        const bool less = a.f.sign != b.f.sign ? a.f.sign :
+                          a.f.sign ? a.raw > b.raw : a.raw < b.raw;
+        SetComparisonFlags(false, equal, !equal && less);
+        return CheckException();
+    }
+#endif
     const auto has_nan = CheckInputs(op1, op2, false);
     if (has_nan && CheckException()) return true;
     if (!has_nan && CheckInputDenormals(op1, op2)) return true;

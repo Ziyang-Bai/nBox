@@ -12,21 +12,60 @@ endif
 
 # DOSBox-X 2026.12.01, joncampbell123/dosbox-x@9a9f97e98453ffc8fa5f270ad6a30b57c6f0a4fc
 DBX := vendor/dosbox-x
-DBX_SRC := $(wildcard $(DBX)/src/*.cpp $(DBX)/src/*/*.cpp)
-DBX_OBJ := $(patsubst $(DBX)/src/%.cpp,build/dbx/%.o,$(DBX_SRC))
-# The Ndless linker keeps ARM unwind tables. Drop unused code before generating them.
-DBX_FLAGS = -std=gnu++17 -Os -marm -flto -fno-strict-aliasing -ffunction-sections -fdata-sections \
-	-D__TINSPIRE__ -DNBOX_X -I$(DBX) -I$(DBX)/include -I$(DBX)/src -I$(DBX)/src/cpu \
-	-I$(DBX)/src/dos -I$(SDL_INCLUDE) -Isrc
-DBX_FRONT := $(addprefix build/dbx/frontend/,$(FRONTEND))
+DBX_DIRS := gui ints fpu debug monitor output misc hardware hardware/mame hardware/parport \
+	hardware/reSID hardware/serialport dos cpu shell aviwriter builtin libs/gui_tk \
+	libs/zmbv libs/passthroughio libs/decoders/internal
+DBX_MANIFESTS := $(addprefix $(DBX)/src/,$(addsuffix /Makefile.am,$(DBX_DIRS)))
+# Read the unconditional source lists from the pinned Automake manifests.
+DBX_SRC := dosbox.cpp $(shell awk '{sub(/\r$$/,"")} FNR==1 {dir=FILENAME; sub("^.*/src/","",dir); sub("Makefile.am$$","",dir)} \
+	/^lib.*_a_SOURCES =/ {sources=1} sources {for(i=1;i<=NF;i++) if ($$i~/\.(cpp|c)$$/) print dir $$i; \
+	sources=($$NF=="\\")}' $(DBX_MANIFESTS)) cpu/core_full.cpp cpu/core_simple.cpp
+DBX_SRC := $(filter-out misc/localpipe.cpp misc/iconvpp.cpp hardware/opl2board/% hardware/opl3duoboard/% \
+	hardware/RetroWaveLib/% dos/cdrom_ioctl_% dos/cdrom_aspi_% libs/decoders/internal/speexdsp/%,$(DBX_SRC)) \
+	libs/decoders/internal/speexdsp/resample.c
+DBX_OBJ := $(addprefix build/dbx/,$(addsuffix .o,$(basename $(DBX_SRC)))) \
+	$(patsubst $(DBX)/vs/libpng/%.c,build/dbx/png/%.o,$(filter-out %/pngtest.c,$(wildcard $(DBX)/vs/libpng/png*.c)))
+# Keep the CPU, generated-code helpers and hardware hot paths in ARM mode.
+DBX_THUMB := build/dbx/dosbox.o build/dbx/dos/% build/dbx/shell/% build/dbx/ints/% build/dbx/misc/% \
+	build/dbx/gui/sdl% build/dbx/gui/menu% build/dbx/libs/gui_tk/% build/dbx/png/%
+DBX_ISA = $(if $(filter $(DBX_THUMB),$@),-mthumb,-marm)
+# The bundled audio decoder uses ARM CLZ, unavailable in Thumb-1.
+build/dbx/dos/cdrom_image.o: DBX_ISA = -marm
+DBX_COMMON = -Os $(DBX_ISA) -fno-strict-aliasing -ffunction-sections -fdata-sections \
+	-D__TINSPIRE__ -DNBOX_X -DRESDIR=\".\" -I$(DBX) -I$(DBX)/include -I$(DBX)/src -I$(DBX)/src/cpu \
+	-I$(DBX)/src/dos -I$(DBX)/src/aviwriter -I$(DBX)/vs/libpng -I$(SDK)/include/freetype2 \
+	-I$(SDL_INCLUDE) -Isrc
+DBX_FLAGS = -std=gnu++17 $(DBX_COMMON)
+DBX_LIBS = -lSDL -lfreetype -lz
+# Give file offsets a distinct address range above the CX's 64 MiB of RAM.
+DBX_LDFLAGS = -Wl,--gc-sections,--section-start=.builtin=0x4000000 $(SDL_LDFLAGS)
+DBX_BUILTINS := $(filter build/dbx/builtin/%,$(DBX_OBJ)) build/dbx/ints/int_dosv.o
+build/dbx/libs/decoders/internal/%.o: DBX_COMMON += -DHAVE_LRINT=1 -DHAVE_LRINTF=1
+build/dbx/hardware/%.o: DBX_COMMON += $(addprefix -I$(DBX)/src/hardware/snd_pc98/,sound common generic sound/getsnd x11 cbus)
+DBX_FRONT := $(addprefix build/dbx/frontend/,$(FRONTEND) transfer.o) build/dbx/SDL_sysjoystick.o
 -include $(DBX_OBJ:.o=.d) $(DBX_FRONT:.o=.d)
 
 .PHONY: dbx-core
 dbx-core: build/dbx/libdosbox-x.a
 
-build/dbx/libdosbox-x.a: $(DBX_OBJ) Makefile
+build/dbx/builtin.o: src/builtin.ld $(DBX_BUILTINS)
+	arm-none-eabi-ld -r -T $< $(DBX_BUILTINS) -o $@
+
+build/dbx/libdosbox-x.a: $(filter-out $(DBX_BUILTINS),$(DBX_OBJ)) build/dbx/builtin.o Makefile
 	$(RM) $@
-	arm-none-eabi-gcc-ar rcs $@ $(DBX_OBJ)
+	arm-none-eabi-gcc-ar rcs $@ $(filter %.o,$^)
+
+build/dbx/%.o: $(DBX)/src/%.c Makefile
+	@mkdir -p $(@D)
+	nspire-gcc $(DBX_COMMON) -MMD -MP -c $< -o $@
+
+build/dbx/SDL_sysjoystick.o: $(DBX)/vs/sdl/src/joystick/dummy/SDL_sysjoystick.c Makefile
+	@mkdir -p $(@D)
+	nspire-gcc $(DBX_COMMON) -MMD -MP -c $< -o $@
+
+build/dbx/png/%.o: $(DBX)/vs/libpng/%.c Makefile
+	@mkdir -p $(@D)
+	nspire-gcc $(DBX_COMMON) -MMD -MP -c $< -o $@
 
 build/dbx/%.o: $(DBX)/src/%.cpp Makefile
 	@mkdir -p $(@D)
@@ -37,11 +76,13 @@ build/dbx/frontend/%.o: src/%.cpp Makefile
 	nspire-g++ $(DBX_FLAGS) -MMD -MP -c $< -o $@
 
 nBOX-X.elf: $(DBX_FRONT) build/dbx/libdosbox-x.a $(SDL_LIB)
-	nspire-g++ -Os -marm -flto=auto -Wl,--gc-sections $(SDL_LDFLAGS) $^ -o $@
+	nspire-g++ -Os -marm $(DBX_LDFLAGS) $^ $(DBX_LIBS) -o $@
 
 nBOX-X.tns: nBOX-X.elf
 	genzehn --input $< --output build/dbx/nBOX-X.zehn --name nBOX-X --compress --uses-lcd-blit true --240x320-support true
 	make-prg build/dbx/nBOX-X.zehn $@
+	arm-none-eabi-objcopy -O binary -j .builtin --set-section-flags .builtin=alloc,load,readonly,contents $< build/dbx/files.bin
+	cat build/dbx/files.bin >> $@
 
 DOSBOX := vendor/dosbox
 CXXFLAGS := -std=gnu++11 -O2 -marm -fno-strict-aliasing -ffunction-sections -fdata-sections \
@@ -99,12 +140,12 @@ nBOX-bench.elf: $(filter-out build/main.o,$(OBJECTS)) src/main.cpp tests/bench.c
 	nspire-g++ $(filter-out -MMD -MP,$(CXXFLAGS)) -DNBOX_BENCH -Wl,--gc-sections $^ -o $@
 
 nBOX-X-bench.elf: src/main.cpp tests/bench.cpp $(filter-out build/dbx/frontend/main.o,$(DBX_FRONT)) build/dbx/libdosbox-x.a
-	nspire-g++ $(DBX_FLAGS) -flto=auto -DNBOX_BENCH -Wl,--gc-sections $^ -o $@
+	nspire-g++ $(DBX_FLAGS) -DNBOX_BENCH $(DBX_LDFLAGS) $^ $(DBX_LIBS) -o $@
 
 .PHONY: test-dbx-paging
 test-dbx-paging:
 	@mkdir -p build
-	$(CXX) -std=gnu++17 -I$(DBX) -I$(DBX)/include tests/dbx_paging.cpp -o build/test-dbx-paging
+	$(CXX) -std=gnu++17 -DNBOX_X -I$(DBX) -I$(DBX)/include tests/dbx_paging.cpp -o build/test-dbx-paging
 	./build/test-dbx-paging
 
 .PHONY: test-dbx

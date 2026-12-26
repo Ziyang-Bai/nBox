@@ -1,9 +1,38 @@
-/* Modified for nBOX-X on 2026-12-18. */
 
-#include <cassert>
+#include <assert.h>
 #include "dosbox.h"
 #include "logging.h"
+#include "mem.h"
+#include "cpu.h"
+#include "bios.h"
+#include "regs.h"
+#include "cpu.h"
+#include "callback.h"
+#include "inout.h"
+#include "pic.h"
+#include "hardware.h"
+#include "pci_bus.h"
+#include "joystick.h"
+#include "mouse.h"
+#include "callback.h"
+#include "setup.h"
+#include "serialport.h"
+#include "mapper.h"
+#include "vga.h"
 #include "regionalloctracking.h"
+#include "parport.h"
+#include <time.h>
+#if !defined(ANDROID) && !defined(__ANDROID__) && !defined(__OpenBSD__)
+/* Newer NDKs doesn't have this header.
+   It doesn't matter anyway */
+#include <sys/timeb.h>
+#endif
+
+/* Really, Microsoft, Really?? You're the only compiler I know that doesn't understand ssize_t! */
+#if defined(_MSC_VER)
+#include <basetsd.h>
+typedef SSIZE_T ssize_t;
+#endif
 
 RegionAllocTracking::Block::Block() : start(0), end(0), free(true), fixed(false) {
 }

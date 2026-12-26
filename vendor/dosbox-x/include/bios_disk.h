@@ -1,5 +1,3 @@
-/* Modified for nBOX-X on 2026-12-19. */
-
 /*
  *  Copyright (C) 2002-2021  The DOSBox Team
  *
@@ -18,11 +16,42 @@
  *  51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
  */
 
+/* Modified for nBOX-X on 2026-12-23. */
 #ifndef DOSBOX_BIOS_DISK_H
 #define DOSBOX_BIOS_DISK_H
 
 #include "dos_inc.h"
 #include "logging.h"
+#include "../src/dos/cdrom.h"
+
+#ifdef __TINSPIRE__
+void ResolveImageName(std::string &path, bool create = false);
+#endif
+
+inline const char *ImageExtension(const char *name) {
+    const char *ext = strrchr(name, '.');
+#ifdef __TINSPIRE__
+    // The document suffix is part of the host filename, not the image format.
+    if (ext && !strcasecmp(ext, ".tns")) {
+        static char format[8];
+        const char *p = ext;
+        while (p > name && p[-1] != '.' && p[-1] != '/') --p;
+        if (p > name && p[-1] == '.' && size_t(ext-p)+1 < sizeof(format)) {
+            --p;
+            memcpy(format, p, ext-p);
+            format[ext-p] = 0;
+            return format;
+        }
+    }
+#endif
+    return ext;
+}
+
+inline bool IsCDImageExtension(const char *ext) {
+    return !strcasecmp(ext, ".iso") || !strcasecmp(ext, ".cue") || !strcasecmp(ext, ".bin") ||
+           !strcasecmp(ext, ".chd") || !strcasecmp(ext, ".mdf") || !strcasecmp(ext, ".gog") ||
+           !strcasecmp(ext, ".ins") || !strcasecmp(ext, ".ccd") || !strcasecmp(ext, ".inst");
+}
 
 /* The Section handling Bios Disk Access */
 #define BIOS_MAX_DISK 10
@@ -121,22 +150,23 @@ class imageDisk {
 		virtual uint8_t GetBiosType(void);
 		virtual uint32_t getSectSize(void);
         virtual uint64_t getLBA(void) { LBA = image_length / sector_size; return LBA; }
-		static imageDisk *Open(const char *path, bool readOnly, bool hardDisk = false);
+		imageDisk(class DOS_Drive *useDrive, unsigned int letter, uint32_t freeMB, int timeout);
 		imageDisk(FILE *imgFile, const char *imgName, uint64_t imgSize, bool isHardDisk);
 		imageDisk(FILE* diskimg, const char* diskName, uint32_t cylinders, uint32_t heads, uint32_t sectors, uint32_t sector_size, bool hardDrive);
 		virtual ~imageDisk();
 		void Set_GeometryForHardDisk();
+		struct fatFromDOSDrive* ffdd = NULL;
 		unsigned int drvnum = DOS_DRIVES;
 
 		IMAGE_TYPE class_id = ID_BASE;
 		std::string diskname;
 		bool active = false;
-		bool readOnly = false;
 		uint32_t sector_size = 512;
 		uint32_t heads = 0;
 		uint32_t cylinders = 0;
 		uint32_t sectors = 0;
 		bool hardDrive = false;
+		bool writeProtected = false;
 		uint64_t diskSizeK = 0;
 		FILE* diskimg = NULL;
 		bool diskChangeFlag = false;
@@ -420,13 +450,6 @@ void updateFloppyDPT(void);
 
 extern bool imageDiskChange[MAX_DISK_IMAGES];
 extern imageDisk *imageDiskList[MAX_DISK_IMAGES];
-void SetBIOSDisk(unsigned slot, imageDisk *disk);
-void FreeBIOSDiskList();
-
-struct BootSector {
-    uint8_t drive;
-    uint8_t data[512];
-};
 extern imageDisk *diskSwap[MAX_SWAPPABLE_DISKS];
 extern int32_t swapPosition;
 extern uint16_t imgDTASeg; /* Real memory location of temporary DTA pointer for fat image disk access */
@@ -445,5 +468,9 @@ std::string PartitionIdentifyType(imageDisk *loadedDisk);
 void LogPrintPartitionTable(const std::vector<_PC98RawPartition> &parts);
 void LogPrintPartitionTable(const std::vector<partTable::partentry_t> &parts);
 
+extern unsigned char INT13_ElTorito_NoEmuDriveNumber;
+extern signed char INT13_ElTorito_IDEInterface;
+extern CDROM_Interface * INT13_ElTorito_cdrom;
+extern char INT13_ElTorito_NoEmuCDROMDrive;
 
 #endif

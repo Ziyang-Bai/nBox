@@ -1,5 +1,4 @@
-/* Modified for nBOX-X on 2026-12-19. */
-
+/* Modified for nBOX-X on 2026-12-23. */
 /*
  *  Copyright (C) 2002-2021  The DOSBox Team
  *
@@ -131,23 +130,47 @@ static struct DynDecodeDynRec {
 
 
 static bool MakeCodePage(Bitu lin_addr,CodePageHandlerDynRec * &cph) {
-	PageHandler *handler = get_tlb_readhandler(lin_addr);
-	if (!(handler->flags & PFLAG_HASCODE)) {
-		uint8_t value;
-		if (mem_readb_checked(lin_addr, &value)) return true;
-		handler = get_tlb_readhandler(lin_addr);
-	}
+	uint8_t rdval;
+	//Ensure page contains memory:
+	if (GCC_UNLIKELY(mem_readb_checked((PhysPt)lin_addr,&rdval))) return true;
+
+	PageHandler * handler=get_tlb_readhandler((PhysPt)lin_addr);
 	if (handler->flags & PFLAG_HASCODE) {
 		// this is a codepage handler, and the one that we're looking for
 		cph=(CodePageHandlerDynRec *)handler;
 		return false;
 	}
-	// Only RAM has writable backing for self-modifying code and page tracking.
+#ifdef NBOX_X
+	// The write map requires writable backing, not a ROM or device callback.
 	if ((handler->flags & (PFLAG_NOCODE | PFLAG_READABLE | PFLAG_WRITEABLE)) != (PFLAG_READABLE | PFLAG_WRITEABLE)) {
 		cph = nullptr;
 		return false;
 	}
-	const PageNum phys_page = PAGING_GetPhysicalPageNumber(lin_addr) & MEM_PageMaskActive();
+	const PageNum phys_page = MEM_ResolvePage(PAGING_GetPhysicalPageNumber(lin_addr));
+#else
+	if (handler->flags & PFLAG_NOCODE) {
+		if (false) { // PAGING_ForcePageInit(lin_addr)) {
+			handler=get_tlb_readhandler((PhysPt)lin_addr);
+			if (handler->flags & PFLAG_HASCODE) {
+				cph=(CodePageHandlerDynRec *)handler;
+				return false;
+			}
+		}
+		if (handler->flags & PFLAG_NOCODE) {
+			LOG_MSG("DYNREC:Can't run code in this page");
+			cph=nullptr;
+			return false;
+		}
+	} 
+	const PageNum lin_page = PageNum(lin_addr >> 12u);
+	PageNum phys_page = lin_page;
+	// find the physical page that the linear page is mapped to
+	if (!PAGING_MakePhysPage(phys_page)) {
+		LOG_MSG("DYNREC:Can't find physpage");
+		cph=nullptr;
+		return false;
+	}
+#endif
 	// find a free CodePage
 	if (!cache.free_pages) {
 		if (cache.used_pages!=decode.page.code) cache.used_pages->ClearRelease();
@@ -178,7 +201,11 @@ static bool MakeCodePage(Bitu lin_addr,CodePageHandlerDynRec * &cph) {
 	// initialize the code page handler and add the handler to the memory page
 	cpagehandler->SetupAt(phys_page,handler);
 	MEM_SetPageHandler(phys_page,1,cpagehandler);
-	PAGING_ClearTLB();
+#ifdef NBOX_X
+	PAGING_ClearTLB(); // All aliases must trap writes to this code page.
+#else
+	PAGING_UnlinkPages(lin_page,1);
+#endif
 	cph=cpagehandler;
 	return false;
 }
@@ -599,6 +626,14 @@ template <typename T> static DRC_PTR_SIZE_IM INLINE gen_call_function_mm(const T
 enum save_info_type_dynrec {db_exception, cycle_check, string_break, trap, normal};
 
 
+static INLINE bool dyn_retry_page_fault() {
+#ifdef NBOX_X
+	return paging.enabled;
+#else
+	return false;
+#endif
+}
+
 // function that is called on exceptions
 static BlockReturnDynRec DynRunException(uint32_t eip_add,uint32_t cycle_sub) {
 	reg_eip+=eip_add;
@@ -641,10 +676,14 @@ static void dyn_fill_blocks(void) {
 		gen_fill_branch_long(save_info_dynrec[sct].branch_pos);
 		switch (save_info_dynrec[sct].type) {
 			case db_exception:
-				if (paging.enabled) {
+				if (dyn_retry_page_fault()) {
 					gen_add_direct_word(&reg_eip,save_info_dynrec[sct].eip_change,cpu.code.big);
-					gen_sub_direct_word(&CPU_Cycles,save_info_dynrec[sct].cycles-1,true);
+					gen_sub_direct_word(&CPU_Cycles,save_info_dynrec[sct].cycles,true);
+#ifdef NBOX_X
+					dyn_return(BR_Memory);
+#else
 					dyn_return(BR_Opcode);
+#endif
 					break;
 				}
 				// code for exception handling, load cycles and call DynRunException
@@ -724,7 +763,7 @@ bool DRC_CALL_CONV mem_readb_checked_drc(PhysPt address) {
 		*((uint8_t*)(&core_dynrec.readdata))=host_readb(tlb_addr+address);
 		return false;
 	} else {
-		return paging.enabled || get_tlb_readhandler(address)->readb_checked(address, (uint8_t*)(&core_dynrec.readdata));
+		return dyn_retry_page_fault() || get_tlb_readhandler(address)->readb_checked(address, (uint8_t*)(&core_dynrec.readdata));
 	}
 }
 
@@ -734,7 +773,7 @@ bool DRC_CALL_CONV mem_writeb_checked_drc(PhysPt address,uint8_t val) {
 	if (tlb_addr) {
 		host_writeb(tlb_addr+address,val);
 		return false;
-	} else return paging.enabled || get_tlb_writehandler(address)->writeb_checked(address,val);
+	} else return dyn_retry_page_fault() || get_tlb_writehandler(address)->writeb_checked(address,val);
 }
 
 bool DRC_CALL_CONV mem_readw_checked_drc(PhysPt address) DRC_FC;
@@ -744,8 +783,8 @@ bool DRC_CALL_CONV mem_readw_checked_drc(PhysPt address) {
 		if (tlb_addr) {
 			*((uint16_t*)(&core_dynrec.readdata))=host_readw(tlb_addr+address);
 			return false;
-		} else return paging.enabled || get_tlb_readhandler(address)->readw_checked(address, (uint16_t*)(&core_dynrec.readdata));
-	} else return paging.enabled || mem_unalignedreadw_checked(address, ((uint16_t*)(&core_dynrec.readdata)));
+		} else return dyn_retry_page_fault() || get_tlb_readhandler(address)->readw_checked(address, (uint16_t*)(&core_dynrec.readdata));
+	} else return dyn_retry_page_fault() || mem_unalignedreadw_checked(address, ((uint16_t*)(&core_dynrec.readdata)));
 }
 
 bool DRC_CALL_CONV mem_readd_checked_drc(PhysPt address) DRC_FC;
@@ -755,8 +794,8 @@ bool DRC_CALL_CONV mem_readd_checked_drc(PhysPt address) {
 		if (tlb_addr) {
 			*((uint32_t*)(&core_dynrec.readdata))=host_readd(tlb_addr+address);
 			return false;
-		} else return paging.enabled || get_tlb_readhandler(address)->readd_checked(address, (uint32_t*)(&core_dynrec.readdata));
-	} else return paging.enabled || mem_unalignedreadd_checked(address, ((uint32_t*)(&core_dynrec.readdata)));
+		} else return dyn_retry_page_fault() || get_tlb_readhandler(address)->readd_checked(address, (uint32_t*)(&core_dynrec.readdata));
+	} else return dyn_retry_page_fault() || mem_unalignedreadd_checked(address, ((uint32_t*)(&core_dynrec.readdata)));
 }
 
 bool DRC_CALL_CONV mem_writew_checked_drc(PhysPt address,uint16_t val) DRC_FC;
@@ -766,8 +805,8 @@ bool DRC_CALL_CONV mem_writew_checked_drc(PhysPt address,uint16_t val) {
 		if (tlb_addr) {
 			host_writew(tlb_addr+address,val);
 			return false;
-		} else return paging.enabled || get_tlb_writehandler(address)->writew_checked(address,val);
-	} else return paging.enabled || mem_unalignedwritew_checked(address,val);
+		} else return dyn_retry_page_fault() || get_tlb_writehandler(address)->writew_checked(address,val);
+	} else return dyn_retry_page_fault() || mem_unalignedwritew_checked(address,val);
 }
 
 bool DRC_CALL_CONV mem_writed_checked_drc(PhysPt address,uint32_t val) DRC_FC;
@@ -777,8 +816,8 @@ bool DRC_CALL_CONV mem_writed_checked_drc(PhysPt address,uint32_t val) {
 		if (tlb_addr) {
 			host_writed(tlb_addr+address,val);
 			return false;
-		} else return paging.enabled || get_tlb_writehandler(address)->writed_checked(address,val);
-	} else return paging.enabled || mem_unalignedwrited_checked(address,val);
+		} else return dyn_retry_page_fault() || get_tlb_writehandler(address)->writed_checked(address,val);
+	} else return dyn_retry_page_fault() || mem_unalignedwrited_checked(address,val);
 }
 
 

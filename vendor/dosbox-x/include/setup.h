@@ -1,5 +1,3 @@
-/* Modified for nBOX-X on 2026-12-18. */
-
 /*
  *  Copyright (C) 2002-2021  The DOSBox Team
  *
@@ -224,7 +222,16 @@ public:
 	bool CheckValue(Value const& in, bool warn) override;
 	virtual ~Prop_string(){ }
 };
-
+class Prop_path:public Prop_string{
+public:
+	std::string realpath;
+	Prop_path(std::string const& _propname, Changeable::Value when, char const * const _value)
+		:Prop_string(_propname,when,_value), realpath(_value) {
+		default_value = value = _value;
+	}
+	bool SetValue(std::string const& input) override;
+	virtual ~Prop_path(){ }
+};
 
 class Prop_hex:public Property {
 public:
@@ -351,6 +358,7 @@ public:
 	Section_prop(std::string const&  _sectionname):Section(_sectionname){}
 	Prop_int* Add_int(std::string const& _propname, Property::Changeable::Value when, int _value=0);
 	Prop_string* Add_string(std::string const& _propname, Property::Changeable::Value when, char const * const _value=NULL);
+	Prop_path* Add_path(std::string const& _propname, Property::Changeable::Value when, char const * const _value=NULL);
 	Prop_bool*  Add_bool(std::string const& _propname, Property::Changeable::Value when, bool _value=false);
 	Prop_hex* Add_hex(std::string const& _propname, Property::Changeable::Value when, Hex _value=0);
 	Prop_double* Add_double(std::string const& _propname, Property::Changeable::Value when, double _value=0.0);   
@@ -364,6 +372,7 @@ public:
 	bool Get_bool(std::string const& _propname) const;
 	Hex Get_hex(std::string const& _propname) const;
 	double Get_double(std::string const& _propname) const;
+	Prop_path* Get_path(std::string const& _propname) const;
 	Prop_multival* Get_multival(std::string const& _propname) const;
 	Prop_multival_remain* Get_multivalremain(std::string const& _propname) const;
 	bool HandleInputline(std::string const& gegevens) override;

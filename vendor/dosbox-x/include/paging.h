@@ -1,5 +1,4 @@
-/* Modified for nBOX-X on 2026-12-18. */
-
+/* Modified for nBOX-X on 2026-12-23. */
 /*
  *  Copyright (C) 2002-2021  The DOSBox Team
  *
@@ -23,14 +22,41 @@
 #define DOSBOX_PAGING_H
 
 #include <exception>
-#include <memory>
 
 #include "mem.h"
 #include "bitop.h"
 
-static constexpr Bitu MEMMASK_FULL = 0x000FFFFFU; /* 32-bit physical addresses */
+class PageHandler;
+class MEM_CalloutObject;
+
+class PageDirectory;
+
+typedef PageHandler* (MEM_CalloutHandler)(MEM_CalloutObject &co,Bitu phys_page);
+
+void MEM_RegisterHandler(Bitu phys_page,PageHandler *handler,Bitu page_range=1);
+
+void MEM_FreeHandler(Bitu phys_page,Bitu page_range=1);
+
+void MEM_InvalidateCachedHandler(Bitu phys_page,Bitu range=1);
+
+static const Bitu MEMMASK_ISA_20BIT = 0x000000FFU; /* ISA 20-bit decode (20 - 12 = 8) */
+static const Bitu MEMMASK_ISA_24BIT = 0x00000FFFU; /* ISA 24-bit decode (24 - 12 = 12) */
+static const Bitu MEMMASK_FULL      = 0x000FFFFFU; /* full 32-bit decode (32 - 12 = 20) */
 
 extern uint8_t enable_pse_extmask;
+
+/* WARNING: Will only produce a correct result if 'x' is a nonzero power of two.
+ * For use with MEMMASK_Combine. 'x' is in units of PAGES not BYTES.
+ */
+static inline Bitu MEMMASK_Range(const Bitu x) {
+    return ~(x - 1);
+}
+
+/* combine range mask with MEMMASK value.
+ */
+static inline Bitu MEMMASK_Combine(const Bitu a,const Bitu b) {
+    return a & b;
+}
 
 #define MEM_PAGE_SIZE		(4096)
 #define XMS_START		(0x110)
@@ -47,8 +73,13 @@ extern uint8_t enable_pse_extmask;
 
 #define LINK_START		((1024+64)/4)				//Start right after the HMA
 
-// Limit link bookkeeping to 16 KiB. The TLB flushes when the link table fills.
+#ifdef NBOX_X
+// The link lists are flushed on overflow; they don't limit guest RAM.
 #define PAGING_LINKS		1024
+#else
+//Allow 128 mb of memory to be linked
+#define PAGING_LINKS		(128*1024/4)
+#endif
 
 /* NTS: Despite that all devices respond to these page handlers, all addresses are still linear addresses.
  *      Devices that need physical memory addresses will need to call PAGING_GetPhysicalAddress() to translate
@@ -89,6 +120,76 @@ private:
 
 };
 
+/* NTS: To explain the Install() method, the caller not only provides the IOMASK_.. value, but ANDs
+ *      the least significant bits to define the range of I/O ports to respond to. An ISA Sound Blaster
+ *      for example would set portmask = (IOMASK_ISA_10BIT & (~0xF)) in order to respond to 220h-22Fh,
+ *      240h-24Fh, etc. At I/O callout time, the callout object is tested
+ *      if (cpu_ioport & io_mask) == (m_port & io_mask)
+ *
+ *      This does not prevent emulation of devices that start on non-aligned ports or strange port ranges,
+ *      because the callout handler is free to decline the I/O request, leading the callout process to
+ *      move on to the next device or mark the I/O port as empty. */
+class MEM_CalloutObject {
+public:
+	MEM_CalloutObject() {};
+	void InvalidateCachedHandlers(void);
+	void Install(Bitu page,Bitu pagemask/*MEMMASK_ISA_24BIT, etc.*/,MEM_CalloutHandler *handler);
+	void Uninstall();
+public:
+	bool installed = false;
+	Bitu mem_mask = 0xFFFFFFFF;
+	Bitu range_mask = 0;
+	Bitu alias_mask = 0xFFFFFFFF;
+	unsigned int getcounter = 0;
+	MEM_CalloutHandler *m_handler = NULL;
+	Bitu m_base = 0;
+	bool alloc = false;
+public:
+	inline bool MatchPage(const Bitu p) {
+		/* (p & io_mask) == (m_port & io_mask) but this also works.
+		 * apparently modern x86 processors are faster at addition/subtraction than bitmasking.
+		 * for this to work, m_port must be a multiple of the I/O range. For example, if the I/O
+		 * range is 16 ports, then m_port must be a multiple of 16. */
+		return ((p - m_base) & mem_mask) == 0;
+	}
+	inline bool isInstalled(void) {
+		return installed;
+	}
+};
+
+enum MEM_Type_t {
+	MEM_TYPE_NONE=0,
+	MEM_TYPE_MIN=1,
+	MEM_TYPE_ISA=1,
+	MEM_TYPE_PCI,
+	MEM_TYPE_MB,
+
+	MEM_TYPE_MAX
+};
+
+void MEM_InitCallouts(void);
+
+typedef uint32_t MEM_Callout_t;
+
+static inline uint32_t MEM_Callout_t_comb(const enum MEM_Type_t t,const uint32_t idx) {
+    return ((uint32_t)t << (uint32_t)28) + idx;
+}
+
+static inline enum MEM_Type_t MEM_Callout_t_type(const MEM_Callout_t t) {
+    return (enum MEM_Type_t)(t >> 28);
+}
+
+static inline uint32_t MEM_Callout_t_index(const MEM_Callout_t t) {
+    return t & (((uint32_t)1 << (uint32_t)28) - (uint32_t)1);
+}
+
+static const MEM_Callout_t MEM_Callout_t_none = (MEM_Callout_t)0;
+
+MEM_Callout_t MEM_AllocateCallout(MEM_Type_t t);
+void MEM_FreeCallout(MEM_Callout_t c);
+MEM_CalloutObject *MEM_GetCallout(MEM_Callout_t c);
+void MEM_PutCallout(MEM_CalloutObject *obj);
+
 /* Some other functions */
 void PAGING_Enable(bool enabled);
 bool PAGING_Enabled(void);
@@ -106,6 +207,7 @@ void PAGING_UnlinkPages(PageNum lin_page,PageNum pages);
 void PAGING_MapPage(PageNum lin_page,PageNum phys_page);
 bool PAGING_MakePhysPage(PageNum &page);
 
+void MEM_SetLFB(Bitu page, Bitu pages, PageHandler *handler, PageHandler *mmiohandler);
 void MEM_SetPageHandler(Bitu phys_page, Bitu pages, PageHandler * handler);
 
 
@@ -255,37 +357,80 @@ union X86PageEntry {
 
 static_assert( sizeof(X86PageEntry) == 4, "oops" );
 
-// Each bank covers 1 MiB of guest linear space. Windows maps both low and
-// high addresses even when the guest has only a few MiB of physical RAM.
+#ifdef NBOX_X
+// Each bank covers 1 MiB of the 32-bit address space. A device can appear
+// anywhere in that space even on a machine with very little physical RAM.
+template<class T> class SparsePageTable {
+	static constexpr unsigned pages = 256;
+	struct Bank { T entries[pages]; };
+	std::unique_ptr<Bank> banks[TLB_SIZE / pages];
+	unsigned used = 0;
+	T initial = {};
+
+public:
+	void reset(T value) {
+		used = 0;
+		initial = value;
+		for (auto &bank : banks)
+			bank.reset();
+	}
+
+	void invalidate(Bitu page, Bitu count) {
+		while (count) {
+			auto &bank = banks[page / pages];
+			const Bitu n = std::min<Bitu>(count, pages - page % pages);
+			if (bank) {
+				if (n == pages) {
+					bank.reset();
+					--used;
+				} else {
+					std::fill_n(bank->entries + page % pages, n, initial);
+				}
+			}
+			page += n;
+			count -= n;
+		}
+	}
+
+	bool allocated(Bitu page) const { return banks[page / pages] != nullptr; }
+	unsigned banks_used() const { return used; }
+
+	const T &lookup(Bitu page) const {
+		const auto &bank = banks[page / pages];
+		return bank ? bank->entries[page % pages] : initial;
+	}
+
+	T &operator[](Bitu page) {
+		auto &bank = banks[page / pages];
+		if (GCC_UNLIKELY(!bank)) {
+			bank.reset(new Bank);
+			++used;
+			for (auto &entry : bank->entries)
+				entry = initial;
+		}
+		return bank->entries[page % pages];
+	}
+};
+
 struct TlbEntry {
 	HostPt read, write;
 	PageHandler *readhandler, *writehandler;
 	tlbentry_t phys_page;
 };
 
-class TranslationCache {
-	static constexpr unsigned pages = 256;
-	struct Bank { TlbEntry entries[pages]; };
-	std::unique_ptr<Bank> banks[TLB_SIZE / pages];
-	PageHandler *initial = nullptr;
-
+class TranslationCache : public SparsePageTable<TlbEntry> {
 public:
 	void reset(PageHandler *handler) {
-		initial = handler;
-		for (auto &bank : banks)
-			bank.reset();
-	}
-
-	TlbEntry &operator[](Bitu page) {
-		auto &bank = banks[page / pages];
-		if (GCC_UNLIKELY(!bank)) {
-			bank.reset(new Bank);
-			for (auto &entry : bank->entries)
-				entry = {nullptr, nullptr, initial, initial, 0};
-		}
-		return bank->entries[page % pages];
+		SparsePageTable::reset({nullptr, nullptr, handler, handler, 0});
 	}
 };
+
+#define TLB_FIELD(page,field) paging.tlb[page].field
+#define TLB_LOOKUP(page,field) paging.tlb.lookup(page).field
+#else
+#define TLB_FIELD(page,field) paging.tlb.field[page]
+#define TLB_LOOKUP(page,field) TLB_FIELD(page,field)
+#endif
 
 struct PagingBlock {
 	uint32_t		cr3;
@@ -294,7 +439,17 @@ struct PagingBlock {
 		PageNum page;
 		PhysPt addr;
 	} base;
+#ifdef NBOX_X
 	TranslationCache tlb;
+#else
+	struct {
+		HostPt read[TLB_SIZE];
+		HostPt write[TLB_SIZE];
+		PageHandler *readhandler[TLB_SIZE];
+		PageHandler *writehandler[TLB_SIZE];
+		tlbentry_t phys_page[TLB_SIZE];
+	} tlb;
+#endif
 	struct {
 		uint32_t used;
 		uint32_t entries[PAGING_LINKS]; /* does not require more than 32 bits */
@@ -335,36 +490,38 @@ bool mem_unalignedwritew_checked(const LinearPt address,uint16_t const val);
 bool mem_unalignedwrited_checked(const LinearPt address,uint32_t const val);
 
 static INLINE HostPt get_tlb_read(const LinearPt address) {
-	return paging.tlb[address>>12].read;
+	return TLB_LOOKUP(address>>12,read);
 }
 static INLINE HostPt get_tlb_write(const LinearPt address) {
-	return paging.tlb[address>>12].write;
+	return TLB_LOOKUP(address>>12,write);
 }
 static INLINE PageHandler* get_tlb_readhandler(const LinearPt address) {
-	return paging.tlb[address>>12].readhandler;
+	return TLB_LOOKUP(address>>12,readhandler);
 }
 static INLINE PageHandler* get_tlb_writehandler(const LinearPt address) {
-	return paging.tlb[address>>12].writehandler;
+	return TLB_LOOKUP(address>>12,writehandler);
 }
 
 /* Use these helper functions to access linear addresses in readX/writeX functions */
 /* NTS: 12-bit shift 32-bit constant, upper bits get shifted out, therefore no need to bitmask */
 static INLINE PhysPt PAGING_GetPhysicalPage(const LinearPt linePage) {
-	return (paging.tlb[linePage>>12].phys_page<<12);
+	return (TLB_LOOKUP(linePage>>12,phys_page)<<12);
 }
 
 static INLINE PhysPt PAGING_GetPhysicalPageNumber(const LinearPt linePage) {
-	return paging.tlb[linePage>>12].phys_page&PHYSPAGE_ADDR;
+	return TLB_LOOKUP(linePage>>12,phys_page)&PHYSPAGE_ADDR;
 }
 
 /* NTS: 12-bit shift 32-bit constant, upper bits get shifted out, therefore no need to bitmask */
 static INLINE PhysPt PAGING_GetPhysicalAddress(const LinearPt linAddr) {
-	return (paging.tlb[linAddr>>12].phys_page<<12)|(linAddr&0xfff);
+	return (TLB_LOOKUP(linAddr>>12,phys_page)<<12)|(linAddr&0xfff);
 }
 
 static INLINE PhysPt64 PAGING_GetPhysicalAddress64(const LinearPt linAddr) {
-	return ((PhysPt64)(paging.tlb[linAddr>>12].phys_page&PHYSPAGE_ADDR)<<(PhysPt64)12)|(linAddr&0xfff);
+	return ((PhysPt64)(TLB_LOOKUP(linAddr>>12,phys_page)&PHYSPAGE_ADDR)<<(PhysPt64)12)|(linAddr&0xfff);
 }
+
+#undef TLB_LOOKUP
 
 /* Special inlined memory reading/writing */
 

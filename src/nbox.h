@@ -7,6 +7,11 @@
 
 #ifdef NBOX_X
 #define NBOX_NAME "nBOX-X"
+const char *RestoreDriveC();
+void SelectMachine();
+bool NBOX_State(bool load);
+void KeymapMenu(std::map<std::string, std::string> &values);
+int SetupCharacter();
 #else
 #define NBOX_NAME "nBOX"
 #endif
@@ -29,17 +34,18 @@ enum PanelAction { P_UP = 1, P_DOWN, P_LEFT, P_RIGHT, P_PLUS, P_MINUS, P_OK, P_B
 void SetupTabs(const char *const *tabs, int count, int active);
 void SetupItem(int row, const char *name, const char *value, bool selected);
 void PanelPage();
-void PanelFooter(const char *first, const char *second);
+void PanelFooter(const char *hint = "");
 void PanelDialog(const char *title, const char *footer);
 void PanelLine(int row, const char *text, bool selected = false);
 void PanelKeycap(int row, int column, const char *text, bool selected);
 void PanelDivider(int row, const char *title = nullptr);
-int PanelKey();
+int PanelKey(bool typing = false);
 void PanelMessage(const char *message);
 void DrivesMenu();
 void KeysMenu(bool special);
 void KeysTick(uint32_t now);
 bool SaveSettings(const std::map<std::string, std::string> &values, std::string &error);
+bool ReadAutoexec(std::string &text, std::string &error);
 
 void CaptureSetupDefaults();
 void SettingsMenu();

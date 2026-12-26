@@ -3,6 +3,11 @@
 #include "cpu.h"
 #include "render.h"
 #include "timer.h"
+#ifdef NBOX_X
+#include "dos_inc.h"
+#include "support.h"
+#include <vector>
+#endif
 #include <os.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -32,12 +37,18 @@ static int action()
     return 0;
 }
 
-int PanelKey()
+int PanelKey(bool typing)
 {
     static int previous;
     static uint32_t last, delay;
     for (;;) {
         int key = action();
+#ifdef NBOX_X
+        if (typing && (!key || key == P_PLUS || key == P_MINUS))
+            key = SetupCharacter();
+#else
+        (void)typing;
+#endif
         const uint32_t now = GetTicks();
         if (!key) previous = 0;
         else if (key != previous || (key <= P_MINUS && now - last >= delay)) {
@@ -67,7 +78,7 @@ void PanelMessage(const char *text)
         text += n;
         if (*text == ' ' || *text == '\n') ++text;
     }
-    PanelFooter("", "Enter / Esc: Back");
+    PanelFooter();
     int key;
     do key = PanelKey(); while (key != P_BACK && key != P_OK);
 }
@@ -102,24 +113,61 @@ using Settings = std::map<string, string>;
 static Settings defaults, saved;
 static std::map<string, Property *> properties;
 
-#ifndef NBOX_X
+#ifdef NBOX_X
+size_t GetGameState_Run();
+void NextSaveSlot_Run();
+void PreviousSaveSlot_Run();
+void SaveGameState_Run();
+void LoadGameState_Run();
+void NBOX_JitStats(char *text, size_t size);
+void NBOX_CpuStats(unsigned &cpuMs, unsigned &idleMs);
+unsigned NBOX_VideoMs();
+#endif
+
+struct Option {
+    const char *key;
+    const char *label;
+    constexpr Option(const char *key = nullptr, const char *label = nullptr) : key(key), label(label) {}
+};
+
 struct Group {
     const char *name;
-    const char *keys[9];
+    Option options[9];
 };
 
 static const Group groups[] = {
+#ifdef NBOX_X
+    {"CPU", {"cpu.cputype", "cpu.fpu", {"cpu.use dynamic core with paging on", "Paged JIT"},
+             "cpu.segment limits", "cpu.lds wraparound", "cpu.double fault",
+             {"cpu.reset on triple fault", "Triple reset"}, {"cpu.enable cmpxchg8b", "CMPXCHG8B"}}},
+    {"Audio", {"midi.mpu401", "sblaster.oplmode", "speaker.pcspeaker", "speaker.tandy", "speaker.disney"}},
+    {"Input & Ports", {"joystick.joysticktype", "serial.serial1", "serial.serial2", "serial.serial3", "serial.serial4"}},
+    {"DOS", {"dos.lfn", {"dos.fat32setversion", "FAT32 DOS ver"}, "dos.shellhigh",
+             {"dos.int33", "DOS mouse"}, {"dos.ver", "DOS version"}, {"config.country", "Country,CP"}}},
+    {"System", {"dosbox.fastbioslogo", {"dosbox.compresssaveparts", "Compress saves"}, "dosbox.enable port 92",
+                {"dosbox.allow port 92 reset", "Port 92 reset"}, "video.pci vga", {"video.enable 8-bit dac", "8-bit DAC"}}},
+#else
     {"CPU & Video", {"cpu.cputype", "cpu.cycleup", "cpu.cycledown", "render.aspect", "render.scaler"}},
     {"Mixer & MIDI", {"mixer.nosound", "mixer.rate", "mixer.blocksize", "mixer.prebuffer", "midi.mpu401"}},
+#endif
     {"Sound Blaster", {"sblaster.sbtype", "sblaster.sbbase", "sblaster.irq", "sblaster.dma",
                        "sblaster.hdma", "sblaster.sbmixer"}},
+#ifdef NBOX_X
+    {"Video", {"dosbox.machine", "render.aspect", {"video.vmemsize", "VRAM (MiB)"},
+               {"video.vmemsizekb", "Extra KiB"}, {"video.scanline render on demand", "On demand"},
+               {"video.skip render if nothing changed", "Skip unchanged"}}},
+    {"BIOS", {"cpu.isapnpbios", "cpu.apmbios", "cpu.apmbios version", "cpu.apmbios pnp",
+              {"cpu.apmbios allow realmode", "APM real mode"},
+              {"cpu.apmbios allow 16-bit protected mode", "APM 16-bit"},
+              {"cpu.apmbios allow 32-bit protected mode", "APM 32-bit"}}},
+#else
     {"OPL & Speaker", {"sblaster.oplmode", "sblaster.oplemu", "sblaster.oplrate", "speaker.pcspeaker",
                        "speaker.pcrate", "speaker.tandy", "speaker.tandyrate", "speaker.disney"}},
     {"Input & Ports", {"joystick.joysticktype", "joystick.timed", "joystick.swap34", "joystick.buttonwrap",
                        "serial.serial1", "serial.serial2", "serial.serial3", "serial.serial4"}}
+#endif
 };
 
-#endif
 void CaptureSetupDefaults()
 {
     // Capture only editable settings, after nBOX overrides and before the user's file.
@@ -136,6 +184,13 @@ void CaptureSetupDefaults()
         E_Exit("Unknown setup option: %s", key.c_str());
     };
 #ifdef NBOX_X
+    auto *keymap = static_cast<Section_prop *>(control->GetSection("keymap"));
+    for (int i = 0; Property *prop = keymap->Get_prop(i); ++i) {
+        string key = "keymap." + prop->propname;
+        lowcase(key);
+        properties[key] = prop;
+        defaults[key] = prop->GetValue().ToString();
+    }
     for (const char *key : {"cpu.cycles", "cpu.autocycles", "cpu.core", "dosbox.memsize", "dos.xms", "dos.ems", "dos.umb",
                             "render.frameskip", "sdl.osd", "sdl.follow", "sdl.margin", "sdl.sensitivity"})
 #else
@@ -144,11 +199,9 @@ void CaptureSetupDefaults()
                             "sdl.osd", "sdl.follow", "sdl.margin", "sdl.sensitivity"})
 #endif
         capture(key);
-#ifndef NBOX_X
     for (const auto &group : groups)
-        for (const char *key : group.keys)
-            if (key) capture(key);
-#endif
+        for (const auto &option : group.options)
+            if (option.key) capture(option.key);
 }
 
 static void changeOption(const string &key, string &value, int step)
@@ -166,6 +219,25 @@ static void changeOption(const string &key, string &value, int step)
         return;
     }
     Property *prop = properties.at(key);
+#ifdef NBOX_X
+    if (key == "video.vmemsize" || key == "video.vmemsizekb") {
+        auto *size = static_cast<Prop_int *>(prop);
+        value = number(adjust(atoi(value.c_str()), key == "video.vmemsize" ? step : step * 64,
+                              size->getMin(), size->getMax()));
+        return;
+    }
+    if (key == "dos.ver") {
+        static const char *const versions[] = {"", "3.3", "5.0", "6.22", "7.0", "7.1"};
+        value = nextValue(value, versions, step);
+        return;
+    }
+    if (key == "config.country") {
+        static const char *const locales[] = {"", "1,437", "44,850", "33,850", "49,850",
+                                              "7,866", "81,932", "86,936", "82,949", "886,950"};
+        value = nextValue(value, locales, step);
+        return;
+    }
+#endif
     if (prop->Get_type() == Value::V_BOOL) {
         value = value == "true" ? "false" : "true";
         return;
@@ -181,7 +253,103 @@ static void changeOption(const string &key, string &value, int step)
     value = choices.front().ToString();
 }
 
-#ifndef NBOX_X
+#ifdef NBOX_X
+static bool editLine(const char *title, string &text)
+{
+    size_t pos = text.size();
+    for (;;) {
+        PanelPage();
+        PanelDivider(0, title);
+        const size_t start = pos > 32 ? pos - 32 : 0;
+        PanelLine(7, text.substr(start, 37).c_str());
+        const char cursor[] = {pos == text.size() ? ' ' : text[pos], 0};
+        PanelKeycap(7, pos - start, cursor, true);
+        PanelFooter("Tab Clear");
+        const int key = PanelKey(true);
+        if (key == P_BACK) return false;
+        if (key == P_OK) return true;
+        if (key == P_LEFT && pos) --pos;
+        if (key == P_RIGHT && pos < text.size()) ++pos;
+        if (key == P_DEL && pos) text.erase(--pos, 1);
+        if (key == P_TAB) {
+            text.clear();
+            pos = 0;
+        }
+        if (key >= ' ') text.insert(pos++, 1, char(key));
+    }
+}
+
+static void editCountry(string &value)
+{
+    string text = value;
+    while (editLine("Country,Code page", text)) {
+        char *end;
+        const auto country = strtoul(text.c_str(), &end, 10);
+        const bool hasPage = *end == ',';
+        const auto page = hasPage ? strtoul(end + 1, &end, 10) : 0;
+        if (!*end && country <= UINT16_MAX && (!hasPage || (page <= UINT16_MAX && isSupportedCP(page))) &&
+            text.find_first_not_of("0123456789,") == string::npos) {
+            value = text;
+            return;
+        }
+        PanelMessage("Country,code page (e.g. 86,936)\nBlank = Auto");
+    }
+}
+
+static void autoexecMenu(Settings &values)
+{
+    string original, error;
+    if (!ReadAutoexec(original, error)) {
+        PanelMessage(error.c_str());
+        return;
+    }
+    const auto pending = values.find("autoexec");
+    const string &text = pending == values.end() ? original : pending->second;
+    std::vector<string> lines;
+    if (!text.empty()) {
+        for (size_t pos = 0;;) {
+            const size_t end = text.find('\n', pos);
+            lines.emplace_back(text, pos, end - pos);
+            if (end == string::npos) break;
+            pos = end + 1;
+        }
+    }
+    size_t row = 0;
+    for (;;) {
+        PanelPage();
+        PanelDivider(0, " AUTOEXEC ");
+        const size_t first = row / 16 * 16;
+        for (size_t i = first; i < first + 16 && i <= lines.size(); ++i) {
+            char line[38];
+            snprintf(line, sizeof line, "%.37s", i == lines.size() ? "<Add command>" :
+                     lines[i].empty() ? "<Blank>" : lines[i].c_str());
+            PanelLine(1 + i - first, line, i == row);
+        }
+        PanelFooter("+ Insert    Del Remove");
+        const int key = PanelKey();
+        if (key == P_BACK) break;
+        if (key == P_UP) row = row ? row - 1 : lines.size();
+        if (key == P_DOWN) row = row == lines.size() ? 0 : row + 1;
+        if (key == P_DEL && row < lines.size()) lines.erase(lines.begin() + row);
+        if (key == P_OK || key == P_PLUS) {
+            const bool insert = key == P_PLUS || row == lines.size();
+            string command = insert ? "" : lines[row];
+            if (key == P_PLUS) WaitForKeyRelease();
+            if (!editLine("AUTOEXEC", command)) continue;
+            if (insert) lines.insert(lines.begin() + row++, std::move(command));
+            else lines[row] = std::move(command);
+        }
+    }
+    string result;
+    for (size_t i = 0; i < lines.size(); ++i) {
+        if (i) result += '\n';
+        result += lines[i];
+    }
+    if (result == original) values.erase("autoexec");
+    else values["autoexec"] = std::move(result);
+}
+#endif
+
 static void advanced(const Group &group, Settings &values)
 {
     int row = 0;
@@ -189,20 +357,39 @@ static void advanced(const Group &group, Settings &values)
         PanelPage();
         PanelDivider(0, group.name);
         int count = 0;
-        while (const char *key = group.keys[count]) {
-            SetupItem(count, strchr(key, '.') + 1, values.at(key).c_str(), count == row);
+        while (const char *key = group.options[count].key) {
+            const char *label = group.options[count].label;
+            if (!label) label = strchr(key, '.') + 1;
+            const string &value = values.at(key);
+            const char *shown = value.c_str();
+#ifdef NBOX_X
+            if (value.empty() || (!strcmp(key, "video.vmemsize") && value == "-1")) shown = "Auto";
+#endif
+            SetupItem(count, label, shown, count == row);
             ++count;
         }
-        PanelFooter("\x18\x19 Select     +/- Change    Esc Back", "Changes take effect on restart.");
+        const char *hint = "Restart required";
+#ifdef NBOX_X
+        const char *option = group.options[row].key;
+        const bool country = !strcmp(option, "config.country");
+        if (country) hint = "Enter: Country,CP (e.g. 86,936)";
+        if (!strcmp(option, "video.vmemsizekb")) hint = "Ignored with Auto VRAM";
+        if (!strcmp(option, "video.skip render if nothing changed")) hint = "Requires On demand";
+#endif
+        PanelFooter(hint);
         int key = PanelKey();
         if (key == P_BACK) return;
         if (key == P_UP) row = (row + count - 1) % count;
         if (key == P_DOWN) row = (row + 1) % count;
+#ifdef NBOX_X
+        if (key == P_OK && country) editCountry(values.at(option));
+#endif
         if (key == P_PLUS || key == P_MINUS)
-            changeOption(group.keys[row], values.at(group.keys[row]), key == P_PLUS ? 1 : -1);
+            changeOption(group.options[row].key, values.at(group.options[row].key), key == P_PLUS ? 1 : -1);
     }
 }
 
+#ifndef NBOX_X
 static void changeCycles(int mode, int fixed)
 {
     CPU_AutoDetermineMode &= ~(CPU_AUTODETERMINE_CYCLES | (CPU_AUTODETERMINE_CYCLES << CPU_AUTODETERMINE_SHIFT));
@@ -223,7 +410,39 @@ static bool confirm(const char *question)
     return key == P_OK;
 }
 
-#ifndef NBOX_X
+#ifdef NBOX_X
+bool NBOX_State(bool load)
+{
+    const size_t slot = GetGameState_Run();
+    const bool empty = SaveState::instance().isEmpty(slot);
+    if (load && empty) {
+        PanelMessage("Empty slot.");
+        return false;
+    }
+    if (!empty) {
+        char question[40];
+        snprintf(question, sizeof(question), load ? "Load slot %u and lose work?" : "Overwrite slot %u?",
+                 unsigned(slot + 1));
+        if (!confirm(question)) return false;
+    }
+    PanelDialog(load ? "Loading state" : "Saving state", "Please wait");
+    if (load) LoadGameState_Run();
+    else SaveGameState_Run();
+    return true;
+}
+
+static void performance()
+{
+    unsigned cpu, idle;
+    NBOX_CpuStats(cpu, idle);
+    char text[512];
+    int used = snprintf(text, sizeof(text),
+                        "Since startup (ms)\nCPU          %u\nScale + LCD  %u\nIdle wait    %u\n\n",
+                        cpu, NBOX_VideoMs(), idle);
+    NBOX_JitStats(text + used, sizeof(text) - used);
+    PanelMessage(text);
+}
+#else
 static int cycleMode(const string &cycles)
 {
     if (cycles.find("auto") == 0) return 1;
@@ -243,7 +462,8 @@ static bool save(Settings &values, bool zoom, bool reset, int fixed)
 #endif
     Settings changes;
     for (const auto &entry : values)
-        if (reset || entry.second != saved.at(entry.first)) changes.insert(entry);
+        if (entry.first == "autoexec" || entry.second != saved.at(entry.first) ||
+            (reset && entry.first.compare(0, 7, "keymap.") != 0)) changes.insert(entry);
     string error;
     if (!SaveSettings(changes, error)) {
         PanelMessage(error.c_str());
@@ -266,6 +486,7 @@ static bool save(Settings &values, bool zoom, bool reset, int fixed)
     margin = atoi(values.at("sdl.margin").c_str());
     render.frameskip.max = atoi(values.at("render.frameskip").c_str());
     if (zoom != VideoZoomed()) VideoToggleZoom();
+    values.erase("autoexec");
     saved.swap(values);
     return true;
 }
@@ -273,8 +494,8 @@ static bool save(Settings &values, bool zoom, bool reset, int fixed)
 void SettingsMenu()
 {
 #ifdef NBOX_X
-    enum { Main, Display, Tools, Exit, Pages };
-    static const char *const tabs[Pages] = {"Main", "Display", "Tools", "Exit"};
+    enum { Main, Display, Tools, More, Exit, Pages };
+    static const char *const tabs[Pages] = {"Main", "Display", "Tools", "More", "Exit"};
 #else
     enum { Main, Display, More, Tools, Exit, Pages };
     static const char *const tabs[Pages] = {"Main", "Display", "More", "Tools", "Exit"};
@@ -304,7 +525,9 @@ void SettingsMenu()
     bool zoom = VideoZoomed(), reset = false;
     int page = Main, cursor[Pages] = {}, fixed = CPU_CycleMax;
 #ifdef NBOX_X
-    fixed = atoi(values.at("cpu.cycles").c_str());
+    const string &budget = values.at("cpu.cycles");
+    const int configured = atoi(budget.c_str() + (budget.compare(0, 6, "fixed ") == 0 ? 6 : 0));
+    if (configured > 0) fixed = configured;
 #endif
     auto discard = [&]() {
         return (!reset && values == initial && zoom == VideoZoomed()) || confirm("Discard changes?");
@@ -350,14 +573,20 @@ void SettingsMenu()
             item("Side margin", (values.at("sdl.margin") + " px").c_str());
             item("Mouse speed", (number(speed) + "%").c_str());
             break;
-#ifndef NBOX_X
         case More:
-            for (const auto &group : groups) item(group.name, "Enter");
+            for (const auto &group : groups) item(group.name);
             break;
-#endif
         case Tools:
             item("\x10 Drives");
             item("\x10 Keyboard");
+#ifdef NBOX_X
+            item("State slot", number(GetGameState_Run() + 1).c_str());
+            item("\x10 Save state");
+            item("\x10 Load state");
+            item("\x10 Performance");
+            item("\x10 Key map *");
+            item("\x10 AUTOEXEC *");
+#endif
             break;
         case Exit:
             item("Exit Saving Changes");
@@ -366,8 +595,7 @@ void SettingsMenu()
             item("Exit " NBOX_NAME);
             break;
         }
-        PanelFooter("\x1b\x1a Page      \x18\x19 Select    +/- Change",
-                    "Enter Open   Doc+0 Save    Esc Exit");
+        PanelFooter(page == Main || page == Tools ? "Doc+0 Save    * Restart required" : "Doc+0 Save");
         const int key = PanelKey();
         switch (key) {
         case P_BACK:
@@ -384,12 +612,17 @@ void SettingsMenu()
                 if (save(values, zoom, reset, fixed)) return;
                 continue;
             }
-#ifndef NBOX_X
             if (page == More) advanced(groups[row], values);
-#endif
             if (page == Tools) {
                 if (row == 0) DrivesMenu();
-                else if (discard()) { KeysMenu(false); return; }
+                else if (row == 1 && discard()) { KeysMenu(false); return; }
+#ifdef NBOX_X
+                else if (row == 3) NBOX_State(false);
+                else if (row == 4 && discard() && NBOX_State(true)) return;
+                else if (row == 5) performance();
+                else if (row == 6) KeymapMenu(values);
+                else if (row == 7) autoexecMenu(values);
+#endif
             }
             if (page == Exit) {
                 if (row == 1 && discard()) return;
@@ -410,6 +643,12 @@ void SettingsMenu()
         default: continue;
         }
         const int step = key == P_MINUS ? -1 : 1;
+#ifdef NBOX_X
+        if (page == Tools && row == 2) {
+            if (step > 0) NextSaveSlot_Run();
+            else PreviousSaveSlot_Run();
+        }
+#endif
         if (page == Main) switch (row) {
 #ifdef NBOX_X
         case 0: changeOption("cpu.autocycles", values.at("cpu.autocycles"), step); break;

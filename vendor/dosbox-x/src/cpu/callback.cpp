@@ -1,5 +1,3 @@
-/* Modified for nBOX-X on 2026-12-19. */
-
 /*
  *  Copyright (C) 2002-2021  The DOSBox Team
  *
@@ -129,7 +127,7 @@ void CALLBACK_Idle(void) {
 	reg_eip=oldeip;
 	SegSet16(cs,oldcs);
 	SETFLAGBIT(IF,oldIF);
-	if (CPU_Cycles>0) {
+	if (!CPU_CycleAutoAdjust && CPU_Cycles>0) {
 		CPU_CycleLeft += CPU_Cycles;
 		CPU_Cycles = 0;
 	}
@@ -154,7 +152,7 @@ void CALLBACK_IdleNoInts(void) {
 	reg_eip=oldeip;
 	SegSet16(cs,oldcs);
 //	SETFLAGBIT(IF,oldIF);
-	if (CPU_Cycles>0) {
+	if (!CPU_CycleAutoAdjust && CPU_Cycles>0) {
 		CPU_CycleLeft += CPU_Cycles;
 		CPU_Cycles = 0;
 	}
@@ -387,8 +385,8 @@ Bitu CALLBACK_SetupExtra(Bitu callback, Bitu type, PhysPt physAddress, bool use_
 		phys_writeb(physAddress+0x00,(uint8_t)0x50);		// push ax
 		phys_writeb(physAddress+0x01,(uint8_t)0xb0);		// mov al, 0x20
 		phys_writeb(physAddress+0x02,(uint8_t)0x20);
-		phys_writeb(physAddress+0x03,(uint8_t)0xe6);		// out 0x20, al
-		phys_writeb(physAddress+0x04,(uint8_t)0x20);
+		phys_writeb(physAddress+0x03,(uint8_t)0xe6);		// out 0x20, al (IBM) / out 0x00, al (PC-98)
+		phys_writeb(physAddress+0x04,(uint8_t)(IS_PC98_ARCH ? 0x00 : 0x20));
 		phys_writeb(physAddress+0x05,(uint8_t)0x58);		// pop ax
 		phys_writeb(physAddress+0x06,(uint8_t)0xcf);		//An IRET Instruction
 		return (use_cb?0x0b:0x07);
@@ -406,7 +404,7 @@ Bitu CALLBACK_SetupExtra(Bitu callback, Bitu type, PhysPt physAddress, bool use_
 		phys_writew(physAddress+0x04,(uint16_t)0x1ccd);	// int 1c
 		phys_writeb(physAddress+0x06,(uint8_t)0xfa);		// cli
 		phys_writew(physAddress+0x07,(uint16_t)0x20b0);	// mov al, 0x20
-		phys_writew(physAddress+0x09,(uint16_t)0x20e6);	// out 0x20, al
+		phys_writew(physAddress+0x09,(uint16_t)(IS_PC98_ARCH ? 0x00e6 : 0x20e6));	// out 0x20, al / out 0x00, al (PC-98) (FIXME: PC-98 does not have INT 1Ch)
 		phys_writeb(physAddress+0x0b,(uint8_t)0x5a);		// pop dx
 		phys_writeb(physAddress+0x0c,(uint8_t)0x58);		// pop ax
 		phys_writeb(physAddress+0x0d,(uint8_t)0x1f);		// pop ds
@@ -431,13 +429,29 @@ Bitu CALLBACK_SetupExtra(Bitu callback, Bitu type, PhysPt physAddress, bool use_
 		}
 		else {
 			phys_writeb(physAddress+0x00,(uint8_t)0x50);			// push ax
-			phys_writew(physAddress+0x01,(uint16_t)0x60e4);		// in al, 0x60
-			phys_writew(physAddress+0x03,(uint16_t)0x4fb4);		// mov ah, 0x4f
-			phys_writeb(physAddress+0x05,(uint8_t)0xf9);			// stc
-			phys_writew(physAddress+0x06,(uint16_t)0x15cd);		// int 15
+			if (IS_PC98_ARCH) {
+				/* NTS: NEC PC-98 does not have keyboard input on port 60h, it's a 8251 UART elsewhere. */
+				phys_writew(physAddress+0x01,(uint16_t)0x9090);		// nop, nop
+			}
+			else {
+				phys_writew(physAddress+0x01,(uint16_t)0x60e4);		// in al, 0x60
+			}
+			if (IS_PC98_ARCH || IS_TANDY_ARCH) {
+				phys_writew(physAddress+0x03,(uint16_t)0x9090);		// nop, nop
+				phys_writeb(physAddress+0x05,(uint8_t)0x90);		// nop
+				phys_writew(physAddress+0x06,(uint16_t)0x9090);		// nop, nop (PC-98 does not have INT 15h keyboard hook)
+			}
+			else {
+				phys_writew(physAddress+0x03,(uint16_t)0x4fb4);		// mov ah, 0x4f
+				phys_writeb(physAddress+0x05,(uint8_t)0xf9);			// stc
+				phys_writew(physAddress+0x06,(uint16_t)0x15cd);		// int 15
+			}
 
 			if (use_cb) {
-				phys_writew(physAddress+0x08,(uint16_t)0x0473);	// jc skip
+				if (IS_PC98_ARCH || IS_TANDY_ARCH)
+					phys_writew(physAddress+0x08,(uint16_t)0x9090);	// nop nop
+				else
+					phys_writew(physAddress+0x08,(uint16_t)0x0473);	// jc skip
 
 				phys_writeb(physAddress+0x0a,(uint8_t)0xFE);		//GRP 4
 				phys_writeb(physAddress+0x0b,(uint8_t)0x38);		//Extra Callback instruction
@@ -447,7 +461,7 @@ Bitu CALLBACK_SetupExtra(Bitu callback, Bitu type, PhysPt physAddress, bool use_
 			}
 			phys_writeb(physAddress+0x08,(uint8_t)0xfa);			// cli
 			phys_writew(physAddress+0x09,(uint16_t)0x20b0);			// mov al, 0x20
-			phys_writew(physAddress+0x0b,(uint16_t)0x20e6); // out 0x20, al
+			phys_writew(physAddress+0x0b,(uint16_t)(IS_PC98_ARCH ? 0x00e6 : 0x20e6)); // out 0x20, al
 			phys_writeb(physAddress+0x0d,(uint8_t)0x58);			// pop ax
 			phys_writeb(physAddress+0x0e,(uint8_t)0xcf);			//An IRET Instruction
 			phys_writeb(physAddress+0x0f,(uint8_t)0xfa);			// cli
@@ -470,7 +484,7 @@ Bitu CALLBACK_SetupExtra(Bitu callback, Bitu type, PhysPt physAddress, bool use_
 			physAddress+=4;
 		}
 		phys_writew(physAddress+0x03,(uint16_t)0x20b0);		// mov al, 0x20
-		phys_writew(physAddress+0x05,(uint16_t)0x20e6);		// out 0x20, al
+		phys_writew(physAddress+0x05,(uint16_t)(IS_PC98_ARCH ? 0x00e6 : 0x20e6));		// out 0x20, al
 		phys_writeb(physAddress+0x07,(uint8_t)0x58);			// pop ax
 		phys_writeb(physAddress+0x08,(uint8_t)0xcf);			//An IRET Instruction
 		return (use_cb?0x0d:0x09);
@@ -597,6 +611,7 @@ Bitu CALLBACK_SetupExtra(Bitu callback, Bitu type, PhysPt physAddress, bool use_
 		phys_writeb(physAddress+0x02,(uint8_t)0xcf);		// An IRET Instruction
 		return (0x04);
 	case CB_INT29:	// fast console output
+		if (IS_PC98_ARCH) LOG_MSG("WARNING: CB_INT29 callback setup not appropriate for PC-98 mode (INT 10h no longer BIOS call)");
 		if (use_cb) {
 			phys_writeb(physAddress+0x00,(uint8_t)0xFE);	//GRP 4
 			phys_writeb(physAddress+0x01,(uint8_t)0x38);	//Extra Callback instruction
@@ -755,10 +770,10 @@ Bitu CALLBACK_SetupExtra(Bitu callback, Bitu type, PhysPt physAddress, bool use_
 		phys_writeb(physAddress+0x00,(uint8_t)0x50);		// push ax
 		phys_writeb(physAddress+0x01,(uint8_t)0xb0);		// mov al, 0x20
 		phys_writeb(physAddress+0x02,(uint8_t)0x20);
-		phys_writeb(physAddress+0x03,(uint8_t)0xe6);		// out 0xA0, al
-		phys_writeb(physAddress+0x04,(uint8_t)0xA0);
-		phys_writeb(physAddress+0x05,(uint8_t)0xe6);		// out 0x20, al
-		phys_writeb(physAddress+0x06,(uint8_t)0x20);
+		phys_writeb(physAddress+0x03,(uint8_t)0xe6);		// out 0xA0, al (IBM) / out 0x08, al (PC-98)
+		phys_writeb(physAddress+0x04,(uint8_t)(IS_PC98_ARCH ? 0x08 : 0xA0));
+		phys_writeb(physAddress+0x05,(uint8_t)0xe6);		// out 0x20, al (IBM) / out 0x00, al (PC-98)
+		phys_writeb(physAddress+0x06,(uint8_t)(IS_PC98_ARCH ? 0x00 : 0x20));
 		phys_writeb(physAddress+0x07,(uint8_t)0x58);		// pop ax
 		phys_writeb(physAddress+0x08,(uint8_t)0xcf);		//An IRET Instruction
 		return (use_cb?0x0d:0x09);
@@ -804,7 +819,10 @@ Bitu CALLBACK_Setup(Bitu callback,CallBack_Handler handler,Bitu type,PhysPt addr
 }
 
 void CALLBACK_RemoveSetup(Bitu callback) {
-	if (!guest_ram.size()) return;
+	if (MemBase == NULL) {
+		/* avoid crash */
+		return;
+	}
 
 	for (uint8_t i = 0;i < CB_SIZE;i++) {
 		phys_writeb(CALLBACK_PhysPointer(callback)+i ,(uint8_t) 0x00);
@@ -814,7 +832,7 @@ void CALLBACK_RemoveSetup(Bitu callback) {
 void CALLBACK_HandlerObject::Uninstall(){
 	if(!installed) return;
 	if(m_type == CALLBACK_HandlerObject::SETUP) {
-		if(vectorhandler.installed && guest_ram.size() && !cpu.pmode){
+		if(vectorhandler.installed && MemBase != NULL && !cpu.pmode){
 			//See if we are the current handler. if so restore the old one
 			if(RealGetVec(vectorhandler.interrupt) == Get_RealPointer()) {
 				RealSetVec(vectorhandler.interrupt,vectorhandler.old_vector);
@@ -871,6 +889,8 @@ void CALLBACK_HandlerObject::Set_RealVec(uint8_t vec,bool reinstall){
 		RealSetVec(vec,Get_RealPointer(),vectorhandler.old_vector);
 	} else E_Exit ("double usage of vector handler");
 }
+
+extern bool custom_bios;
 
 void CALLBACK_Init() {
 	{

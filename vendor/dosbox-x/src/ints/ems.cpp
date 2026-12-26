@@ -1,5 +1,3 @@
-/* Modified for nBOX-X on 2026-12-18. */
-
 /*
  *  Copyright (C) 2002-2021  The DOSBox Team
  *
@@ -57,10 +55,10 @@
 Bitu XMS_EnableA20(bool enable);
 #endif
 
-static constexpr uint16_t EMM_PAGEFRAME = 0xE000;
+unsigned short EMM_PAGEFRAME =      0xE000;
 
 #if !defined(OSFREE)
-static constexpr uint16_t EMM_PAGEFRAME4K = (EMM_PAGEFRAME * 16) / 4096;
+unsigned short EMM_PAGEFRAME4K =    ((EMM_PAGEFRAME*16)/4096);
 #endif
 
 Bitu GetEMSPageFrameSegment(void) {
@@ -1135,6 +1133,34 @@ static Bitu INT67_Handler(void) {
 			reg_ah=EMM_INVALID_SUB;
 		}
 		break;
+    case 0x70:              /* NEC PC-98 specific function group? */
+        if (reg_al == 1) {
+            if (IS_PC98_ARCH) {
+                /* NTS: EMM386.EXE for PC-98 will return an error code if BX > 1 */
+                /* NTS: VEMM486.EXE sets a flag but doesn't seem to care what BX is */
+                /* NTS: Neither one seems to remap segment B0000h as far as I can tell, so implementing this will be tricky and full of guesswork. */
+                /* See also [http://www.koizuka.jp/~koizuka/master.lib/MASTER.MAN.txt], section "ems_enablepageframe - NEC EMSページフレームバンクの操作" */
+                if (reg_bx <= 1) {
+                    LOG(LOG_MISC,LOG_DEBUG)("EMS:Call 70 subfct %2X remapping EMS page frame at B000h to %s not yet implemented. Hope your DOS application does not rely on that.",
+                        reg_al,reg_bx == 1 ? "system memory" : "video memory");
+                }
+                else {
+                    LOG(LOG_MISC,LOG_DEBUG)("EMS:Call 70 subfct %2X given invalid value BX=%04x which will likely do nothing (master library EMS_ENABLEPAGEFRAME bug)",
+                        reg_al,reg_bx);
+                }
+
+                reg_ah=EMM_INVALID_SUB;
+            }
+            else {
+                LOG(LOG_MISC,LOG_DEBUG)("EMS:Call 70 subfct %2X not supported outside PC-98 mode",reg_al);
+                reg_ah=EMM_INVALID_SUB;
+            }
+        }
+        else {
+            LOG(LOG_MISC,LOG_ERROR)("EMS:Call 70 subfct %2X not supported",reg_al);
+            reg_ah=EMM_INVALID_SUB;
+        }
+        break;
 	case 0xDE:		/* VCPI Functions */
 		if (!vcpi.enabled) {
 			LOG(LOG_MISC,LOG_ERROR)("EMS:VCPI Call %2X not supported",reg_al);
@@ -2081,6 +2107,10 @@ RealPt Get_EMS_vm86control() {
 
 #if !defined(OSFREE)
 void EMS_DoShutDown() {
+    if (RunningProgram == "LOADLIN") {
+        test = NULL;
+        return;
+    }
 	if (test != NULL) {
 		delete test;
 		test = NULL;
@@ -2092,6 +2122,36 @@ void EMS_DoShutDown() {
 }
 #endif
 
+#if !defined(OSFREE)
+extern uint16_t desired_ems_segment;
+#endif
+
+#if !defined(OSFREE)
+void Update_Get_Desired_Segment(void);
+#endif
+
+#if !defined(OSFREE)
+void EMS_PickPageFrame(void) {
+    if (desired_ems_segment == 0) Update_Get_Desired_Segment();
+
+    /* the EMS page frame needs to move depending on IBM PC or PC-98 emulation.
+     * IBM PC emulation can put the page frame at 0xE000 (as DOSBox has always done).
+     * PC-98 emulation needs to move the page frame down because 0xE000 is taken by the 4th EGC bitplane.
+     * J-3100 emulation needs to move the page frame down because  0xE000 is used in Kanji ROM. */
+    if (desired_ems_segment == 0xC000)
+        EMM_PAGEFRAME = desired_ems_segment;
+    else
+        EMM_PAGEFRAME = (IS_PC98_ARCH || IS_J3100) ? 0xD000 : 0xE000;
+
+    EMM_PAGEFRAME4K =    ((EMM_PAGEFRAME*16)/4096);
+}
+#endif
+
+#if !defined(OSFREE)
+void EMS_DOSBoot(Section* /*sec*/) {
+    EMS_PickPageFrame();
+}
+#endif
 
 #if !defined(OSFREE)
 void EMS_ShutDown(Section* /*sec*/) {
@@ -2115,6 +2175,31 @@ void EMS_Init() {
 
 	AddExitFunction(AddExitFunctionFuncPair(EMS_ShutDown),true);
 	AddVMEventFunction(VM_EVENT_RESET,AddVMEventFunctionFuncPair(EMS_ShutDown));
+    AddVMEventFunction(VM_EVENT_DOS_BOOT,AddVMEventFunctionFuncPair(EMS_DOSBoot));
 	AddVMEventFunction(VM_EVENT_DOS_EXIT_BEGIN,AddVMEventFunctionFuncPair(EMS_ShutDown));
+}
+#endif
+
+#if !defined(OSFREE)
+//save state support
+namespace
+{
+class SerializeEMS : public SerializeGlobalPOD
+{
+public:
+    SerializeEMS() : SerializeGlobalPOD("EMS")
+    {
+        registerPOD(emm_handles);
+        registerPOD(emm_mappings);
+        registerPOD(emm_segmentmappings);
+        registerPOD(GEMMIS_seg);
+		registerPOD(vcpi.enabled);
+        registerPOD(vcpi.ems_handle);
+        registerPOD(vcpi.pm_interface);
+        registerPOD(vcpi.private_area);
+        registerPOD(vcpi.pic1_remapping);
+        registerPOD(vcpi.pic2_remapping);
+    }
+} dummy;
 }
 #endif

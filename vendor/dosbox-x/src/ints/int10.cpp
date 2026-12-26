@@ -1,5 +1,3 @@
-/* Modified for nBOX-X on 2026-12-19. */
-
 /*
  *  Copyright (C) 2002-2021  The DOSBox Team
  *
@@ -18,12 +16,17 @@
  *  51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
  */
 
+/* Modified for nBOX-X on 2026-12-23. */
+#ifdef __TINSPIRE__
+#include "misc/nspire_path.h"
+#endif
 #include <assert.h>
 
 #include "dosbox.h"
 #include "control.h"
 #include "logging.h"
 #include "mem.h"
+#include "menu.h"
 #include "callback.h"
 #include "regs.h"
 #include "inout.h"
@@ -31,24 +34,98 @@
 #include "mouse.h"
 #include "setup.h"
 #include "render.h"
+#include "jfont.h"
+
 Int10Data int10;
 bool blinking=true;
 static Bitu call_10 = 0;
 static bool warned_ff=false;
+extern bool enable_vga_8bit_dac;
+extern bool vga_8bit_dac;
+extern bool wpExtChar;
 extern bool ega200;
+extern int wpType;
 
+uint16_t GetTextSeg();
+void WriteCharTopView(uint16_t off, int count);
+uint8_t *GetSbcsFont(Bitu code);
+uint8_t *GetSbcs19Font(Bitu code);
+uint8_t *GetSbcs24Font(Bitu code);
+uint8_t *GetDbcsFont(Bitu code);
+uint8_t *GetDbcs24Font(Bitu code);
+void DOSV_FillScreen();
+std::string GetDOSBoxXPath(bool withexe=false);
+void ResolvePath(std::string& in);
+void INT10_ReadString(uint8_t row, uint8_t col, uint8_t flag, uint8_t attr, PhysPt string, uint16_t count,uint8_t page);
+bool INT10_SetDOSVModeVtext(uint16_t mode, enum DOSV_VTEXT_MODE vtext_mode);
+void INT10_SetJ3ModeCGA4(uint16_t mode);
+bool J3_IsCga4Dcga();
+#if defined(USE_TTF)
+extern bool colorChanged, justChanged;
+extern bool ttf_dosv;
+void ttf_reset(void);
+#endif
 Bitu INT10_Handler(void) {
 	// NTS: We do have to check the "current video mode" from the BIOS data area every call.
 	//      Some OSes like Windows 95 rely on overwriting the "current video mode" byte in
 	//      the BIOS data area to play tricks with the BIOS. If we don't call this, tricks
 	//      like the Windows 95 boot logo or INT 10h virtualization in Windows 3.1/9x/ME
 	//      within the DOS "box" will not work properly.
+	if(IS_DOSV && DOSV_CheckCJKVideoMode() && reg_ah != 0x03) DOSV_OffCursor();
+	else if(J3_IsJapanese()) J3_OffCursor();
 	INT10_SetCurMode();
 
 	switch (reg_ah) {
 	case 0x00:								/* Set VideoMode */
 		Mouse_BeforeNewVideoMode(true);
-		INT10_SetVideoMode(reg_al);
+		SetTrueVideoMode(reg_al);
+		if(IS_DOSV && IS_DOS_CJK && (reg_al == 0x03 || (reg_al >= 0x70 && reg_al <= 0x73) || reg_al == 0x78)) {
+			uint8_t mode = 0x03;
+			if(reg_al == 0x03 || reg_al == 0x72 || reg_al == 0x73) {
+				INT10_SetVideoMode(0x12);
+				INT10_SetDOSVModeVtext(mode, DOSV_VGA);
+				if(reg_al == 0x72 || reg_al == 0x73) {
+					real_writeb(BIOSMEM_SEG, BIOSMEM_CURRENT_MODE, reg_al);
+				}
+			} else if(reg_al == 0x70 || reg_al == 0x71 || reg_al == 0x78) {
+				mode = 0x70;
+				enum DOSV_VTEXT_MODE vtext_mode = DOSV_GetVtextMode((reg_al == 0x78) ? 1 : 0);
+				if(vtext_mode == DOSV_VTEXT_XGA || vtext_mode == DOSV_VTEXT_XGA_24) {
+					if(svgaCard == SVGA_TsengET4K) {
+						INT10_SetVideoMode(0x37);
+					} else {
+						INT10_SetVideoMode(0x104);
+					}
+					INT10_SetDOSVModeVtext(mode, vtext_mode);
+				} else if(vtext_mode == DOSV_VTEXT_SXGA || vtext_mode == DOSV_VTEXT_SXGA_24) {
+					if(svgaCard == SVGA_TsengET4K) {
+						INT10_SetVideoMode(0x3d);
+					} else {
+						INT10_SetVideoMode(0x106);
+					}
+					INT10_SetDOSVModeVtext(mode, vtext_mode);
+				} else if(vtext_mode == DOSV_VTEXT_SVGA) {
+					INT10_SetVideoMode((svgaCard == SVGA_TsengET3K) ? 0x29 : (svgaCard == SVGA_ParadisePVGA1A) ? 0x58 : 0x6a);
+					INT10_SetDOSVModeVtext(mode, vtext_mode);
+				} else {
+					INT10_SetVideoMode(0x12);
+					INT10_SetDOSVModeVtext(mode, DOSV_VTEXT_VGA);
+				}
+				if(reg_al == 0x71) {
+					real_writeb(BIOSMEM_SEG, BIOSMEM_CURRENT_MODE, reg_al);
+				}
+			}
+			DOSV_FillScreen();
+		} else {
+			if(J3_IsCga4Dcga()) {
+				INT10_SetVideoMode(0x74);
+				INT10_SetJ3ModeCGA4(reg_al);
+			} else {
+				INT10_SetVideoMode(reg_al);
+				if(reg_al == 0x74 && IS_J3100)
+					DOSV_FillScreen();
+			}
+		}
 		Mouse_AfterNewVideoMode(true);
 		break;
 	case 0x01:								/* Set TextMode Cursor Shape */
@@ -130,7 +207,12 @@ Bitu INT10_Handler(void) {
 		INT10_GetPixel(reg_cx,reg_dx,reg_bh,&reg_al);
 		break;
 	case 0x0E:								/* Teletype OutPut */
-		INT10_TeletypeOutput(reg_al,reg_bl);
+		if(DOSV_CheckCJKVideoMode()) {
+			uint16_t attr;
+			INT10_ReadCharAttr(&attr, 0);
+			INT10_TeletypeOutput(reg_al, attr >> 8);
+		} else
+			INT10_TeletypeOutput(reg_al,reg_bl);
 		break;
 	case 0x0F:								/* Get videomode */
 		reg_bh=real_readb(BIOSMEM_SEG,BIOSMEM_CURRENT_PAGE);
@@ -139,18 +221,39 @@ Bitu INT10_Handler(void) {
 		reg_ah=(uint8_t)real_readw(BIOSMEM_SEG,BIOSMEM_NB_COLS);
 		break;
 	case 0x10:								/* Palette functions */
+        if (machine==MCH_MCGA) {
+            if (!(reg_al == 0x10 || reg_al == 0x12 || reg_al == 0x15 || reg_al == 0x17 || reg_al == 0x18 || reg_al == 0x19))
+                break;
+        }
+        else if (machine==MCH_PCJR) {
+            if (reg_al>0x02) /* "Looking at the PCjr tech ref page A-61, ... the BIOS listing stops at subfunction 2." */
+                break;
+        }
+        else {
+            if (!IS_EGAVGA_ARCH && (reg_al>0x02)) break;
+            else if (!IS_VGA_ARCH && (reg_al>0x03)) break;
+        }
+
 		switch (reg_al) {
 		case 0x00:							/* SET SINGLE PALETTE REGISTER */
 			INT10_SetSinglePaletteRegister(reg_bl,reg_bh);
+#if defined(USE_TTF)
+			if (IS_EGAVGA_ARCH) colorChanged = justChanged = true;
+#endif
 			break;
 		case 0x01:							/* SET BORDER (OVERSCAN) COLOR*/
 			INT10_SetOverscanBorderColor(reg_bh);
 			break;
 		case 0x02:							/* SET ALL PALETTE REGISTERS */
 			INT10_SetAllPaletteRegisters(SegPhys(es)+reg_dx);
+#if defined(USE_TTF)
+			if (IS_EGAVGA_ARCH) colorChanged = justChanged = true;
+#endif
 			break;
 		case 0x03:							/* TOGGLE INTENSITY/BLINKING BIT */
 			blinking=reg_bl==1;
+			mainMenu.get_item("text_background").check(!blinking).refresh_item(mainMenu);
+			mainMenu.get_item("text_blinking").check(blinking).refresh_item(mainMenu);
 			INT10_ToggleBlinkingBit(reg_bl);
 			break;
 		case 0x07:							/* GET SINGLE PALETTE REGISTER */
@@ -602,7 +705,50 @@ CX	640x480	800x600	  1024x768/1280x1024
 		}
 		break;
 	case 0x13:								/* Write String */
-		INT10_WriteString(reg_dh,reg_dl,reg_al,reg_bl,SegPhys(es)+reg_bp,reg_cx,reg_bh);
+		if((reg_al & 0x10) != 0 && DOSV_CheckCJKVideoMode())
+			INT10_ReadString(reg_dh,reg_dl,reg_al,reg_bl,SegPhys(es)+reg_bp,reg_cx,reg_bh);
+		else
+			INT10_WriteString(reg_dh,reg_dl,reg_al,reg_bl,SegPhys(es)+reg_bp,reg_cx,reg_bh);
+		break;
+	case 0x18:
+#if defined(USE_TTF)
+		if((IS_DOSV || ttf_dosv) && DOSV_CheckCJKVideoMode()) {
+#else
+		if(IS_DOSV && DOSV_CheckCJKVideoMode()) {
+#endif
+			uint8_t *font;
+			Bitu size = 0;
+			if(reg_al == 0) {
+				reg_al = 1;
+				if(reg_bx == 0) {
+					if(reg_dh == 8) {
+						if(reg_dl == 16) {
+							font = GetSbcsFont(reg_cl);
+							size = 16;
+						} else if(reg_dl == 19) {
+							font = GetSbcs19Font(reg_cl);
+							size = 19;
+						}
+					} else if(reg_dh == 16 && reg_dl == 16) {
+						font = GetDbcsFont(reg_cx);
+						size = 2 * 16;
+					} else if(reg_dh == 12 && reg_dl == 24) {
+						font = GetSbcs24Font(reg_cl);
+						size = 2 * 24;
+					} else if(reg_dh == 24 && reg_dl == 24) {
+						font = GetDbcs24Font(reg_cx);
+						size = 3 * 24;
+					}
+					if(size > 0) {
+						uint16_t seg = SegValue(es);
+						uint16_t off = reg_si;
+						for(Bitu ct = 0 ; ct < size ; ct++)
+							real_writeb(seg, off++, *font++);
+						reg_al = 0;
+					}
+				}
+			}
+		}
 		break;
 	case 0x1A:								/* Display Combination */
 		if (!IS_VGA_ARCH && machine != MCH_MCGA) break;
@@ -649,6 +795,426 @@ CX	640x480	800x600	  1024x768/1280x1024
 				break;
 		}
 		break;
+	case 0x1d:
+#if defined(USE_TTF)
+		if((IS_DOSV || ttf_dosv) && DOSV_CheckCJKVideoMode()) {
+#else
+		if(IS_DOSV && DOSV_CheckCJKVideoMode()) {
+#endif
+			if(reg_al == 0x00) {
+				real_writeb(BIOSMEM_SEG, BIOSMEM_NB_ROWS, int10.text_row - reg_bl);
+			} else if(reg_al == 0x01) {
+				real_writeb(BIOSMEM_SEG, BIOSMEM_NB_ROWS, int10.text_row);
+			} else if(reg_al == 0x02) {
+				reg_bx = int10.text_row - real_readb(BIOSMEM_SEG, BIOSMEM_NB_ROWS);
+			}
+		}
+		break;
+	case 0x4f:								/* VESA Calls */
+		if ((!IS_VGA_ARCH) || !(svgaCard==SVGA_S3Trio||svgaCard==SVGA_DOSBoxIG))
+			break;
+		if (int10.vesa_oldvbe10 && reg_al >= 6) /* Functions 6 and up did not exist until VBE 1.2 (or 1.1?) */
+			break;
+		if (vga.dosboxig.vesa_bios_lockout)
+			break;
+
+		switch (reg_al) {
+		case 0x00:							/* Get SVGA Information */
+			reg_al=0x4f;
+			reg_ah=VESA_GetSVGAInformation(SegValue(es),reg_di);
+			break;
+		case 0x01:							/* Get SVGA Mode Information */
+			reg_al=0x4f;
+			reg_ah=VESA_GetSVGAModeInformation(reg_cx,SegValue(es),reg_di);
+			break;
+		case 0x02:							/* Set videomode */
+			Mouse_BeforeNewVideoMode(true);
+			reg_al=0x4f;
+			reg_ah=VESA_SetSVGAMode(reg_bx);
+			Mouse_AfterNewVideoMode(true);
+			break;
+		case 0x03:							/* Get videomode */
+			reg_al=0x4f;
+			reg_ah=VESA_GetSVGAMode(reg_bx);
+			break;
+		case 0x04:							/* Save/restore state */
+			reg_al=0x4f;
+			switch (reg_dl) {
+				case 0: {
+					Bitu ret=INT10_VideoState_GetSize(reg_cx);
+					if (ret) {
+						reg_ah=0;
+						reg_bx=(uint16_t)ret;
+					} else reg_ah=1;
+					}
+					break;
+				case 1:
+					if (INT10_VideoState_Save(reg_cx,RealMake(SegValue(es),reg_bx))) reg_ah=0;
+					else reg_ah=1;
+					break;
+				case 2:
+					if (INT10_VideoState_Restore(reg_cx,RealMake(SegValue(es),reg_bx))) reg_ah=0;
+					else reg_ah=1;
+					break;
+				default:
+					reg_ah=1;
+					break;
+			}
+			break;
+		case 0x05:
+			if (reg_bh==0) {				/* Set CPU Window */
+				reg_ah=VESA_SetCPUWindow(reg_bl,reg_dx);
+				reg_al=0x4f;
+			} else if (reg_bh == 1) {		/* Get CPU Window */
+				reg_ah=VESA_GetCPUWindow(reg_bl,reg_dx);
+				reg_al=0x4f;
+			} else {
+				LOG(LOG_INT10,LOG_ERROR)("Unhandled VESA Function %X Subfunction %X",reg_al,reg_bh);
+				reg_ah=0x01;
+			}
+			break;
+		case 0x06:
+			reg_al=0x4f;
+			reg_ah=VESA_ScanLineLength(reg_bl,reg_cx,reg_bx,reg_cx,reg_dx);
+			break;
+		case 0x07:
+			switch (reg_bl) {
+			case 0x80:						/* Set Display Start during retrace */
+			case 0x00:						/* Set display Start */
+				reg_al=0x4f;
+				reg_ah=VESA_SetDisplayStart(reg_cx,reg_dx,reg_bl==0x80);
+				break;
+			case 0x01:
+				reg_al=0x4f;
+				reg_bh=0x00;				//reserved
+				reg_ah=VESA_GetDisplayStart(reg_cx,reg_dx);
+				break;
+			default:
+				LOG(LOG_INT10,LOG_ERROR)("Unhandled VESA Function %X Subfunction %X",reg_al,reg_bl);
+				reg_ah=0x1;
+				break;
+			}
+			break;
+        case 0x08:
+            switch (reg_bl) {
+                case 0x00:                  /* Set DAC width */
+                    if (CurMode->type == M_LIN8 || CurMode->type == M_LIN4 || CurMode->type == M_PACKED4 || CurMode->type == M_CGA2) {
+                        /* TODO: If there is a bit on S3 cards to control DAC width in "pseudocolor" modes, replace this code
+                         *       with something to write that bit instead of internal state change like this. */
+                        if (reg_bh >= 8 && enable_vga_8bit_dac)
+                            vga_8bit_dac = true;
+                        else
+                            vga_8bit_dac = false;
+
+                        VGA_DAC_UpdateColorPalette();
+                        reg_bh=(vga_8bit_dac ? 8 : 6);
+                        reg_al=0x4f;
+                        reg_ah=0x0;
+
+                        LOG(LOG_INT10,LOG_NORMAL)("VESA BIOS called to set VGA DAC width to %u bits",reg_bh);
+                    }
+                    else {
+                        reg_al=0x4f;
+                        reg_ah=0x3;
+                    }
+                    break;
+                case 0x01:                  /* Get DAC width */
+                    if (CurMode->type == M_LIN8 || CurMode->type == M_LIN4 || CurMode->type == M_PACKED4 || CurMode->type == M_CGA2) {
+                        reg_bh=(vga_8bit_dac ? 8 : 6);
+                        reg_al=0x4f;
+                        reg_ah=0x0;
+                    }
+                    else {
+                        reg_al=0x4f;
+                        reg_ah=0x3;
+                    }
+                    break;
+                default:
+                    LOG(LOG_INT10,LOG_ERROR)("Unhandled VESA Function %X Subfunction %X",reg_al,reg_bl);
+                    reg_ah=0x1;
+                    break;
+            }
+            break;
+		case 0x09:
+			switch (reg_bl) {
+			case 0x80:						/* Set Palette during retrace */
+			case 0x00:						/* Set Palette */
+				reg_ah=VESA_SetPalette(SegPhys(es)+reg_di,reg_dx,reg_cx,reg_bl==0x80);
+				reg_al=0x4f;
+				break;
+			case 0x01:						/* Get Palette */
+				reg_ah=VESA_GetPalette(SegPhys(es)+reg_di,reg_dx,reg_cx);
+				reg_al=0x4f;
+				break;
+			default:
+				LOG(LOG_INT10,LOG_ERROR)("Unhandled VESA Function %X Subfunction %X",reg_al,reg_bl);
+				reg_ah=0x01;
+				break;
+			}
+			break;
+		case 0x0a:							/* Get Pmode Interface */
+			if (int10.vesa_oldvbe || int10.rom.pmode_interface == 0) {
+				reg_ax=0x014f;
+				break;
+			}
+			switch (reg_bl) {
+			case 0x00:
+				SegSet16(es,RealSeg(int10.rom.pmode_interface));
+				reg_di=RealOff(int10.rom.pmode_interface);
+				reg_cx=int10.rom.pmode_interface_size;
+				reg_ax=0x004f;
+				break;
+			case 0x01:						/* Get code for "set window" */
+				SegSet16(es,RealSeg(int10.rom.pmode_interface));
+				reg_di=RealOff(int10.rom.pmode_interface)+(uint32_t)int10.rom.pmode_interface_window;
+				reg_cx=int10.rom.pmode_interface_start-int10.rom.pmode_interface_window;
+				reg_ax=0x004f;
+				break;
+			case 0x02:						/* Get code for "set display start" */
+				SegSet16(es,RealSeg(int10.rom.pmode_interface));
+				reg_di=RealOff(int10.rom.pmode_interface)+(uint32_t)int10.rom.pmode_interface_start;
+				reg_cx=int10.rom.pmode_interface_palette-int10.rom.pmode_interface_start;
+				reg_ax=0x004f;
+				break;
+			case 0x03:						/* Get code for "set palette" */
+				SegSet16(es,RealSeg(int10.rom.pmode_interface));
+				reg_di=RealOff(int10.rom.pmode_interface)+(uint32_t)int10.rom.pmode_interface_palette;
+				reg_cx=int10.rom.pmode_interface_size-int10.rom.pmode_interface_palette;
+				reg_ax=0x004f;
+				break;
+			default:
+				reg_ax=0x014f;
+				break;
+			}
+			break;
+
+		default:
+			LOG(LOG_INT10,LOG_ERROR)("Unhandled VESA Function %X",reg_al);
+			reg_al=0x0;
+			break;
+		}
+		break;
+	case 0x50:// Set/Read JP/US mode of CRT BIOS
+		switch (reg_al) {
+			case 0x00:
+				LOG(LOG_INT10, LOG_NORMAL)("AX CRT BIOS 5000h is called.");
+				if (INT10_AX_SetCRTBIOSMode(reg_bx)) reg_al = 0x00;
+				else reg_al = 0x01;
+				break;
+			case 0x01:
+				//LOG(LOG_INT10,LOG_NORMAL)("AX CRT BIOS 5001h is called.");
+				reg_bx=INT10_AX_GetCRTBIOSMode();
+				reg_al=0;
+				break;
+			default:
+				LOG(LOG_INT10,LOG_ERROR)("Unhandled AX Function %X",reg_al);
+				reg_al=0x0;
+				break;
+		}
+		break;
+	case 0x51:// Save/Read JFONT pattern
+		if(INT10_AX_GetCRTBIOSMode() == 0x01) break;//exit if CRT BIOS is in US mode
+		switch (reg_al) {
+			//INT 10h/AX=5100h Store user font pattern
+			//IN
+			//ES:BP=Index of store buffer
+			//DX=Char code
+			//BH=width bits of char
+			//BL=height bits of char
+			//OUT
+			//AL=status 00h=Success 01h=Failed
+		case 0x00:
+		{
+			LOG(LOG_INT10, LOG_NORMAL)("AX CRT BIOS 5100h is called.");
+			Bitu buf_es = SegValue(es);
+			Bitu buf_bp = reg_bp;
+			Bitu chr = reg_dx;
+			Bitu w_chr = reg_bh;
+			Bitu h_chr = reg_bl;
+			Bitu font;
+			if (w_chr == 16 && h_chr == 16) {
+				for (Bitu line = 0; line < 16; line++)
+				{
+					//Order of font pattern is different between FONTX2 and AX(JEGA).
+					font = real_readb(buf_es, buf_bp + line);
+					jfont_dbcs_16[chr * 32 + line * 2] = font;
+					font = real_readb(buf_es, buf_bp + line + 16);
+					jfont_dbcs_16[chr * 32 + line * 2 + 1] = font;
+				}
+				reg_al = 0x00;
+			}
+			else
+				reg_al = 0x01;
+			break;
+		}
+		//INT 10h/AX=5101h Read character pattern
+		//IN
+		//ES:BP=Index of read buffer
+		//DX=Char code
+		//BH=width bits of char
+		//BL=height bits of char
+		//OUT
+		//AL=status 00h=Success 01h=Failed
+		case 0x01:
+		{
+			LOG(LOG_INT10, LOG_NORMAL)("AX CRT BIOS 5101h is called.");
+			Bitu buf_es = SegValue(es);
+			Bitu buf_bp = reg_bp;
+			Bitu chr = reg_dx;
+			Bitu w_chr = reg_bh;
+			Bitu h_chr = reg_bl;
+			Bitu font;
+			if (w_chr == 8) {
+				reg_al = 0x00;
+				switch (h_chr)
+				{
+				case 8:
+					for (Bitu line = 0; line < 8; line++)
+						real_writeb(buf_es, buf_bp + line, int10_font_08[chr * 8 + line]);
+					break;
+				case 14:
+					for (Bitu line = 0; line < 14; line++)
+						real_writeb(buf_es, buf_bp + line, int10_font_14[chr * 14 + line]);
+					break;
+				case 19:
+					for (Bitu line = 0; line < 19; line++)
+						real_writeb(buf_es, buf_bp + line, jfont_sbcs_19[chr * 19 + line]);
+					break;
+				default:
+					reg_al = 0x01;
+					break;
+				}
+			}
+			else if (w_chr == 16 && h_chr == 16) {
+				reg_al = 0x00;
+				for (Bitu line = 0; line < 16; line++)
+				{
+					font = jfont_dbcs_16[chr * 32 + line * 2];
+					real_writeb(buf_es, buf_bp + line, font);
+					font = jfont_dbcs_16[chr * 32 + line * 2 + 1];
+					real_writeb(buf_es, buf_bp + line + 16, font);
+				}
+			}
+			else
+				reg_al = 0x01;
+			break;
+		}
+		default:
+			LOG(LOG_INT10,LOG_ERROR)("Unhandled AX Function %X",reg_al);
+			reg_al=0x1;
+			break;
+		}
+		break;
+	case 0x52:// Set/Read virtual text ram buffer when the video mode is JEGA graphic mode
+		if(INT10_AX_GetCRTBIOSMode() == 0x01) break;//exit if CRT BIOS is in US mode
+		LOG(LOG_INT10,LOG_NORMAL)("AX CRT BIOS 52xxh is called.");
+		switch (reg_al) {
+		case 0x00:
+		{
+			if (reg_bx == 0) real_writew(BIOSMEM_AX_SEG, BIOSMEM_AX_VTRAM_SEGADDR, 0);
+			else
+			{
+				LOG(LOG_INT10, LOG_NORMAL)("AX CRT BIOS set VTRAM segment address at %x", reg_bx);
+				real_writew(BIOSMEM_AX_SEG, BIOSMEM_AX_VTRAM_SEGADDR, reg_bx);
+				/* Fill VTRAM with 0x20(Space) */
+				for (int y = 0; y < 25; y++)
+					for (int x = 0; x < 80; x++)
+						SetVTRAMChar(x, y, 0x20, 0x00);
+			}
+			break;
+		}
+		case 0x01:
+		{
+			Bitu vtram_seg = real_readw(BIOSMEM_AX_SEG, BIOSMEM_AX_VTRAM_SEGADDR);
+			if (vtram_seg == 0x0000) reg_bx = 0;
+			else reg_bx = vtram_seg;
+			break;
+		}
+		default:
+			LOG(LOG_INT10,LOG_ERROR)("Unhandled AX Function %X",reg_al);
+			break;
+		}
+		break;
+		case 0x82:// Set/Read the scroll mode when the video mode is JEGA graphic mode
+		if (J3_IsJapanese() || (IS_J3100 && GetTrueVideoMode() == 0x75)) {
+			if(reg_al == 0x00) {
+				// scroll mode
+				reg_al = real_readb(BIOSMEM_J3_SEG, BIOSMEM_J3_SCROLL);
+				if(reg_bl == 0x00 || reg_bl == 0x01) {
+					real_writeb(BIOSMEM_J3_SEG, BIOSMEM_J3_SCROLL, 0x01);
+				}
+			} else if(reg_al == 0x04) {
+				// cursor blink
+				reg_al = real_readb(BIOSMEM_J3_SEG, BIOSMEM_J3_BLINK);
+				if(reg_bl == 0x00 || reg_bl == 0x01) {
+					real_writeb(BIOSMEM_J3_SEG, BIOSMEM_J3_BLINK, reg_bl);
+				}
+			} else if(reg_al == 0x05) {
+				Section_prop *section = static_cast<Section_prop *>(control->GetSection("dosv"));
+				if (section && section->Get_bool("j3100colorscroll")) reg_bl = 0x01;
+			}
+			break;
+		}
+		if(INT10_AX_GetCRTBIOSMode() == 0x01) break;//exit if CRT BIOS is in US mode
+		LOG(LOG_INT10,LOG_NORMAL)("AX CRT BIOS 82xxh is called.");
+		switch (reg_al) {
+		case 0x00:
+			if (reg_bl == 0xff) {//Read scroll mode
+				reg_al = real_readb(BIOSMEM_AX_SEG, BIOSMEM_AX_JPNSTATUS) & 0x01;
+			}
+			else {//Set scroll mode
+				uint8_t tmp = real_readb(BIOSMEM_AX_SEG, BIOSMEM_AX_JPNSTATUS);
+				reg_al = tmp & 0x01;//Return previous scroll mode
+				tmp |= (reg_bl & 0x01);
+				real_writeb(BIOSMEM_AX_SEG, BIOSMEM_AX_JPNSTATUS, tmp);
+			}
+			break;
+		default:
+			LOG(LOG_INT10,LOG_ERROR)("Unhandled AX Function %X",reg_al);
+			break;
+		}
+		break;
+	case 0x83:// Read the video RAM address and virtual text video RAM
+		if (J3_IsJapanese()) {
+			// AX=graphics offset, BX=text offset
+			reg_ax = 0;
+			reg_bx = 0;
+			break;
+		}
+		//Out: AX=base address of video RAM, ES:BX=base address of virtual text video RAM
+		if(INT10_AX_GetCRTBIOSMode() == 0x01) break;//exit if CRT BIOS is in US mode
+		LOG(LOG_INT10,LOG_NORMAL)("AX CRT BIOS 83xxh is called.");
+		switch (reg_al) {
+		case 0x00:
+		{
+			reg_ax = CurMode->pstart;
+			Bitu vtram_seg = real_readw(BIOSMEM_AX_SEG, BIOSMEM_AX_VTRAM_SEGADDR);
+			RealMakeSeg(es, vtram_seg >> 4);
+			reg_bx = vtram_seg << 4;
+			break;
+		}
+		default:
+			LOG(LOG_INT10,LOG_ERROR)("Unhandled AX Function %X",reg_al);
+			break;
+		}
+		break;
+	case 0x85:
+		if (J3_IsJapanese()) {
+			// Get attr
+			reg_al = GetKanjiAttr();
+		}
+		break;
+	case 0x88:
+		if (J3_IsJapanese()) {
+			// gaiji font table
+			reg_bx = 0x0000;
+			SegSet16(es, GetGaijiSeg());
+		}
+		break;
+    case 0xdb:
+        // ETen call
+        // if (reg_al==1) reg_ax = 0;
+        break;
 	case 0xf0:
 		INT10_EGA_RIL_ReadRegister(reg_bl, reg_dx);
 		break;
@@ -673,9 +1239,19 @@ CX	640x480	800x600	  1024x768/1280x1024
 		reg_bx=RealOff(pt);
 		}
 		break;
+	case 0xfe:
+		if(IS_DOSV && DOSV_CheckCJKVideoMode()) {
+			reg_di = 0x0000;
+			SegSet16(es, GetTextSeg());
+		}
+		break;
 	case 0xff:
-		if (!warned_ff) LOG(LOG_INT10,LOG_NORMAL)("INT10:FF:Weird NC call");
-		warned_ff=true;
+		if(IS_DOSV && DOSV_CheckCJKVideoMode()) {
+			WriteCharTopView(reg_di, reg_cx);
+		} else {
+			if (!warned_ff) LOG(LOG_INT10,LOG_NORMAL)("INT10:FF:Weird NC call");
+			warned_ff=true;
+		}
 		break;
 	default:
 		LOG(LOG_INT10,LOG_ERROR)("Function %4X not supported",reg_ax);
@@ -685,6 +1261,7 @@ CX	640x480	800x600	  1024x768/1280x1024
 	return CBRET_NONE;
 }
 
+bool DISP2_Active(void);
 static void INT10_Seg40Init(void) {
 	// Clear the screen.
 	//
@@ -734,8 +1311,13 @@ static void INT10_Seg40Init(void) {
 			real_writeb(BIOSMEM_SEG,BIOSMEM_CHAR_HEIGHT,0);
 		real_writeb(BIOSMEM_SEG,BIOSMEM_SWITCHES,0x00);
 	}
+#if C_DEBUG
+	if (control->opt_display2)
+		real_writeb(BIOSMEM_SEG,BIOSMEM_MODESET_CTL,0x10|(DISP2_Active()?0:1));
+	else
+#endif
 	if (IS_EGAVGA_ARCH) {
-		real_writeb(BIOSMEM_SEG,BIOSMEM_MODESET_CTL,0xc1); // 200 scan lines, 8x8 ROM font
+		real_writeb(BIOSMEM_SEG,BIOSMEM_MODESET_CTL,0x51); // why is display switching enabled (bit 6) ?
 	}
 	// Set the default MSR
 	real_writeb(BIOSMEM_SEG,BIOSMEM_CURRENT_MSR,0x09);
@@ -758,11 +1340,35 @@ static void INT10_InitVGA(void) {
 	}
 }
 
+static void SetupTandyBios(void) {
+	if (machine==MCH_TANDY) {
+		unsigned int i;
+		static uint8_t TandyConfig[130]= {
+		0x21, 0x42, 0x49, 0x4f, 0x53, 0x20, 0x52, 0x4f, 0x4d, 0x20, 0x76, 0x65, 0x72,
+		0x73, 0x69, 0x6f, 0x6e, 0x20, 0x30, 0x32, 0x2e, 0x30, 0x30, 0x2e, 0x30, 0x30,
+		0x0d, 0x0a, 0x43, 0x6f, 0x6d, 0x70, 0x61, 0x74, 0x69, 0x62, 0x69, 0x6c, 0x69,
+		0x74, 0x79, 0x20, 0x53, 0x6f, 0x66, 0x74, 0x77, 0x61, 0x72, 0x65, 0x0d, 0x0a,
+		0x43, 0x6f, 0x70, 0x79, 0x72, 0x69, 0x67, 0x68, 0x74, 0x20, 0x28, 0x43, 0x29,
+		0x20, 0x31, 0x39, 0x38, 0x34, 0x2c, 0x31, 0x39, 0x38, 0x35, 0x2c, 0x31, 0x39,
+		0x38, 0x36, 0x2c, 0x31, 0x39, 0x38, 0x37, 0x0d, 0x0a, 0x50, 0x68, 0x6f, 0x65,
+		0x6e, 0x69, 0x78, 0x20, 0x53, 0x6f, 0x66, 0x74, 0x77, 0x61, 0x72, 0x65, 0x20,
+		0x41, 0x73, 0x73, 0x6f, 0x63, 0x69, 0x61, 0x74, 0x65, 0x73, 0x20, 0x4c, 0x74,
+		0x64, 0x2e, 0x0d, 0x0a, 0x61, 0x6e, 0x64, 0x20, 0x54, 0x61, 0x6e, 0x64, 0x79
+		};
+
+		LOG(LOG_MISC,LOG_DEBUG)("Initializing Tandy video state (video BIOS init)");
+
+		for(i=0;i<130;i++)
+			phys_writeb(0xf0000+i+0xc000, TandyConfig[i]);
+	}
+}
+
 bool MEM_map_ROM_physmem(Bitu start,Bitu end);
 
 extern Bitu VGA_BIOS_Size;
 extern Bitu VGA_BIOS_SEG;
 extern Bitu VGA_BIOS_SEG_END;
+extern bool VIDEO_BIOS_disable;
 extern Bitu BIOS_VIDEO_TABLE_LOCATION;
 extern Bitu BIOS_VIDEO_TABLE_SIZE;
 
@@ -787,6 +1393,9 @@ void INT10_OnResetComplete() {
         BIOS_VIDEO_TABLE_LOCATION = ~0u;		// RealMake(0xf000,0xf0a4)
     }
 
+    void VESA_OnReset_Clear_Callbacks(void);
+    VESA_OnReset_Clear_Callbacks();
+
     if (call_10 != 0) {
         CALLBACK_DeAllocate(call_10);
         call_10 = 0;
@@ -796,6 +1405,366 @@ void INT10_OnResetComplete() {
     BIOS_UnsetupKeyboard();
 }
 
+extern int vesa_set_display_vsync_wait;
+extern bool vesa_bank_switch_window_range_check;
+extern bool vesa_bank_switch_window_mirror;
+extern bool vesa_zero_on_get_information;
+extern bool unmask_irq0_on_int10_setmode;
+extern bool int16_unmask_irq1_on_read;
+extern bool int10_vga_bios_vector;
+extern bool int16_ah_01_cf_undoc;
+
+#if 0 /* reference */
+typedef struct tagBITMAPFILEHEADER {
+    WORD  bfType;
+    DWORD bfSize;
+    WORD  bfReserved1;
+    WORD  bfReserved2;
+    DWORD bfOffBits;
+} BITMAPFILEHEADER, *PBITMAPFILEHEADER;
+
+typedef struct tagBITMAPINFO {
+    BITMAPINFOHEADER bmiHeader;
+    RGBQUAD          bmiColors[1];
+} BITMAPINFO, *PBITMAPINFO;
+
+typedef struct tagBITMAPINFOHEADER {
+    DWORD biSize;
+    LONG  biWidth;
+    LONG  biHeight;
+    WORD  biPlanes;
+    WORD  biBitCount;
+    DWORD biCompression;
+    DWORD biSizeImage;
+    LONG  biXPelsPerMeter;
+    LONG  biYPelsPerMeter;
+    DWORD biClrUsed;
+    DWORD biClrImportant;
+} BITMAPINFOHEADER, *PBITMAPINFOHEADER;
+#endif
+
+FILE *Try_Load_FontFile(std::string filename) {
+    FILE *fp;
+    std::string confdir,resdir,tmpdir,exepath;
+
+    /* try to load file from working directory */
+    if ((fp = fopen(filename.c_str(),"rb")))
+        return fp;
+#ifdef __TINSPIRE__
+    const auto document = NspireDocumentPath(filename);
+    if (document != filename && (fp = fopen(document.c_str(),"rb")))
+        return fp;
+#endif
+
+    /* try to load file from program directory */
+    exepath=GetDOSBoxXPath();
+    if (!exepath.empty()) {
+        tmpdir = exepath + filename;
+        if ((fp = fopen(tmpdir.c_str(),"rb")))
+            return fp;
+#ifdef __TINSPIRE__
+        if (document != filename && (fp = fopen((exepath + document).c_str(),"rb")))
+            return fp;
+#endif
+    }
+
+    /* try to load file from user config directory */
+    confdir = Cross::GetPlatformConfigDir();
+    if (!confdir.empty()) {
+        tmpdir = confdir + filename;
+        if ((fp = fopen(tmpdir.c_str(),"rb")))
+            return fp;
+    }
+
+    /* try to load file from resources directory */
+    resdir = Cross::GetPlatformResDir();
+    if (!resdir.empty()) {
+        tmpdir = resdir + filename;
+        if ((fp = fopen(tmpdir.c_str(),"rb")))
+            return fp;
+    }
+
+    return nullptr;
+}
+
+FILE *Try_Load_FontFiles(std::vector<std::string> filenames) {
+    FILE *fp;
+    for (auto filename : filenames) {
+        if ((fp = Try_Load_FontFile(filename)))
+            return fp;
+    }
+
+    return nullptr;
+}
+
+bool Load_FONT_ROM(void) {
+    unsigned int hibyte,lowbyte,r;
+    unsigned char tmp[256*16]; // 8x16 256 cells
+
+    FILE *fp = Try_Load_FontFiles({"FONT.ROM", "font.rom", "FONT.rom", "font.ROM"});
+    if (!fp) {
+        LOG_MSG("PC-98 font loading: FONT.ROM not found");
+        return false;
+    }
+
+    // prepare
+    memset(vga.draw.font,0,VGA_Draw::pc98_font_size);
+
+    /* FONT.ROM is always 288768 bytes large and contains:
+     *
+     * 256      8x8     Single-wide character cells         at      0x00000
+     * 256      8x16    Single-wide character cells         at      0x00800
+     * 96 x 92  16x16   Double-wide character cells         at      0x01800 */
+    fseek(fp,0,SEEK_END);
+    if (ftell(fp) != 288768) {
+        LOG_MSG("PC-98 FONT.ROM is not the correct size");
+        goto fail;
+    }
+    fseek(fp,0,SEEK_SET);
+
+    /* NTS: We do not yet use the 8x8 character set */
+
+    /* 8x16 single-wide */
+    fseek(fp,0x800,SEEK_SET);
+    if (fread(tmp,256*16,1,fp) != 1) goto fail;
+    for (lowbyte=0;lowbyte < 256;lowbyte++) {
+        for (r=0;r < 16;r++) {
+            vga.draw.font[(lowbyte*16)+r] = tmp[(lowbyte*16)+r];
+        }
+    }
+
+    /* 16x16 double-wide */
+    assert(sizeof(tmp) >= (96 * 16 * 2));
+    for (lowbyte=0x01;lowbyte < 0x5D;lowbyte++) {
+        fseek(fp,long(0x1800u + ((lowbyte - 0x01u) * 96u * 16u * 2u/*16 wide*/)),SEEK_SET);
+        if (fread(tmp,96 * 16 * 2/*16 wide*/,1,fp) != 1) goto fail;
+
+        for (hibyte=0;hibyte < 96;hibyte++) {
+            unsigned int i;
+            unsigned int o;
+
+            i = hibyte * 16 * 2;
+            o = (((hibyte + 0x20) * 128) + lowbyte) * 16 * 2;
+
+            for (r=0;r < 16;r++) {
+                vga.draw.font[o+(r*2)  ] = tmp[i+r+0];
+                vga.draw.font[o+(r*2)+1] = tmp[i+r+16];
+            }
+        }
+    }
+
+    LOG_MSG("FONT.ROM loaded");
+    fclose(fp);
+    return true;
+fail:
+    fclose(fp);
+    return false;
+}
+
+/* ANEX86.BMP from the Anex86 emulator.
+ * Holds the font as a giant 2048x2048 1-bit monochromatic bitmap. */
+/* We load it separately because I am uncertain whether it is legal or not to
+ * incorporate this directly into DOSBox-X. */
+void Load_Anex86_Font(const char *fontname, bool &sbcs_ok, bool &dbcs_ok) {
+    unsigned char tmp[(2048/8)*16]; /* enough for one 2048x16 row and bitmap header */
+    unsigned int hibyte,lowbyte,r;
+    unsigned int bmp_ofs;
+    FILE *fp = NULL;
+
+    /* attempt to load user-specified font file */
+    if (fontname&&*fontname) {
+        std::string name = fontname;
+        ResolvePath(name);
+        fp = fopen(name.c_str(),"rb");
+    }
+
+    /* attempt to load anex86/freecg98 font files */
+    if (!fp) {
+        fp = Try_Load_FontFiles(
+                {
+                    /* ANEX86.BMP accurate dump of actual font */
+                    "anex86.bmp",
+                    "ANEX86.bmp",
+                    "ANEX86.BMP",
+
+                    /* FREECG98.BMP free open source generated copy from system fonts */
+                    "freecg98.bmp",
+                    "FREECG98.bmp",
+                    "FREECG98.BMP",
+                }
+        );
+    }
+
+    if (!fp) {
+        LOG_MSG("PC-98 font loading: neither ANEX86.BMP nor FREECG98.BMP found");
+        return;
+    }
+
+    if (fread(tmp,14,1,fp) != 1) goto fail; // BITMAPFILEHEADER
+    if (memcmp(tmp,"BM",2) != 0) goto fail; // must be "BM"
+    bmp_ofs = host_readd((HostPt)(tmp+10)); // bOffBits
+
+    if (fread(tmp,40,1,fp) != 1) goto fail; // BITMAPINFOHEADER
+    if (host_readd((HostPt)(tmp+0)) != 40) goto fail; // biSize == 40 or else
+    if (host_readd((HostPt)(tmp+4)) != 2048) goto fail; // biWidth == 2048 or else
+    if (host_readd((HostPt)(tmp+8)) != 2048) goto fail; // biHeight == 2048 or else
+    if (host_readw((HostPt)(tmp+12)) != 1) goto fail; // biPlanes == 1 or else
+    if (host_readw((HostPt)(tmp+14)) != 1) goto fail; // biBitCount == 1 or else
+    if (host_readd((HostPt)(tmp+16)) != 0) goto fail; // biCompression == 0 or else
+
+    /* first row is 8x16 single width */
+    fseek(fp,long(bmp_ofs+((2048u-16u)*(2048u/8u))),SEEK_SET); /* arrrgh bitmaps are upside-down */
+    if (fread(tmp,(2048/8)*16,1,fp) != 1) goto fail;
+    if(!sbcs_ok) {
+        for (lowbyte=0;lowbyte < 256;lowbyte++) {
+            for (r=0;r < 16;r++) {
+                vga.draw.font[(lowbyte*16)+r] = tmp[lowbyte+((15-r/*upside-down!*/)*(2048/8))] ^ 0xFF/*ANEX86 has inverse color scheme*/;
+            }
+        }
+        sbcs_ok = true;
+    }
+    /* everything after is 16x16 fullwidth.
+     * note: 2048 / 16 = 128 */
+    if(!dbcs_ok) {
+        for (hibyte=1;hibyte < 128;hibyte++) {
+            fseek(fp,long(bmp_ofs+((2048u-(16u*hibyte)-16u)*(2048u/8u))),SEEK_SET); /* arrrgh bitmaps are upside-down */
+            if (fread(tmp,(2048/8)*16,1,fp) != 1) goto fail;
+
+            for (lowbyte=0;lowbyte < 128;lowbyte++) {
+                for (r=0;r < 16;r++) {
+                    unsigned int i;
+                    unsigned int o;
+
+                    /* NTS: fullwidth is 16x16 128 chars across.
+                     * each row of the char bitmap is TWO bytes. */
+                    i = (lowbyte*2)+((15-r/*upside-down!*/)*(2048/8));
+                    o = ((((hibyte*128)+lowbyte)*16)+r)*2;
+
+                    assert((i+2) <= sizeof(tmp));
+                    assert((o+2) <= VGA_Draw::pc98_font_size);
+
+                    vga.draw.font[o+0] = tmp[i+0] ^ 0xFF;
+                    vga.draw.font[o+1] = tmp[i+1] ^ 0xFF;
+                }
+            }
+        }
+        dbcs_ok = true;
+    }
+
+    LOG_MSG("ANEX86.BMP/FREECG98.BMP font loaded");
+    fclose(fp);
+    return;
+fail:
+    LOG_MSG("ANEX86.BMP/FREECG98.BMP invalid, ignoring");
+    fclose(fp);
+}
+
+extern VideoModeBlock PC98_Mode;
+extern uint8_t pc98_freecg_sbcs[256 * 16];
+
+void Load_JFont_As_PC98(bool &sbcs_ok, bool &dbcs_ok) {
+    unsigned int hibyte,lowbyte,r,o,i,i1,i2;
+
+    if(!sbcs_ok) {
+        for (lowbyte=0;lowbyte < 256;lowbyte++) {
+            for (r=0;r < 16;r++)
+                vga.draw.font[(lowbyte*16)+r] = pc98_freecg_sbcs[(lowbyte*16)+r];
+        }
+        sbcs_ok = true;
+    }
+    if(!dbcs_ok) {
+        for (lowbyte=33;lowbyte < 125;lowbyte++) {
+            for (hibyte=32;hibyte < 128;hibyte++) {
+                i1=(lowbyte+1)/2+(lowbyte<95?112:176);
+                i2=hibyte+(lowbyte%2?31+(hibyte/96):126);
+                i = i1 * 0x100 + i2;
+                o = ((hibyte * 128) + (lowbyte - 32)) * 16 * 2;
+                uint8_t *font = GetDbcsFont(i);
+                for (r=0;r < 32;r++) vga.draw.font[o+r] = font[r];
+            }
+        }
+        dbcs_ok = true;
+    }
+}
+
+extern bool LoadFontxFile(const char *fname, int height, bool dbcs);
+
+void Load_FontX2_As_PC98(Section_prop *section, bool &sbcs_ok, bool &dbcs_ok) {
+    unsigned int hibyte, lowbyte, r, o, i, i1, i2;
+
+    bool pc98_symbol = section->Get_bool("pc-98 fontx internal symbol");
+    Prop_path *pathprop = section->Get_path("pc-98 fontx sbcs");
+    if(pathprop) {
+        std::string path = pathprop->realpath;
+        ResolvePath(path);
+        if(LoadFontxFile(path.c_str(), 16, false)) {
+            uint8_t *font = GetSbcsFont(0);
+            memcpy(vga.draw.font, font, 16 * 256);
+            bool flag = true;
+            // In the case of a normal FONTX2 file for DOS/V, character codes 80h to AFh are empty.
+            // For FONTX2 files created using MKXFNT98.EXE, character codes 80h to AFh are not empty.
+            for(r = 0x80 * 16 ; r < 0xa0 * 16 ; r++) {
+                if(font[r] != 0) {
+                    flag = false;
+                    break;
+                }
+            }
+            // When judged as a FONTX2 file for DOS/V, character codes 00h to 1Fh, 80h to AFh,
+            // and E0h to FFh use font data for PC-98.
+            if(flag || pc98_symbol) {
+                memcpy(vga.draw.font, &pc98_freecg_sbcs, 0x20 * 16);
+                memcpy(&vga.draw.font[0x80 * 16], &pc98_freecg_sbcs[0x80 * 16], 0x20 * 16);
+                memcpy(&vga.draw.font[0xe0 * 16], &pc98_freecg_sbcs[0xe0 * 16], 0x20 * 16);
+            }
+            sbcs_ok = true;
+        }
+    }
+    pathprop = section->Get_path("pc-98 fontx dbcs");
+    if(pathprop) {
+        std::string path = pathprop->realpath;
+        ResolvePath(path);
+        if(LoadFontxFile(path.c_str(), 16, true)) {
+            uint8_t *font = GetDbcsFont(0x8645);
+            bool fontx98_flag = true;
+            bool empty_flag = true;
+            for(r = 0 ; r < 32 ; r++) {
+                if(font[r] != 0) {
+                    empty_flag = false;
+                    if(r >= 16) {
+                        fontx98_flag = false;
+                    }
+                }
+            }
+            for(lowbyte = 33 ; lowbyte < 125 ; lowbyte++) {
+                for(hibyte = 32 ; hibyte < 128 ; hibyte++) {
+                    i1 = (lowbyte + 1) / 2 + (lowbyte < 95 ? 112 : 176);
+                    i2 = hibyte + (lowbyte % 2 ? 31 + (hibyte / 96) : 126);
+                    i = i1 * 0x100 + i2;
+                    o = ((hibyte * 128) + (lowbyte - 32)) * 16 * 2;
+                    if(i >= 0x8640 && i <= 0x868f && (empty_flag || pc98_symbol)) {
+                        // Use internal font data for 2byte hankaku characters.
+                        jfont_cache_dbcs_16[i] = 0;
+                    }
+                    font = GetDbcsFont(i);
+                    if(i >= 0x8640 && i <= 0x868f && fontx98_flag) {
+                        // For FONTX2 files created with MKXFNT98.EXE,
+                        // the data format of 2byte hankaku characters is different.
+                        for(r = 0 ; r < 16 ; r++) vga.draw.font[o + r * 2] = font[r];
+                    } else {
+                        memcpy(&vga.draw.font[o], font, 32);
+                    }
+                }
+            }
+            dbcs_ok = true;
+        }
+    }
+}
+
+void INT10_EnterPC98(Section *sec) {
+    (void)sec;//UNUSED
+    /* deprecated */
+}
+
 RealPt GetSystemBiosINT10Vector(void) {
     if (call_10 != 0)
         return CALLBACK_RealPointer(call_10);
@@ -803,29 +1772,200 @@ RealPt GetSystemBiosINT10Vector(void) {
         return 0;
 }
 
+Bitu INT10_AX_GetCRTBIOSMode(void) {
+	if (!IS_JEGA_ARCH) return 0x01;
+	if (real_readb(BIOSMEM_AX_SEG, BIOSMEM_AX_JPNSTATUS) & 0x80) return 0x51;//if in US mode
+	else return 0x01;
+}
+
+bool INT10_AX_SetCRTBIOSMode(Bitu mode) {
+	if (!IS_JEGA_ARCH) return false;
+	uint8_t tmp = real_readb(BIOSMEM_AX_SEG, BIOSMEM_AX_JPNSTATUS);
+	switch (mode) {
+		//Todo: verify written value
+	case 0x01:
+		real_writeb(BIOSMEM_AX_SEG, BIOSMEM_AX_JPNSTATUS, tmp & 0x7F);
+		LOG(LOG_INT10, LOG_NORMAL)("AX CRT BIOS has been set to US mode.");
+		INT10_SetVideoMode(0x03);
+		return true;
+		/* -------------------SET to JP mode in CRT BIOS -------------------- */
+	case 0x51:
+		real_writeb(BIOSMEM_AX_SEG, BIOSMEM_AX_JPNSTATUS, tmp | 0x80);
+		LOG(LOG_INT10, LOG_NORMAL)("AX CRT BIOS has been set to JP mode.");
+		//		Mouse_BeforeNewVideoMode(true);
+		// change to the default video mode (03h) with vram cleared
+		INT10_SetVideoMode(0x03);
+		//		Mouse_AfterNewVideoMode(true);;
+		return true;
+	default:
+		return false;
+	}
+}
+Bitu INT16_AX_GetKBDBIOSMode(void) {
+	if (!IS_JEGA_ARCH) return 0x01;
+	if (real_readb(BIOSMEM_AX_SEG, BIOSMEM_AX_JPNSTATUS) & 0x40) return 0x51;//if in US mode
+	else return 0x01;
+}
+
+bool INT16_AX_SetKBDBIOSMode(Bitu mode) {
+	if (!IS_JEGA_ARCH) return false;
+	uint8_t tmp = real_readb(BIOSMEM_AX_SEG, BIOSMEM_AX_JPNSTATUS);
+	switch (mode) {
+		//Todo: verify written value
+	case 0x01:
+		real_writeb(BIOSMEM_AX_SEG, BIOSMEM_AX_JPNSTATUS, tmp & 0xBF);
+		LOG(LOG_INT10, LOG_NORMAL)("AX KBD BIOS has been set to US mode.");
+		return true;
+	case 0x51:
+		real_writeb(BIOSMEM_AX_SEG, BIOSMEM_AX_JPNSTATUS, tmp | 0x40);
+		LOG(LOG_INT10, LOG_NORMAL)("AX KBD BIOS has been set to JP mode.");
+		return true;
+	default:
+		return false;
+	}
+}
+
+extern bool VGA_BIOS_use_rom;
+
 void INT10_Startup(Section *sec) {
     (void)sec;//UNUSED
 	LOG(LOG_MISC,LOG_DEBUG)("INT 10h reinitializing");
 
-    INT10_InitVGA();
-    /* Setup the INT 10 vector */
-    call_10=CALLBACK_Allocate();
-    CALLBACK_Setup(call_10,&INT10_Handler,CB_IRET,"Int 10 video");
-    RealSetVec(0x10,CALLBACK_RealPointer(call_10));
-    //Init the 0x40 segment and init the datastructures in the video rom area
-    INT10_SetupRomMemory();
-    INT10_Seg40Init();
-    INT10_SetupBasicVideoParameterTable();
+    Section_prop * video_section = static_cast<Section_prop *>(control->GetSection("video"));
 
-    LOG(LOG_MISC,LOG_DEBUG)("INT 10: VGA bios used %d / %d memory",(int)int10.rom.used,(int)VGA_BIOS_Size);
-    if (int10.rom.used > VGA_BIOS_Size) /* <- this is fatal, it means the Setup() functions scrozzled over the adjacent ROM or RAM area */
-        E_Exit("VGA BIOS size too small %u > %u",(unsigned int)int10.rom.used,(unsigned int)VGA_BIOS_Size);
+	vesa_set_display_vsync_wait = video_section->Get_int("vesa set display vsync");
+	vesa_bank_switch_window_range_check = video_section->Get_bool("vesa bank switching window range check");
+	vesa_bank_switch_window_mirror = video_section->Get_bool("vesa bank switching window mirroring");
+	vesa_zero_on_get_information = video_section->Get_bool("vesa zero buffer on get information");
+	unmask_irq0_on_int10_setmode = video_section->Get_bool("unmask timer on int 10 setmode");
+	int16_unmask_irq1_on_read = static_cast<Section_prop *>(control->GetSection("dosbox"))->Get_bool("unmask keyboard on int 16 read");
+	int16_ah_01_cf_undoc = static_cast<Section_prop *>(control->GetSection("dosbox"))->Get_bool("int16 keyboard polling undocumented cf behavior");
+	int10_vga_bios_vector = video_section->Get_bool("int 10h points at vga bios");
+	int size_override = video_section->Get_int("vga bios size override");
 
-    if (VGA_BIOS_Size > 0) {
-        LOG(LOG_MISC,LOG_DEBUG)("VGA BIOS occupies segment 0x%04x-0x%04x",(int)VGA_BIOS_SEG,(int)VGA_BIOS_SEG_END-1);
-        if (!MEM_map_ROM_physmem(0xC0000,0xC0000+VGA_BIOS_Size-1))
-            LOG(LOG_MISC,LOG_WARN)("INT 10 video: unable to map BIOS");
+	Section_prop * pc98_section = static_cast<Section_prop *>(control->GetSection("pc98"));
+	bool try_font_rom = pc98_section->Get_bool("pc-98 try font rom");
+	const char *anex86_font = pc98_section->Get_string("pc-98 anex86 font");
+
+    if (!IS_PC98_ARCH) {
+        if (!VGA_BIOS_use_rom) {
+            INT10_InitVGA();
+            if (IS_TANDY_ARCH) SetupTandyBios();
+            /* Setup the INT 10 vector */
+            call_10=CALLBACK_Allocate();
+            CALLBACK_Setup(call_10,&INT10_Handler,CB_IRET,"Int 10 video");
+            RealSetVec(0x10,CALLBACK_RealPointer(call_10));
+            //Init the 0x40 segment and init the datastructures in the video rom area
+            INT10_SetupRomMemory();
+            INT10_Seg40Init();
+            INT10_SetupBasicVideoParameterTable();
+
+            LOG(LOG_MISC,LOG_DEBUG)("INT 10: VGA bios used %d / %d memory",(int)int10.rom.used,(int)VGA_BIOS_Size);
+            if (int10.rom.used > VGA_BIOS_Size && size_override > -512) /* <- this is fatal, it means the Setup() functions scrozzled over the adjacent ROM or RAM area */
+                E_Exit("VGA BIOS size too small %u > %u",(unsigned int)int10.rom.used,(unsigned int)VGA_BIOS_Size);
+        }
+
+	/* If machine=vgaonly, make a dummy stub routine at 0xF000:0xF065 if the user is using the stock IBM VGA ROM BIOS.
+	 * It calls INT 42h for unknown functions. INT 42h is NOT the previous INT 10h handler but is a hardcoded address
+	 * specific to VGA-based IBM PCs of the time period. */
+	if (IS_VGA_ARCH && svgaCard == SVGA_None && VGA_BIOS_use_rom) {
+		LOG(LOG_MISC,LOG_DEBUG)("Creating dummy IBM BIOS INT 10h stub for VGA BIOS ROM image at F000:F065");
+		// TODO: This may have to identify the ROM image by file name in case other ROM images have other
+		//       specific requirements or hardcoded addresses.
+		PhysPt base = ROMBIOS_GetMemory(3,"IBM BIOS dummy INT 10h stub for VGA BIOS",/*align*/1,0xFF065); /* 0xF000:0xF065 */
+		phys_writew(base+0,0xC031);		// XOR AX,AX
+		phys_writeb(base+2,0xCF);		// IRET
+	}
+
+        /* NTS: Uh, this does seem bass-ackwards... INT 10h making the VGA BIOS appear. Can we refactor this a bit? */
+        if (VGA_BIOS_Size > 0) {
+            LOG(LOG_MISC,LOG_DEBUG)("VGA BIOS occupies segment 0x%04x-0x%04x",(int)VGA_BIOS_SEG,(int)VGA_BIOS_SEG_END-1);
+            if (!MEM_map_ROM_physmem(0xC0000,0xC0000+VGA_BIOS_Size-1))
+                LOG(LOG_MISC,LOG_WARN)("INT 10 video: unable to map BIOS");
+        }
+        else {
+            LOG(LOG_MISC,LOG_DEBUG)("Not mapping VGA BIOS");
+        }
+
+        INT10_SetVideoMode(0x3);
+        SetTrueVideoMode(0x03);
+    }
+    else {
+        /* load PC-98 character ROM data, if possible */
+        {
+            /* We can use FONT.ROM as generated by T98Tools */
+            bool sbcs_ok = try_font_rom?Load_FONT_ROM():false;
+            bool dbcs_ok = sbcs_ok;
+             /* We can use FONTX2 font file */
+            if(!sbcs_ok) Load_FontX2_As_PC98(pc98_section, sbcs_ok, dbcs_ok);
+            /* We can use ANEX86.BMP from the Anex86 emulator */
+            if(!sbcs_ok || !dbcs_ok) Load_Anex86_Font(anex86_font, sbcs_ok, dbcs_ok);
+            /* Failing all else we can use the internal FREECG 8x16 font and default Japanese font to show text on the screen. */
+            if(!sbcs_ok || !dbcs_ok) Load_JFont_As_PC98(sbcs_ok, dbcs_ok);
+        }
+
+        CurMode = &PC98_Mode;
+
+        /* FIXME: This belongs in MS-DOS kernel init, because these reside in the CON driver */
+        /* Some PC-98 game behavior seems to suggest the BIOS data area stretches all the way from segment 0x40:0x00 to segment 0x7F:0x0F inclusive.
+         * Compare that to IBM PC platform, where segment fills only 0x40:0x00 to 0x50:0x00 inclusive and extra state is held in the "Extended BIOS Data Area".
+         */
+
+        real_writeb(0x60,0x8A,1); /* kanji/graph mode */
+        real_writeb(0x60,0x8B,' '); /* kanji/graph mode indicator */
+        real_writeb(0x60,0x8C,' '); /* function row mode 2 indicator */
+
+        /* number of text rows on the screen.
+         * Touhou Project will not clear/format the text layer properly without this variable. */
+        real_writeb(0x60,0x110,0); /* cursor position Y coordinate */
+        real_writeb(0x60,0x111,1); /* function definition display status flag */
+        real_writeb(0x60,0x112,25 - 1 - 1); /* scroll range lower limit (usually 23 when function key row is visible) */
+        real_writeb(0x60,0x113,1); /* normal 25 lines */
+        real_writeb(0x60,0x114,0xE1); /* content erase attribute */
+
+        real_writeb(0x60,0x119,0x20); /* content erase character */
+
+        real_writeb(0x60,0x11B,0x01); /* cursor displayed */
+        real_writeb(0x60,0x11C,0x00); /* cursor position X coordinate */
+        real_writeb(0x60,0x11D,0xE1); /* content display attribute */
+        real_writeb(0x60,0x11E,0x00); /* scroll range upper limit (usually 0) */
+        real_writeb(0x60,0x11F,0x01); /* scrolling speed is normal */
+
+        /* init text RAM */
+        for (unsigned int i=0;i < 0x1FE0;i += 2) {
+            mem_writew(0xA0000+i,0);
+            mem_writeb(0xA2000+i,0xE1);
+        }
+        /* clear graphics RAM */
+        for (unsigned int i=0;i < 0x8000;i += 2) {
+            mem_writew(0xA8000+i,0);
+            mem_writew(0xB0000+i,0);
+            mem_writew(0xB8000+i,0);
+            mem_writew(0xE0000+i,0);
+        }
+    }
+}
+
+void INT10_Init() {
+}
+
+//save state support
+namespace
+{
+class SerializeInt10 : public SerializeGlobalPOD
+{
+public:
+    SerializeInt10() : SerializeGlobalPOD("Int10")
+    {
+        registerPOD(int10);
+        //registerPOD(CurMode);
+        //registerPOD(call_10);
+        //registerPOD(warned_ff);
     }
 
-    INT10_SetVideoMode(0x3);
+	 //   virtual void setBytes(std::istream& stream)
+    //{
+      //  SerializeGlobalPOD::setBytes(stream);
+		//}
+} dummy;
 }

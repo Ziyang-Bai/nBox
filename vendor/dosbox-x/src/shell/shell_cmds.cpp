@@ -1,5 +1,3 @@
-/* Modified for nBOX-X on 2026-12-18. */
-
 /*
  *  Copyright (C) 2002-2021  The DOSBox Team
  *
@@ -33,7 +31,6 @@
 #include "pic.h"
 #include "keyboard.h"
 #include "timer.h"
-#include <SDL_timer.h>
 #include "../ints/int10.h"
 #include <time.h>
 #include <assert.h>
@@ -42,39 +39,61 @@
 #include "support.h"
 #include "control.h"
 #include "paging.h"
+#include "menu.h"
+#include "jfont.h"
+#include "render.h"
 #include <algorithm>
 #include <cstring>
 #include <cctype>
 #include <cstdlib>
 #include <vector>
 #include <string>
+#include "sdlmain.h"
+#include "menudef.h"
+#include "build_timestamp.h"
+#include "version_string.h"
 
+#include <output/output_ttf.h>
+
+#if defined(_MSC_VER)
+# pragma warning(disable:4244) /* const fmath::local::uint64_t to double possible loss of data */
+#endif
 
 SHELL_Cmd cmd_list[]={
 {	"DIR",			0,		&DOS_Shell::CMD_DIR,		"SHELL_CMD_DIR_HELP"},
 {	"CD",			0,		&DOS_Shell::CMD_CHDIR,		"SHELL_CMD_CHDIR_HELP"},
+#if !defined(OSFREE)
 {	"ALIAS",		1,		&DOS_Shell::CMD_ALIAS,		"SHELL_CMD_ALIAS_HELP"},
 {	"ASSOC",		1,		&DOS_Shell::CMD_ASSOC,		"SHELL_CMD_ASSOC_HELP"},
 {	"ATTRIB",		1,		&DOS_Shell::CMD_ATTRIB,		"SHELL_CMD_ATTRIB_HELP"},
 {	"BREAK",		1,		&DOS_Shell::CMD_BREAK,		"SHELL_CMD_BREAK_HELP"},
+#endif
 {	"CALL",			1,		&DOS_Shell::CMD_CALL,		"SHELL_CMD_CALL_HELP"},
 {	"CHDIR",		1,		&DOS_Shell::CMD_CHDIR,		"SHELL_CMD_CHDIR_HELP"},
+#if !defined(OSFREE)
 //{	"CHOICE",		1,		&DOS_Shell::CMD_CHOICE,		"SHELL_CMD_CHOICE_HELP"}, // CHOICE as a program (Z:\DOS\CHOICE.COM) instead of shell command
 {	"CLS",			0,		&DOS_Shell::CMD_CLS,		"SHELL_CMD_CLS_HELP"},
 {	"COPY",			0,		&DOS_Shell::CMD_COPY,		"SHELL_CMD_COPY_HELP"},
+{	"CHCP",			1,		&DOS_Shell::CMD_CHCP,		"SHELL_CMD_CHCP_HELP"},
 //{	"COUNTRY",		1,		&DOS_Shell::CMD_COUNTRY,	"SHELL_CMD_COUNTRY_HELP"}, // COUNTRY as a program (Z:\SYSTEM\COUNTRY.COM) instead of shell command
 {	"CTTY",			1,		&DOS_Shell::CMD_CTTY,		"SHELL_CMD_CTTY_HELP"},
 {	"DATE",			0,		&DOS_Shell::CMD_DATE,		"SHELL_CMD_DATE_HELP"},
 {	"DEL",			0,		&DOS_Shell::CMD_DELETE,		"SHELL_CMD_DELETE_HELP"},
 //{	"DELTREE",		1,		&DOS_Shell::CMD_DELTREE,	"SHELL_CMD_DELTREE_HELP"}, // DELTREE as a program (Z:\DOS\DELTREE.EXE) instead of shell command
+#endif
 {	"ECHO",			0,		&DOS_Shell::CMD_ECHO,		"SHELL_CMD_ECHO_HELP"},
+#if !defined(OSFREE)
 {	"ERASE",		1,		&DOS_Shell::CMD_DELETE,		"SHELL_CMD_DELETE_HELP"},
+#endif
 {	"EXIT",			0,		&DOS_Shell::CMD_EXIT,		"SHELL_CMD_EXIT_HELP"},
 {	"FOR",			1,		&DOS_Shell::CMD_FOR,		"SHELL_CMD_FOR_HELP"},
 {	"GOTO",			1,		&DOS_Shell::CMD_GOTO,		"SHELL_CMD_GOTO_HELP"},
+#if !defined(OSFREE)
 //{	"HELP",			1,		&DOS_Shell::CMD_HELP,		"SHELL_CMD_HELP_HELP"}, // HELP as a program (Z:\SYSTEM\HELP.COM) instead of shell command
 {	"HISTORY",		1,		&DOS_Shell::CMD_HISTORY,	"SHELL_CMD_HISTORY_HELP"},
+#endif
 {	"IF",			1,		&DOS_Shell::CMD_IF,			"SHELL_CMD_IF_HELP"},
+#if !defined(OSFREE)
 {	"LFNFOR",		1,		&DOS_Shell::CMD_LFNFOR,		"SHELL_CMD_LFNFOR_HELP"},
 {	"LH",			1,		&DOS_Shell::CMD_LOADHIGH,	"SHELL_CMD_LOADHIGH_HELP"},
 {	"LOADHIGH",		1,		&DOS_Shell::CMD_LOADHIGH,	"SHELL_CMD_LOADHIGH_HELP"},
@@ -86,12 +105,16 @@ SHELL_Cmd cmd_list[]={
 {	"PAUSE",		1,		&DOS_Shell::CMD_PAUSE,		"SHELL_CMD_PAUSE_HELP"},
 {	"PROMPT",		0,		&DOS_Shell::CMD_PROMPT,		"SHELL_CMD_PROMPT_HELP"},
 {	"RD",			0,		&DOS_Shell::CMD_RMDIR,		"SHELL_CMD_RMDIR_HELP"},
+#endif
 {	"REM",			1,		&DOS_Shell::CMD_REM,		"SHELL_CMD_REM_HELP"},
+#if !defined(OSFREE)
 {	"REN",			0,		&DOS_Shell::CMD_RENAME,		"SHELL_CMD_RENAME_HELP"},
 {	"RENAME",		1,		&DOS_Shell::CMD_RENAME,		"SHELL_CMD_RENAME_HELP"},
 {	"RMDIR",		1,		&DOS_Shell::CMD_RMDIR,		"SHELL_CMD_RMDIR_HELP"},
+#endif
 {	"SET",			1,		&DOS_Shell::CMD_SET,		"SHELL_CMD_SET_HELP"},
 {	"SHIFT",		1,		&DOS_Shell::CMD_SHIFT,		"SHELL_CMD_SHIFT_HELP"},
+#if !defined(OSFREE)
 {	"SUBST",		1,		&DOS_Shell::CMD_SUBST,		"SHELL_CMD_SUBST_HELP"},
 {	"TIME",			0,		&DOS_Shell::CMD_TIME,		"SHELL_CMD_TIME_HELP"},
 {	"TRUENAME",		1,		&DOS_Shell::CMD_TRUENAME,	"SHELL_CMD_TRUENAME_HELP"},
@@ -99,8 +122,19 @@ SHELL_Cmd cmd_list[]={
 {	"VER",			0,		&DOS_Shell::CMD_VER,		"SHELL_CMD_VER_HELP"},
 {	"VERIFY",		1,		&DOS_Shell::CMD_VERIFY,		"SHELL_CMD_VERIFY_HELP"},
 {	"VOL",			0,		&DOS_Shell::CMD_VOL,		"SHELL_CMD_VOL_HELP"},
+#endif
 {	"POPD",			1,		&DOS_Shell::CMD_POPD,		"SHELL_CMD_POPD_HELP"},
 {	"PUSHD",		1,		&DOS_Shell::CMD_PUSHD,		"SHELL_CMD_PUSHD_HELP"},
+#if !defined(OSFREE)
+# if C_DEBUG
+// Additional commands for debugging purposes in DOSBox-X
+{	"DEBUGBOX",		1,		&DOS_Shell::CMD_DEBUGBOX,	"SHELL_CMD_DEBUGBOX_HELP"},
+//{	"INT2FDBG",		1,		&DOS_Shell::CMD_INT2FDBG,	"SHELL_CMD_INT2FDBG_HELP"}, // INT2FDBG as a program (Z:\DEBUG\INT2FDBG.COM) instead of shell command
+# endif
+// Advanced commands specific to DOSBox-X
+//{	"ADDKEY",		1,		&DOS_Shell::CMD_ADDKEY,		"SHELL_CMD_ADDKEY_HELP"}, // ADDKEY as a program (Z:\BIN\ADDKEY.COM) instead of shell command
+{	"DX-CAPTURE",		1,		&DOS_Shell::CMD_DXCAPTURE,	"SHELL_CMD_DXCAPTURE_HELP"},
+#endif
 { nullptr, 0, nullptr, nullptr }
 };
 
@@ -109,15 +143,32 @@ const char *GetCmdName(int i) {
     return i>n?NULL:cmd_list[i].name;
 }
 
-extern bool date_host_forced, usecon, outcon, rsize, sync_time, manualtime, inshell, noassoc, dotype;
+extern int enablelfn, lfn_filefind_handle, file_access_tries, lastmsgcp;
+extern bool date_host_forced, usecon, outcon, rsize, autoboxdraw, dbcs_sbcs, sync_time, manualtime, inshell, noassoc, dotype, loadlang, chinasea;
 extern unsigned long freec;
 extern uint8_t DOS_GetAnsiAttr(void);
-extern uint16_t countryNo;
-extern bool DOS_SetAnsiAttr(uint8_t attr);
-extern void DOS_SetCountry(uint16_t countryNo);
+extern uint16_t countryNo, altcp_to_unicode[256];
+extern bool isDBCSCP(), isKanji1(uint8_t chr), shiftjis_lead_byte(int c), TTF_using(void), Network_IsNetworkResource(const char * filename);
+extern bool CheckBoxDrawing(uint8_t c1, uint8_t c2, uint8_t c3, uint8_t c4), GFX_GetPreventFullscreen(void), DOS_SetAnsiAttr(uint8_t attr);
+extern bool systemmessagebox(char const * aTitle, char const * aMessage, char const * aDialogType, char const * aIconType, int aDefaultButton);
+extern void Load_Language(std::string name), GetExpandedPath(std::string &path);
+extern void MAPPER_AutoType(std::vector<std::string> &sequence, const uint32_t wait_ms, const uint32_t pace_ms, bool choice);
+extern void DOS_SetCountry(uint16_t countryNo), DOSV_FillScreen(void);
+void clearFontCache(void);
+std::string GetDOSBoxXPath(bool withexe=false);
+Bitu DOS_ChangeCodepage(int32_t codepage, const char* codepagefile);
+bool CheckDBCSCP(int32_t codepage), SwitchLanguage(int oldcp, int newcp, bool confirm);
+void makestdcp950table(), makeseacp951table();
+#if C_OPENGL
+bool OpenGL_using(void);
+#endif
+void UpdateSDLDrawTexture();
 extern char char_yes, char_no;
 
 DOS_Device* DOS_GetCONDevice(void);
+
+static int32_t lastsetcp = 0;
+bool CHCP_changed = false;
 
 /* support functions */
 static char empty_char = 0;
@@ -152,7 +203,7 @@ static char* ExpandDot(char*args, char* buffer , size_t bufsize, bool expand) {
 
 static char* ExpandDotMore(char*args, char* buffer , size_t bufsize) {
 	char * find_last;
-	find_last=strrchr(args,'\\');
+	find_last=strrchr_dbcs(args,'\\');
 	if (find_last!=NULL) find_last++;
 	if (find_last!=NULL && *find_last == '.') {
 		if(*(find_last+1) == 0){
@@ -175,6 +226,43 @@ static char* ExpandDotMore(char*args, char* buffer , size_t bufsize) {
 	else safe_strncpy(buffer, args, bufsize);
 	return buffer;
 }
+
+bool DOS_Shell::CheckConfig(char* cmd_in,char*line) {
+	bool quote=false;
+	if (strlen(cmd_in)>2&&cmd_in[0]=='"'&&cmd_in[strlen(cmd_in)-1]=='"') {
+		cmd_in[strlen(cmd_in)-1]=0;
+		cmd_in++;
+		quote=true;
+	}
+	Section* test = control->GetSectionFromProperty(cmd_in);
+	if(!test) return false;
+	if(line && !line[0]) {
+		std::string val = test->GetPropValue(cmd_in);
+		if(val != NO_SUCH_PROPERTY) WriteOut("%s\n",val.c_str());
+		return true;
+	}
+	char newcom[1024]; newcom[0] = 0; strcpy(newcom,"z:\\system\\config -set ");
+	if (line != NULL) {
+		line=trim(line);
+		if (*line=='=') line=trim(++line);
+		if (line[0]=='"'&&line[strlen(line)-1]=='"') {
+			line[strlen(line)-1]=0;
+			line++;
+			quote=true;
+		}
+		if (quote) strcat(newcom,"\"");
+		strcat(newcom,test->GetName());	strcat(newcom," ");
+		strcat(newcom,cmd_in);
+		strcat(newcom, "=");
+		strcat(newcom, line);
+		if (quote) strcat(newcom,"\"");
+	} else
+		E_Exit("'line' in CheckConfig is NULL");
+	DoCommand(newcom);
+	return true;
+}
+
+bool enable_config_as_shell_commands = false;
 
 bool DOS_Shell::execute_shell_cmd(char *name, char *arguments) {
 	// SHELL_Cmd shell_cmd = {}; /* unused */
@@ -222,7 +310,7 @@ __do_command_begin:
 	if (strlen(cmd_buffer)==0) {
         if(strlen(line) && line[0] == '/') {
             // MS-DOS writes this message to CON device regardless of redirections
-            WriteCON(formatString(MSG_Get("SHELL_EXECUTE_ILLEGAL_COMMAND"), line).c_str());
+            WriteCON(formatString(MSG_Get("SHELL_EXECUTE_ILLEGAL_COMMAND"), line).c_str(), isDBCSCP());
         }
 		return;
 	}
@@ -241,8 +329,8 @@ __do_command_begin:
 	/* This isn't an internal command execute it */
 	char ldir[CROSS_LEN], *p=ldir;
 	if (strchr(cmd_buffer,'\"')&&DOS_GetSFNPath(cmd_buffer,ldir,false)) {
-		if (!strchr(cmd_buffer, '\\') && strrchr(ldir, '\\'))
-			p=strrchr(ldir, '\\')+1;
+		if (!strchr_dbcs(cmd_buffer, '\\') && strrchr_dbcs(ldir, '\\'))
+			p=strrchr_dbcs(ldir, '\\')+1;
 		if (uselfn&&strchr(p, ' ')&&!DOS_FileExists(("\""+std::string(p)+"\"").c_str())) {
 			bool append=false;
 			if (DOS_FileExists(("\""+std::string(p)+".COM\"").c_str())) {append=true;strcat(p, ".COM");}
@@ -253,8 +341,18 @@ __do_command_begin:
 		if(Execute(p,line)) return;
 	} else
 		if(Execute(cmd_buffer,line)) return;
+	if(enable_config_as_shell_commands && CheckConfig(cmd_buffer,line)) return;
+	std::string errhandler = static_cast<Section_prop *>(control->GetSection("dos"))->Get_string("badcommandhandler");
+	if (errhandler.size()&&!noassoc) {
+		noassoc=true;
+		LOG_MSG("errhandler %s line %s\n", errhandler.c_str(), origin_cmd_line.c_str());
+		DoCommand((char *)(errhandler+" "+origin_cmd_line).c_str());
+		noassoc=false;
+	}
+    else {
         // MS-DOS writes this message to CON device regardless of redirections
-        WriteCON(formatString(MSG_Get("SHELL_EXECUTE_ILLEGAL_COMMAND"), cmd_buffer).c_str());
+        WriteCON(formatString(MSG_Get("SHELL_EXECUTE_ILLEGAL_COMMAND"), cmd_buffer).c_str(), isDBCSCP());
+    }
 }
 
 DOS_COMMAND_TYPE DOS_Shell::DOS_IsShellCommand(const char* name)
@@ -283,6 +381,135 @@ DOS_COMMAND_TYPE DOS_Shell::DOS_IsShellCommand(const char* name)
 		return; \
 	}
 
+#if C_DEBUG
+extern Bitu int2fdbg_hook_callback;
+static Bitu INT2FDBG_Handler(void) {
+	if (reg_ax == 0x1605) { /* Windows init broadcast */
+		int patience = 500;
+		Bitu st_seg,st_ofs;
+
+		LOG_MSG("INT 2Fh debug hook: Caught Windows init broadcast results (ES:BX=%04x:%04x DS:SI=%04x:%04x CX=%04x DX=%04x DI=%04x)\n",
+			SegValue(es),reg_bx,
+			SegValue(ds),reg_si,
+			reg_cx,reg_dx,reg_di);
+
+		st_seg = SegValue(es);
+		st_ofs = reg_bx;
+		while (st_seg != 0 || st_ofs != 0) {
+			unsigned char v_major,v_minor;
+			Bitu st_seg_next,st_ofs_next;
+			Bitu idrc_seg,idrc_ofs;
+			Bitu vdev_seg,vdev_ofs;
+			Bitu name_seg,name_ofs;
+			char devname[64];
+			PhysPt st_o;
+
+			if (--patience <= 0) {
+				LOG_MSG("**WARNING: Chain is too long. Something might have gotten corrupted\n");
+				break;
+			}
+
+			st_o = PhysMake(st_seg,st_ofs);
+			/* +0x00: Major, minor version of info structure
+			 * +0x02: pointer to next startup info structure or 0000:0000
+			 * +0x06: pointer to ASCIIZ name of virtual device or 0000:0000
+			 * +0x0A: virtual device ref data (pointer to?? or actual data??) or 0000:0000
+			 * +0x0E: pointer to instance data records or 0000:0000
+			 * Windows 95 or later (v4.0+):
+			 * +0x12: pointer to optionally-instanced data records or 0000:0000 */
+			v_major = mem_readb(st_o+0x00);
+			v_minor = mem_readb(st_o+0x01);
+			st_seg_next = mem_readw(st_o+0x02+2);
+			st_ofs_next = mem_readw(st_o+0x02+0);
+			name_ofs = mem_readw(st_o+0x06+0);
+			name_seg = mem_readw(st_o+0x06+2);
+			vdev_ofs = mem_readw(st_o+0x0A+0);
+			vdev_seg = mem_readw(st_o+0x0A+2);
+			idrc_ofs = mem_readw(st_o+0x0A+4);	/* FIXME: 0x0E+0 and 0x0E+2 generates weird compiler error WTF?? */
+			idrc_seg = mem_readw(st_o+0x0A+6);
+
+			{
+				devname[0] = 0;
+				if (name_seg != 0 || name_ofs != 0) {
+					unsigned char c;
+					unsigned int i;
+					PhysPt scan;
+
+					scan = PhysMake(name_seg,name_ofs);
+					for (i=0;i < 63 && (c=mem_readb(scan++)) != 0;) devname[i++] = (char)c;
+					devname[i] = 0;
+				}
+			}
+
+			LOG_MSG(" >> Version %u.%u\n",v_major,v_minor);
+			LOG_MSG("    Next entry at %04x:%04x\n",(int)st_seg_next,(int)st_ofs_next);
+			LOG_MSG("    Virtual device name: %04x:%04x '%s'\n",(int)name_seg,(int)name_ofs,devname);
+			LOG_MSG("    Virtual dev ref data: %04x:%04x\n",(int)vdev_seg,(int)vdev_ofs);
+			LOG_MSG("    Instance data records: %04x:%04x\n",(int)idrc_seg,(int)idrc_ofs);
+
+			st_seg = st_seg_next;
+			st_ofs = st_ofs_next;
+		}
+
+		LOG_MSG("----END CHAIN\n");
+	}
+
+	return CBRET_NONE;
+}
+
+void Int2fhook() {
+    uint32_t old_int2Fh;
+    PhysPt w;
+
+    int2fdbg_hook_callback = CALLBACK_Allocate();
+    CALLBACK_Setup(int2fdbg_hook_callback,&INT2FDBG_Handler,CB_IRET,"INT 2Fh DBG callback");
+
+    /* record old vector, set our new vector */
+    old_int2Fh = RealGetVec(0x2f);
+    w = CALLBACK_PhysPointer(int2fdbg_hook_callback);
+    RealSetVec(0x2f,CALLBACK_RealPointer(int2fdbg_hook_callback));
+
+    /* overwrite the callback with code to chain the call down, then invoke our callback on the way back up: */
+
+    /* first, chain to the previous INT 15h handler */
+    phys_writeb(w++,(uint8_t)0x9C);					//PUSHF
+    phys_writeb(w++,(uint8_t)0x9A);					//CALL FAR <address>
+    phys_writew(w,(uint16_t)(old_int2Fh&0xFFFF)); w += 2;		//offset
+    phys_writew(w,(uint16_t)((old_int2Fh>>16)&0xFFFF)); w += 2;	//seg
+
+    /* then, having returned from it, invoke our callback */
+    phys_writeb(w++,(uint8_t)0xFE);					//GRP 4
+    phys_writeb(w++,(uint8_t)0x38);					//Extra Callback instruction
+    phys_writew(w,(uint16_t)int2fdbg_hook_callback); w += 2;		//The immediate word
+
+    /* return */
+    phys_writeb(w++,(uint8_t)0xCF);					//IRET
+}
+
+/* NTS: I know I could just modify the DOS kernel's INT 2Fh code to receive the init call,
+ *      the problem is that at that point, the registers do not yet contain anything interesting.
+ *      all the interesting results of the call are added by TSRs on the way back UP the call
+ *      chain. The purpose of this program therefore is to hook INT 2Fh on the other end
+ *      of the call chain so that we can see the results just before returning INT 2Fh back
+ *      to WIN.COM */
+void DOS_Shell::CMD_INT2FDBG(char * args) {
+	//HELP("INT2FDBG");
+    while (*args == ' ') args++;
+
+	/* TODO: Allow /U to remove INT 2Fh hook */
+	if (ScanCMDBool(args,"I")) {
+		if (int2fdbg_hook_callback == 0) {
+			Int2fhook();
+			LOG_MSG("INT 2Fh debugging hook set\n");
+			WriteOut("INT 2Fh hook has been set.\n");
+		} else
+			WriteOut("INT 2Fh hook was already set up.\n");
+	} else if (*args)
+		WriteOut(MSG_Get("SHELL_INVALID_PARAMETER"), args);
+}
+#endif
+
+#if !defined(OSFREE)
 void DOS_Shell::CMD_BREAK(char * args) {
 	HELP("BREAK");
 	args = trim(args);
@@ -295,19 +522,25 @@ void DOS_Shell::CMD_BREAK(char * args) {
 	else
 		WriteOut("Must specify ON or OFF\n");
 }
+#endif
 
+bool is_ANSI_installed(Program *shell);
+#if !defined(OSFREE)
 void DOS_Shell::CMD_CLS(char * args) {
 	HELP("CLS");
-   if (CurMode->type==M_TEXT)
+   if ((CurMode->type==M_TEXT || IS_PC98_ARCH) && is_ANSI_installed(this))
        WriteOut("\033[2J");
    else {
       uint16_t oldax=reg_ax;
-      reg_ax=(uint16_t)CurMode->mode;
+      if (IS_DOSV && DOSV_CheckCJKVideoMode()) reg_ax = GetTrueVideoMode();
+      else reg_ax=(uint16_t)CurMode->mode;
       CALLBACK_RunRealInt(0x10);
       reg_ax=oldax;
    }
 }
+#endif
 
+#if !defined(OSFREE)
 void DOS_Shell::CMD_DELETE(char* args) {
     HELP("DELETE");
     bool optP = ScanCMDBool(args, "P");
@@ -363,7 +596,7 @@ void DOS_Shell::CMD_DELETE(char* args) {
     }
     else if(uselfn && strchr(args, '*')) {
         char* find_last;
-        find_last = strrchr(args, '\\');
+        find_last = strrchr_dbcs(args, '\\');
         if(find_last == NULL) find_last = args;
         else find_last++;
         if(strlen(find_last) > 0 && args[strlen(args) - 1] == '*' && strchr(find_last, '.') == NULL) strcat(args, ".*");
@@ -415,7 +648,7 @@ void DOS_Shell::CMD_DELETE(char* args) {
 continue_1:
     /* Command uses dta so set it to our internal dta */
     if(!DOS_Canonicalize(args, full)) { WriteOut(MSG_Get("SHELL_ILLEGAL_PATH")); dos.dta(save_dta); return; }
-    char path[DOS_PATHLENGTH], spath[DOS_PATHLENGTH], pattern[DOS_PATHLENGTH], * r = strrchr(full, '\\');
+    char path[DOS_PATHLENGTH], spath[DOS_PATHLENGTH], pattern[DOS_PATHLENGTH], * r = strrchr_dbcs(full, '\\');
     if(r != NULL) {
         *r = 0;
         strcpy(path, full);
@@ -438,23 +671,23 @@ continue_1:
         if(!strlen(spath) || spath[strlen(spath) - 1] != '\\') strcat(spath, "\\");
     }
     std::string pfull = std::string(spath) + std::string(pattern);
-
-
+    int fbak = lfn_filefind_handle;
+    lfn_filefind_handle = uselfn ? LFN_FILEFIND_INTERNAL : LFN_FILEFIND_NONE;
     bool res = DOS_FindFirst(((uselfn && pfull.length() && pfull[0] != '"' ? "\"" : "") + pfull + (uselfn && pfull.length() && pfull[pfull.length() - 1] != '"' ? "\"" : "")).c_str(), 0xffff & ~DOS_ATTR_VOLUME);
     if(!res) {
-
+        lfn_filefind_handle = fbak;
         WriteOut(MSG_Get("SHELL_CMD_DEL_ERROR"), args);
         dos.dta(save_dta);
         return;
     }
-
+    lfn_filefind_handle = fbak;
     //end can't be 0, but if it is we'll get a nice crash, who cares :)
     strcpy(sfull, full);
-    char* end = strrchr(full, '\\') + 1; *end = 0;
-    char* lend = strrchr(sfull, '\\') + 1; *lend = 0;
+    char* end = strrchr_dbcs(full, '\\') + 1; *end = 0;
+    char* lend = strrchr_dbcs(sfull, '\\') + 1; *lend = 0;
     dta = dos.dta();
     bool exist = false;
-
+    lfn_filefind_handle = uselfn ? LFN_FILEFIND_INTERNAL : LFN_FILEFIND_NONE;
     while(res) {
         dta.GetResult(name, lname, size, hsize, date, time, attr);
         if(!optF && (attr & DOS_ATTR_READ_ONLY) && !(attr & DOS_ATTR_DIRECTORY)) {
@@ -475,7 +708,7 @@ continue_1:
                 if(c == 3) break;
                 c = c == char_yes || c == char_yes_upper ? char_yes_upper : char_no_upper;
                 WriteOut("%c\r\n", c);
-                if(c == char_no_upper) { res = DOS_FindNext(); continue; }
+                if(c == char_no_upper) { lfn_filefind_handle = uselfn ? LFN_FILEFIND_INTERNAL : LFN_FILEFIND_NONE; res = DOS_FindNext(); continue; }
             }
             if(strlen(full)) {
                 std::string pfull = (uselfn || strchr(full, ' ') ? (full[0] != '"' ? "\"" : "") : "") + std::string(full) + (uselfn || strchr(full, ' ') ? (full[strlen(full) - 1] != '"' ? "\"" : "") : "");
@@ -490,13 +723,18 @@ continue_1:
         }
         res = DOS_FindNext();
     }
-
+    lfn_filefind_handle = fbak;
     if(!exist) WriteOut(MSG_Get("SHELL_CMD_FILE_NOT_FOUND"), args);
     dos.dta(save_dta);
 }
+#endif
 
 size_t GetPauseCount() {
-	const uint16_t rows = (IS_EGAVGA_ARCH ? real_readb(BIOSMEM_SEG,BIOSMEM_NB_ROWS) : 24)+1;
+	uint16_t rows;
+	if (IS_PC98_ARCH)
+		rows=real_readb(0x60,0x113) & 0x01 ? 25 : 20;
+	else
+		rows=(IS_EGAVGA_ARCH?real_readb(BIOSMEM_SEG,BIOSMEM_NB_ROWS):24)+1;
 	return (rows > 2u) ? (rows - 2u) : 23u;
 }
 
@@ -541,7 +779,7 @@ static bool doDeltree(DOS_Shell * shell, char * args, DOS_DTA dta, bool optY, bo
     const char char_yes_upper = toupper(char_yes);
     const char char_no_upper = toupper(char_no);
     char spath[DOS_PATHLENGTH],sargs[DOS_PATHLENGTH+4],path[DOS_PATHLENGTH+4],full[DOS_PATHLENGTH],sfull[DOS_PATHLENGTH+2];
-	if (!DOS_Canonicalize(args,full)||strrchr(full,'\\')==NULL) { shell->WriteOut(MSG_Get("SHELL_ILLEGAL_PATH"));return false; }
+	if (!DOS_Canonicalize(args,full)||strrchr_dbcs(full,'\\')==NULL) { shell->WriteOut(MSG_Get("SHELL_ILLEGAL_PATH"));return false; }
 	if (!DOS_GetSFNPath(args,spath,false)) {
 		if (first) shell->WriteOut(MSG_Get("SHELL_CMD_FILE_NOT_FOUND"),args);
 		return false;
@@ -565,9 +803,9 @@ static bool doDeltree(DOS_Shell * shell, char * args, DOS_DTA dta, bool optY, bo
         }
         return true;
     }
-	*(strrchr(path,'\\')+1)=0;
-	char * end=strrchr(full,'\\')+1;*end=0;
-	char * lend=strrchr(sfull,'\\')+1;*lend=0;
+	*(strrchr_dbcs(path,'\\')+1)=0;
+	char * end=strrchr_dbcs(full,'\\')+1;*end=0;
+	char * lend=strrchr_dbcs(sfull,'\\')+1;*lend=0;
     char name[DOS_NAMELENGTH_ASCII],lname[LFN_NAMELENGTH+1];
     uint32_t size,hsize;uint16_t time,date;uint8_t attr;uint16_t fattr;
     std::vector<std::string> cdirs, cfiles;
@@ -626,8 +864,8 @@ static bool doDeltree(DOS_Shell * shell, char * args, DOS_DTA dta, bool optY, bo
         cfiles.erase(cfiles.begin());
     }
     if (!first&&strlen(args)>4&&!strcmp(args+strlen(args)-4,"\\*.*")) {
-        end=strrchr(full,'\\')+1;*end=0;
-        lend=strrchr(sfull,'\\')+1;*lend=0;
+        end=strrchr_dbcs(full,'\\')+1;*end=0;
+        lend=strrchr_dbcs(sfull,'\\')+1;*lend=0;
         if (fdir) {
             strcpy(spath, path);
             strcat(spath, ".\\.");
@@ -648,6 +886,7 @@ static bool doDeltree(DOS_Shell * shell, char * args, DOS_DTA dta, bool optY, bo
 	return found;
 }
 
+#if !defined(OSFREE)
 void DOS_Shell::CMD_DELTREE(char * args) {
 	//HELP("DELTREE");
 	StripSpaces(args);
@@ -664,7 +903,7 @@ void DOS_Shell::CMD_DELTREE(char * args) {
 
 	if (uselfn&&strchr(args, '*')) {
 		char * find_last;
-		find_last=strrchr(args,'\\');
+		find_last=strrchr_dbcs(args,'\\');
 		if (find_last==NULL) find_last=args;
 		else find_last++;
 		if (strlen(find_last)>0&&args[strlen(args)-1]=='*'&&strchr(find_last, '.')==NULL) strcat(args, ".*");
@@ -690,6 +929,7 @@ void DOS_Shell::CMD_DELTREE(char * args) {
 	if (!found) WriteOut(MSG_Get("SHELL_CMD_FILE_NOT_FOUND"),args);
 	dos.dta(save_dta);
 }
+#endif
 
 bool CheckBreak(DOS_Shell * shell) {
     if (ctrlbrk || dos.errorcode == 77) {
@@ -733,7 +973,7 @@ static bool doTree(DOS_Shell * shell, char * args, DOS_DTA dta, bool optA, bool 
     }
     if (level>=200) return false;
     char spath[DOS_PATHLENGTH],sargs[DOS_PATHLENGTH+4],path[DOS_PATHLENGTH+4],full[DOS_PATHLENGTH],sfull[DOS_PATHLENGTH+2];
-	if (!DOS_Canonicalize(args,full)||strrchr(full,'\\')==NULL) { shell->WriteOut(MSG_Get("SHELL_ILLEGAL_PATH"));return level; }
+	if (!DOS_Canonicalize(args,full)||strrchr_dbcs(full,'\\')==NULL) { shell->WriteOut(MSG_Get("SHELL_ILLEGAL_PATH"));return level; }
 	if (!DOS_GetSFNPath(args,spath,false)) {
 		if (!level) shell->WriteOut(MSG_Get("SHELL_CMD_TREE_ERROR"));
 		return level;
@@ -741,7 +981,7 @@ static bool doTree(DOS_Shell * shell, char * args, DOS_DTA dta, bool optA, bool 
 	if (!uselfn||!DOS_GetSFNPath(args,sfull,true)) strcpy(sfull,full);
     if (level&&strlen(sfull)>4&&!strcasecmp(sfull+strlen(sfull)-4, "\\*.*")) {
         *(sfull+strlen(sfull)-4)=0;
-        p=strrchr(sfull, '\\');
+        p=strrchr_dbcs(sfull, '\\');
         char c=optA?(last?'\\':'+'):(last?0xc0:0xc3);
         cont[level]=!last;
         for (int i=1; i<level; i++) shell->WriteOut("%c   ", cont[i]?(optA?'|':0xb3):' ');
@@ -756,9 +996,9 @@ static bool doTree(DOS_Shell * shell, char * args, DOS_DTA dta, bool optA, bool 
     }
     //uint16_t attribute=0; UNUSED
 	strcpy(path,full);
-	*(strrchr(path,'\\')+1)=0;
-	char * end=strrchr(full,'\\')+1;*end=0;
-	char * lend=strrchr(sfull,'\\')+1;*lend=0;
+	*(strrchr_dbcs(path,'\\')+1)=0;
+	char * end=strrchr_dbcs(full,'\\')+1;*end=0;
+	char * lend=strrchr_dbcs(sfull,'\\')+1;*lend=0;
     char name[DOS_NAMELENGTH_ASCII],lname[LFN_NAMELENGTH+1];
     uint32_t size,hsize;uint16_t time,date;uint8_t attr;uint16_t fattr;
     std::vector<std::string> cdirs;
@@ -796,6 +1036,7 @@ static bool doTree(DOS_Shell * shell, char * args, DOS_DTA dta, bool optA, bool 
 }
 
 bool tree=false;
+#if !defined(OSFREE)
 void DOS_Shell::CMD_TREE(char * args) {
 	//HELP("TREE");
 	StripSpaces(args);
@@ -846,7 +1087,9 @@ void DOS_Shell::CMD_TREE(char * args) {
     inshell=false;
 	dos.dta(save_dta);
 }
+#endif
 
+#if !defined(OSFREE)
 void DOS_Shell::CMD_HELP(char * args){
 	HELP("HELP");
 	bool optall=ScanCMDBool(args,"A")|ScanCMDBool(args,"ALL");
@@ -868,6 +1111,7 @@ void DOS_Shell::CMD_HELP(char * args){
 				else if (cmd=="MD") cmd="MKDIR";
 				else if (cmd=="RD") cmd="RMDIR";
 				else if (cmd=="REN") cmd="RENAME";
+				else if (cmd=="DX-CAPTURE") cmd="DXCAPTURE";
 				WriteOut("%s\n%s",MSG_Get(cmd_list[cmd_index].help), MSG_Get(("SHELL_CMD_" +cmd+ "_HELP_LONG").c_str()));
 			} else {
 				WriteOut("<\033[34;1m%-8s\033[0m> %s",cmd_list[cmd_index].name,MSG_Get(cmd_list[cmd_index].help));
@@ -892,6 +1136,7 @@ void DOS_Shell::CMD_HELP(char * args){
 		WriteOut(MSG_Get("SHELL_CMD_HELP_END2"));
 	if (attr) DOS_SetAnsiAttr(attr);
 }
+#endif
 
 void removeChar(char *str, char c) {
     char *src, *dst;
@@ -902,6 +1147,7 @@ void removeChar(char *str, char c) {
     *dst = '\0';
 }
 
+#if !defined(OSFREE)
 void DOS_Shell::CMD_RENAME(char * args){
 	HELP("RENAME");
 	StripSpaces(args);
@@ -917,7 +1163,7 @@ void DOS_Shell::CMD_RENAME(char * args){
 	char * arg2=StripArg(args);
 	StripSpaces(args);
 	if (*args) {SyntaxError();return;}
-	char* slash = strrchr(arg1,'\\');
+	char* slash = strrchr_dbcs(arg1,'\\');
 	uint32_t size,hsize;uint16_t date;uint16_t time;uint8_t attr;
 	char name[DOS_NAMELENGTH_ASCII], lname[LFN_NAMELENGTH+1], tname1[LFN_NAMELENGTH+1], tname2[LFN_NAMELENGTH+1], text1[LFN_NAMELENGTH+1], text2[LFN_NAMELENGTH+1], tfull[CROSS_LEN+2];
 	//dir_source and target are introduced for when we support multiple files being renamed.
@@ -932,7 +1178,7 @@ void DOS_Shell::CMD_RENAME(char * args){
 
 		//Copy first and then modify, makes GCC happy
 		safe_strncpy(dir_source,arg1,DOS_PATHLENGTH + 4);
-		char* dummy = strrchr(dir_source,'\\');
+		char* dummy = strrchr_dbcs(dir_source,'\\');
 		if (!dummy) dummy = strrchr(dir_source,':');
 		if (!dummy) { //Possible due to length
 			WriteOut(MSG_Get("SHELL_ILLEGAL_PATH"));
@@ -940,9 +1186,9 @@ void DOS_Shell::CMD_RENAME(char * args){
 		}
 		dummy++;
 		*dummy = 0;
-		if (strchr(arg2,'\\')||strchr(arg2,':')) {
+		if (strchr_dbcs(arg2,'\\')||strchr(arg2,':')) {
 			safe_strncpy(dir_target,arg2,DOS_PATHLENGTH + 4);
-			dummy = strrchr(dir_target,'\\');
+			dummy = strrchr_dbcs(dir_target,'\\');
 			if (!dummy) dummy = strrchr(dir_target,':');
 			if (dummy) {
 				dummy++;
@@ -952,12 +1198,12 @@ void DOS_Shell::CMD_RENAME(char * args){
 					return;
 				}
 			}
-			arg2=strrchr(arg2,strrchr(arg2,'\\')?'\\':':')+1;
+			arg2=strrchr_dbcs(arg2,strrchr_dbcs(arg2,'\\')?'\\':':')+1;
 		}
 		if (strlen(dummy)&&dummy[strlen(dummy)-1]==':')
 			strcat(dummy, ".\\");
 	} else {
-		if (strchr(arg2,'\\')||strchr(arg2,':')) {SyntaxError();return;};
+		if (strchr_dbcs(arg2,'\\')||strchr(arg2,':')) {SyntaxError();return;};
 		strcpy(dir_source, ".\\");
 	}
 
@@ -965,7 +1211,7 @@ void DOS_Shell::CMD_RENAME(char * args){
 
 	char path[DOS_PATHLENGTH], spath[DOS_PATHLENGTH], pattern[DOS_PATHLENGTH], full[DOS_PATHLENGTH], *r;
 	if (!DOS_Canonicalize(arg1,full)) return;
-	r=strrchr(full, '\\');
+	r=strrchr_dbcs(full, '\\');
 	if (r!=NULL) {
 		*r=0;
 		strcpy(path, full);
@@ -990,10 +1236,10 @@ void DOS_Shell::CMD_RENAME(char * args){
 	dos.dta(dos.tables.tempdta);
 	DOS_DTA dta(dos.dta());
 	std::string pfull=std::string(spath)+std::string(pattern);
-
-
+	int fbak=lfn_filefind_handle;
+	lfn_filefind_handle=uselfn?LFN_FILEFIND_INTERNAL:LFN_FILEFIND_NONE;
 	if (!DOS_FindFirst(((uselfn&&pfull.length()&&pfull[0]!='"'?"\"":"")+pfull+(uselfn&&pfull.length()&&pfull[pfull.length()-1]!='"'?"\"":"")).c_str(), strchr(arg1,'*')!=NULL || strchr(arg1,'?')!=NULL ? 0xffff & ~DOS_ATTR_VOLUME & ~DOS_ATTR_DIRECTORY : 0xffff & ~DOS_ATTR_VOLUME)) {
-
+		lfn_filefind_handle=fbak;
 		WriteOut(MSG_Get("SHELL_CMD_RENAME_ERROR"),arg1);
 	} else {
 		std::vector<std::string> sources;
@@ -1001,7 +1247,7 @@ void DOS_Shell::CMD_RENAME(char * args){
 
 		do {    /* File name and extension */
 			dta.GetResult(name,lname,size,hsize,date,time,attr);
-
+			lfn_filefind_handle=fbak;
 
 			if(!(attr&DOS_ATTR_DIRECTORY && (!strcmp(name, ".") || !strcmp(name, "..")))) {
 				strcpy(dir_target, target);
@@ -1091,9 +1337,9 @@ void DOS_Shell::CMD_RENAME(char * args){
 				sources.emplace_back(uselfn?((targs[0]!='"'?"\"":"")+std::string(targs)+(targs[strlen(targs)-1]!='"'?"\"":"")).c_str():targs);
 				sources.emplace_back(strlen(sargs)>2&&sargs[0]=='.'&&sargs[1]=='\\'?sargs+2:sargs);
 			}
-
+			lfn_filefind_handle=uselfn?LFN_FILEFIND_INTERNAL:LFN_FILEFIND_NONE;
 		} while ( DOS_FindNext() );
-
+		lfn_filefind_handle=fbak;
 		if (sources.empty()) WriteOut(MSG_Get("SHELL_CMD_RENAME_ERROR"),arg1);
 		else {
 			for (std::vector<std::string>::iterator source = sources.begin(); source != sources.end(); ++source) {
@@ -1111,6 +1357,7 @@ void DOS_Shell::CMD_RENAME(char * args){
 	}
 	dos.dta(save_dta);
 }
+#endif
 
 void DOS_Shell::CMD_ECHO(char * args){
 	if (!*args) {
@@ -1136,10 +1383,10 @@ void DOS_Shell::CMD_ECHO(char * args){
 	size_t len = strlen(args); //TODO check input of else ook nodig is.
 	if(len && args[len - 1] == '\r') {
 		LOG(LOG_MISC,LOG_WARN)("Hu ? carriage return already present. Is this possible?");
-		WriteOut_NoParsing(args);
+		WriteOut_NoParsing(args, true);
 		WriteOut("\n");
 	} else {
-		WriteOut_NoParsing(args);
+		WriteOut_NoParsing(args, true);
 		WriteOut("\r\n");
 	}
 }
@@ -1211,7 +1458,7 @@ void DOS_Shell::CMD_CHDIR(char* args) {
         // Display the current directory of the active drive
         DOS_GetCurrentDir(0, dir, true);
         WriteOut("%c:\\", drive);
-        WriteOut_NoParsing(dir);
+        WriteOut_NoParsing(dir, true);
         WriteOut("\n");
     }
     else if(strlen(args) == 2 && args[1] == ':') {
@@ -1229,7 +1476,7 @@ void DOS_Shell::CMD_CHDIR(char* args) {
             return;
         }
         WriteOut("%c:\\", toupper(targetdisplay));
-        WriteOut_NoParsing(dir);
+        WriteOut_NoParsing(dir, true);
         WriteOut("\n");
 
         if(drive == 'Z')
@@ -1281,6 +1528,7 @@ void DOS_Shell::CMD_CHDIR(char* args) {
     }
 }
 
+#if !defined(OSFREE)
 void DOS_Shell::CMD_MKDIR(char * args) {
 	HELP("MKDIR");
 	StripSpaces(args);
@@ -1297,7 +1545,9 @@ void DOS_Shell::CMD_MKDIR(char * args) {
 		WriteOut(MSG_Get(dos.errorcode==DOSERR_ACCESS_DENIED?"SHELL_CMD_MKDIR_EXIST":"SHELL_CMD_MKDIR_ERROR"),args);
 	}
 }
+#endif
 
+#if !defined(OSFREE)
 void DOS_Shell::CMD_RMDIR(char * args) {
 	HELP("RMDIR");
 	// ignore /s,and /q switches for compatibility
@@ -1317,6 +1567,7 @@ void DOS_Shell::CMD_RMDIR(char * args) {
 		WriteOut(MSG_Get("SHELL_CMD_RMDIR_ERROR"),args);
 	}
 }
+#endif
 
 static void FormatNumber(uint64_t num,char * buf) {
 	uint64_t numo = num;
@@ -1420,7 +1671,7 @@ static bool dirPaused(DOS_Shell * shell, Bitu w_size, bool optP, bool optW, bool
 static bool doDir(DOS_Shell * shell, char * args, DOS_DTA dta, char * numformat, Bitu w_size, bool optW, bool optZ, bool optS, bool optP, bool optB, bool optA, bool optAD, bool optAminusD, bool optAS, bool optAminusS, bool optAH, bool optAminusH, bool optAR, bool optAminusR, bool optAA, bool optAminusA, bool optOGN, bool optOGD, bool optOGE, bool optOGS, bool optOG, bool optON, bool optOD, bool optOE, bool optOS, bool reverseSort, bool rev2Sort) {
 	char path[DOS_PATHLENGTH];
 	char sargs[CROSS_LEN], largs[CROSS_LEN], buffer[CROSS_LEN];
-    unsigned int tcols=real_readw(BIOSMEM_SEG,BIOSMEM_NB_COLS);
+    unsigned int tcols=IS_PC98_ARCH?80:real_readw(BIOSMEM_SEG,BIOSMEM_NB_COLS);
     if (!tcols) tcols=80;
 
 	/* Make a full path in the args */
@@ -1428,7 +1679,7 @@ static bool doDir(DOS_Shell * shell, char * args, DOS_DTA dta, char * numformat,
 		shell->WriteOut(MSG_Get("SHELL_ILLEGAL_PATH"));
 		return true;
 	}
-	*(strrchr(path,'\\')+1)=0;
+	*(strrchr_dbcs(path,'\\')+1)=0;
 	if (!DOS_GetSFNPath(path,sargs,false)) {
 		shell->WriteOut(MSG_Get("SHELL_ILLEGAL_PATH"));
 		return true;
@@ -1450,18 +1701,19 @@ static bool doDir(DOS_Shell * shell, char * args, DOS_DTA dta, char * numformat,
 
 	uint64_t cbyte_count=0;
 	uint32_t cfile_count=0,w_count=0;
-
-
+	int fbak=lfn_filefind_handle;
+	lfn_filefind_handle=uselfn&&!optZ?LFN_FILEFIND_INTERNAL:LFN_FILEFIND_NONE;
 	bool ret=DOS_FindFirst(args,0xffff & ~DOS_ATTR_VOLUME), found=true, first=true;
 	if (!ret) {
 		size_t len = strlen(args);
 		args = ExpandDotMore(args,buffer,CROSS_LEN);
 		if (strlen(args)!=len) ret=DOS_FindFirst(args,0xffff & ~DOS_ATTR_VOLUME);
 	}
-
+	lfn_filefind_handle=fbak;
 	if (ret) {
 		std::vector<DtaResult> results;
 
+		lfn_filefind_handle=uselfn&&!optZ?LFN_FILEFIND_INTERNAL:LFN_FILEFIND_NONE;
 		do {    /* File name and extension */
 			DtaResult result;
 			dta.GetResult(result.name,result.lname,result.size,result.hsize,result.date,result.time,result.attr);
@@ -1482,7 +1734,7 @@ static bool doDir(DOS_Shell * shell, char * args, DOS_DTA dta, char * numformat,
 			results.push_back(result);
 
 		} while ( (ret=DOS_FindNext()) );
-
+		lfn_filefind_handle=fbak;
 
 		bool oneRev = (reverseSort||rev2Sort)&&reverseSort!=rev2Sort;
 		if (optON) {
@@ -1529,7 +1781,7 @@ static bool doDir(DOS_Shell * shell, char * args, DOS_DTA dta, char * numformat,
 			if (optB) {
 				// this overrides pretty much everything
 				if (strcmp(".",uselfn&&!optZ?lname:name) && strcmp("..",uselfn&&!optZ?lname:name)) {
-					int m=shell->WriteOut_NoParsing(uselfn&&!optZ?lname:name);
+					int m=shell->WriteOut_NoParsing(uselfn&&!optZ?lname:name, true);
 					shell->WriteOut("\n");
 					if (optP) {
 						p_count+=m+1;
@@ -1582,7 +1834,7 @@ static bool doDir(DOS_Shell * shell, char * args, DOS_DTA dta, char * numformat,
 						shell->WriteOut("%-8s %-3s   %-16s %s %s",name,ext,"<DIR>",FormatDate(year,month,day),FormatTime(hour,minute,100,100));
                         if (uselfn&&!optZ) {
                             shell->WriteOut(" ");
-                            m=shell->WriteOut_NoParsing(lname);
+                            m=shell->WriteOut_NoParsing(lname, true);
                         }
                         shell->WriteOut("\n");
                         if (optP) {
@@ -1606,7 +1858,7 @@ static bool doDir(DOS_Shell * shell, char * args, DOS_DTA dta, char * numformat,
 						shell->WriteOut("%-8s %-3s   %16s %s %s",name,ext,numformat,FormatDate(year,month,day),FormatTime(hour,minute,100,100));
                         if (uselfn&&!optZ) {
                             shell->WriteOut(" ");
-                            m=shell->WriteOut_NoParsing(lname);
+                            m=shell->WriteOut_NoParsing(lname, true);
                         }
                         shell->WriteOut("\n");
                         if (optP) {
@@ -1648,7 +1900,7 @@ static bool doDir(DOS_Shell * shell, char * args, DOS_DTA dta, char * numformat,
 	} else
 		found=false;
 	if (!found&&!optB&&!optS) {
-		shell->WriteCON(formatString(MSG_Get("SHELL_CMD_FILE_NOT_FOUND"),args).c_str());
+		shell->WriteCON(formatString(MSG_Get("SHELL_CMD_FILE_NOT_FOUND"),args).c_str(),isDBCSCP());
 		if (!dirPaused(shell, w_size, optP, optW, false)) return false;
 	}
 	if (optS) {
@@ -1666,7 +1918,7 @@ static bool doDir(DOS_Shell * shell, char * args, DOS_DTA dta, char * numformat,
 				if(result.attr&DOS_ATTR_DIRECTORY && strcmp(result.name, ".")&&strcmp(result.name, "..")) {
 					strcat(sargs, result.name);
 					strcat(sargs, "\\");
-					char *fname = strrchr(args, '\\');
+					char *fname = strrchr_dbcs(args, '\\');
 					if (fname==NULL) fname=args;
 					else fname++;
 					strcat(sargs, fname);
@@ -1841,9 +2093,9 @@ void DOS_Shell::CMD_DIR(char * args) {
 		uint16_t attribute=0;
 		if(!DOS_GetSFNPath(args,sargs,false)) {
             if (strlen(args)>1&&toupper(args[0])>='A'&&toupper(args[0])<='Z'&&args[1]==':'&&!Drives[toupper(args[0])-'A'])
-                WriteCON(MSG_Get("SHELL_ILLEGAL_DRIVE"));
+                WriteCON(MSG_Get("SHELL_ILLEGAL_DRIVE"),isDBCSCP());
             else
-                WriteCON(MSG_Get("SHELL_ILLEGAL_PATH"));
+                WriteCON(MSG_Get("SHELL_ILLEGAL_PATH"),isDBCSCP());
 			return;
 		}
 		if(DOS_GetFileAttr(sargs,&attribute) && (attribute&DOS_ATTR_DIRECTORY) ) {
@@ -1855,9 +2107,9 @@ void DOS_Shell::CMD_DIR(char * args) {
 	}
 	if (!DOS_GetSFNPath(args,sargs,false)) {
 		if (strlen(args)>1&&toupper(args[0])>='A'&&toupper(args[0])<='Z'&&args[1]==':'&&!Drives[toupper(args[0])-'A'])
-            WriteCON(MSG_Get("SHELL_ILLEGAL_DRIVE"));
+            WriteCON(MSG_Get("SHELL_ILLEGAL_DRIVE"), isDBCSCP());
 		else
-            WriteCON(MSG_Get("SHELL_ILLEGAL_PATH"));
+            WriteCON(MSG_Get("SHELL_ILLEGAL_PATH"), isDBCSCP());
 		return;
 	}
 	if (!(uselfn&&!optZ&&strchr(sargs,'*'))&&!strrchr(sargs,'.'))
@@ -1869,13 +2121,21 @@ void DOS_Shell::CMD_DIR(char * args) {
 		WriteOut(MSG_Get("SHELL_ILLEGAL_PATH"));
 		return;
 	}
-	*(strrchr(path,'\\')+1)=0;
+	*(strrchr_dbcs(path,'\\')+1)=0;
 	if (!DOS_GetSFNPath(path,sargs,true)) {
 		WriteOut(MSG_Get("SHELL_ILLEGAL_PATH"));
 		return;
 	}
     if (*(sargs+strlen(sargs)-1) != '\\') strcat(sargs,"\\");
     if (!optB) {
+#if defined(WIN32) && !(defined(__MINGW32__) && !defined(__MINGW64_VERSION_MAJOR))
+ #if !defined(OSFREE)
+        if (Network_IsNetworkResource(args)) {
+			WriteOut("\n");
+			if (optP) p_count+=optW?5:1;
+		} else
+ #endif
+#endif
 		{
 			if (strlen(sargs)>2&&sargs[1]==':') {
 				char c[]=" _:";
@@ -1939,6 +2199,19 @@ void DOS_Shell::CMD_DIR(char * args) {
                 rsize = false;
             }
         }
+#if defined(WIN32) && !(defined(__MINGW32__) && !defined(__MINGW64_VERSION_MAJOR))
+ #if !defined(OSFREE)
+        if (Network_IsNetworkResource(args)) {
+			std::string str = MSG_Get("SHELL_CMD_DIR_BYTES_FREE");
+			std::string::size_type idx = str.rfind(" %");
+			if (idx != std::string::npos) {
+				str = str.substr(0, idx)+"\n"; // No "nnn Bytes free"
+				WriteOut(str.c_str(),dir_count);
+				if (!dirPaused(this, w_size, optP, optW)) {dos.dta(save_dta);return;}
+			}
+		} else
+ #endif
+#endif
 		{
 			FormatNumber(free_space,numformat);
 			WriteOut(MSG_Get("SHELL_CMD_DIR_BYTES_FREE"),dir_count,numformat);
@@ -2003,11 +2276,11 @@ void DOS_Shell::CMD_LS(char *args) {
 		WriteOut(MSG_Get("SHELL_ILLEGAL_PATH"));
 		return;
 	}
-
-
+	int fbak=lfn_filefind_handle;
+	lfn_filefind_handle=uselfn?LFN_FILEFIND_INTERNAL:LFN_FILEFIND_NONE;
 	bool ret = DOS_FindFirst(((uselfn?"\"":"")+std::string(spattern)+(uselfn?"\"":"")).c_str(), 0xffff & ~DOS_ATTR_VOLUME);
 	if (!ret) {
-
+		lfn_filefind_handle=fbak;
 		if (strlen(trim(args)))
 			WriteOut(MSG_Get("SHELL_CMD_FILE_NOT_FOUND"), trim(args));
 		else
@@ -2026,10 +2299,10 @@ void DOS_Shell::CMD_LS(char *args) {
 		dta.GetResult(result.name, result.lname, result.size, result.hsize, result.date, result.time, result.attr);
 		results.push_back(result);
 	} while ((ret = DOS_FindNext()) == true);
-
+	lfn_filefind_handle=fbak;
 
 	size_t w_count, p_count, col;
-	unsigned int max[15], total, tcols=real_readw(BIOSMEM_SEG,BIOSMEM_NB_COLS);
+	unsigned int max[15], total, tcols=IS_PC98_ARCH?80:real_readw(BIOSMEM_SEG,BIOSMEM_NB_COLS);
 	if (!tcols) tcols=80;
 	int mrow=tcols>80?15:10;
 
@@ -2061,7 +2334,7 @@ void DOS_Shell::CMD_LS(char *args) {
 			if (!uselfn||optZ) upcase(name);
 			if (col==1) {
 				WriteOut("\033[34;1m");
-				p_count+=WriteOut_NoParsing(name.c_str());
+				p_count+=WriteOut_NoParsing(name.c_str(), true);
 				WriteOut("\033[0m\n");
 				p_count++;
 			} else
@@ -2076,7 +2349,7 @@ void DOS_Shell::CMD_LS(char *args) {
 			}
 			if (col==1) {
 				if (is_executable) WriteOut("\033[32;1m");
-				p_count+=WriteOut_NoParsing(name.c_str());
+				p_count+=WriteOut_NoParsing(name.c_str(), true);
 				WriteOut(is_executable?"\033[0m\n":"\n");
 				p_count++;
 			} else
@@ -2107,6 +2380,7 @@ struct copysource {
 	copysource():filename(""),concat(false){ };
 };
 
+#if !defined(OSFREE)
 void DOS_Shell::CMD_COPY(char * args) {
 	HELP("COPY");
 	static std::string defaulttarget = ".";
@@ -2181,7 +2455,7 @@ void DOS_Shell::CMD_COPY(char * args) {
 				if (source_x[source_x_len-1]==':') has_drive_spec = true;
 				else if (uselfn&&strchr(source_x, '*')) {
 					char * find_last;
-					find_last=strrchr(source_x,'\\');
+					find_last=strrchr_dbcs(source_x,'\\');
 					if (find_last==NULL) find_last=source_x;
 					else find_last++;
 					if (strlen(find_last)>0&&source_x[source_x_len-1]=='*'&&strchr(find_last, '.')==NULL) strcat(source_x, ".*");
@@ -2251,7 +2525,7 @@ void DOS_Shell::CMD_COPY(char * args) {
 		strcpy(pathSource,pathSourcePre);
 		if (uselfn) sprintf(pathSource,"\"%s\"",pathSourcePre);
 		// cut search pattern
-		char* pos = strrchr(pathSource,'\\');
+		char* pos = strrchr_dbcs(pathSource,'\\');
 		if (pos) *(pos+1) = 0;
 
 		if (!DOS_Canonicalize(const_cast<char*>(target.filename.c_str()),pathTarget)) {
@@ -2306,7 +2580,13 @@ void DOS_Shell::CMD_COPY(char * args) {
 						// save the offset in the source names
 
 						replacementOffset = source.filename.find('*');
-						size_t lastSlash = source.filename.rfind('\\');
+						size_t lastSlash = std::string::npos;
+						bool lead = false;
+						for (unsigned int i=0; i<source.filename.size(); i++) {
+							if (lead) lead = false;
+							else if ((IS_PC98_ARCH && shiftjis_lead_byte(source.filename[i])) || (isDBCSCP() && isKanji1(source.filename[i]))) lead = true;
+							else if (source.filename[i]=='\\') lastSlash = i;
+						}
 						if (std::string::npos == lastSlash)
 							lastSlash = 0;
 						else
@@ -2452,9 +2732,9 @@ void DOS_Shell::CMD_COPY(char * args) {
 						if (!oldsource.concat || (DOS_OpenFile(nameTarget,OPEN_READWRITE,&targetHandle) &&
 					        	                  DOS_SeekFile(targetHandle,&dummy,DOS_SEEK_END))) {
 							// Copy
-							static uint8_t buffer[4096];
+							static uint8_t buffer[0x8000]; // static, otherwise stack overflow possible.
 							bool	failed = false;
-							uint16_t	toread = sizeof(buffer);
+							uint16_t	toread = 0x8000;
 							bool iscon=DOS_FindDevice(name)==DOS_FindDevice("con");
 							if (iscon) dos.echo=true;
 							bool cont;
@@ -2477,14 +2757,17 @@ void DOS_Shell::CMD_COPY(char * args) {
 											break;
 										}
 									if (!DOS_WriteFile(targetHandle,buffer,&toread)) failed=true;
-									if (cont) toread=sizeof(buffer);
+									if (cont) toread=0x8000;
 								} else {
 									if (DOS_FindDevice(nameTarget)==DOS_FindDevice("con")&&CheckBreak(this)) {failed=true;break;}
 									if (!DOS_WriteFile(targetHandle,buffer,&toread)) failed=true;
-									cont=toread == sizeof(buffer);
+									cont=toread == 0x8000;
 								}
 							} while (cont);
 							if (!DOS_CloseFile(sourceHandle)) failed=true;
+#if defined(WIN32)
+							if (file_access_tries>0 && DOS_FindDevice(name) == DOS_DEVICES) DOS_SetFileDate(targetHandle, ftime, fdate);
+#endif
 							if (!DOS_CloseFile(targetHandle)) failed=true;
 							if (failed)
 								WriteOut(MSG_Get("SHELL_CMD_COPY_ERROR"),uselfn?lname:name);
@@ -2514,6 +2797,7 @@ void DOS_Shell::CMD_COPY(char * args) {
 	dos.echo=echo;
 	Drives[DOS_GetDefaultDrive()]->EmptyCache();
 }
+#endif
 
 static void skipspc(char* &pcheck) {
 	while (*pcheck != 0 && (*pcheck == ' ' || *pcheck == '\t')) pcheck++;
@@ -2529,6 +2813,9 @@ static void readnonspc(std::string &s,char* &pcheck) {
 	while (*pcheck != 0 && !(*pcheck == ' ' || *pcheck == '\t')) s += *(pcheck++);
 }
 
+#if defined(OSFREE)
+extern bool openfile_deny_non_z;
+#endif
 
 /* NTS: WARNING, this function modifies the buffer pointed to by char *args */
 void DOS_Shell::CMD_SET(char * args) {
@@ -2546,6 +2833,7 @@ void DOS_Shell::CMD_SET(char * args) {
 	op_mode_t op_mode = show_all_env;
 	std::string env_name,env_value;
 
+	const bool zdirpath = static_cast<Section_prop *>(control->GetSection("dos"))->Get_bool("drive z expand path");
 
 	{
 		std::string sw;
@@ -2566,6 +2854,14 @@ void DOS_Shell::CMD_SET(char * args) {
 			else if (sw == "FIRST") { /* DOSBox-X extension: Move the specified variable to the front of the environment block */
 				op_mode = first_env;
 			}
+#if defined(OSFREE) && 0
+			else if (sw == "U") { /* DEBUG option: Unlock non-drive Z: file I/O blocking. For osfree official releases this must be disabled */
+				/* this is here to make sure the stripped down DOS kernel in this build is still working properly, nothing more */
+				openfile_deny_non_z = false;
+				WriteOut("OK"); /* be vague */
+				return;
+			}
+#endif
 			else {
 				WriteOut("Unknown switch /");
 				WriteOut(sw.c_str());
@@ -2615,6 +2911,7 @@ void DOS_Shell::CMD_SET(char * args) {
 				WriteOut(MSG_Get("SHELL_CMD_SET_NOT_SET"),env_name.c_str());
 			break;
 		case set_env:
+            if(zdirpath && !strcasecmp(env_name.c_str(), "path")) GetExpandedPath(env_value);
 
 			/* No parsing is needed. The command interpreter does the variable substitution for us */
 			/* NTS: If Win95 is any example, the command interpreter expands the variables for us */
@@ -2686,7 +2983,7 @@ void DOS_Shell::CMD_IF(char * args) {
 				if (has_not) DoCommand(args);
 				return;
 			}
-			r=strrchr(full, '\\');
+			r=strrchr_dbcs(full, '\\');
 			if (r!=NULL) {
 				*r=0;
 				strcpy(path, full);
@@ -2703,17 +3000,17 @@ void DOS_Shell::CMD_IF(char * args) {
 					pattern[k++]=pattern[i];
 			pattern[k]=0;
 			strcpy(spath, path);
-			if (strchr(word,'\"')||uselfn) {
+			if (strchr_dbcs(word,'\"')||uselfn) {
 				if (!DOS_GetSFNPath(("\""+std::string(path)+"\\").c_str(), spath, false)) strcpy(spath, path);
 				if (!strlen(spath)||spath[strlen(spath)-1]!='\\') strcat(spath, "\\");
 			}
 			RealPt save_dta=dos.dta();
 			dos.dta(dos.tables.tempdta);
-
-
+			int fbak=lfn_filefind_handle;
+			lfn_filefind_handle=uselfn?LFN_FILEFIND_INTERNAL:LFN_FILEFIND_NONE;
 			std::string sfull=std::string(spath)+std::string(pattern);
 			bool ret=DOS_FindFirst(((uselfn&&sfull.length()&&sfull[0]!='"'?"\"":"")+sfull+(uselfn&&sfull.length()&&sfull[sfull.length()-1]!='"'?"\"":"")).c_str(),0xffff & ~(DOS_ATTR_VOLUME|DOS_ATTR_DIRECTORY));
-
+			lfn_filefind_handle=fbak;
 			dos.dta(save_dta);
 			if (ret==(!has_not)) DoCommand(args);
 		}
@@ -2780,6 +3077,7 @@ void DOS_Shell::CMD_SHIFT(char * args ) {
 	if(bf) bf->Shift();
 }
 
+#if !defined(OSFREE)
 void DOS_Shell::CMD_TYPE(char * args) {
 	HELP("TYPE");
 
@@ -2795,8 +3093,9 @@ void DOS_Shell::CMD_TYPE(char * args) {
 	}
 	uint16_t handle;
 	char * word;
+	bool lead = false;
 	int COLS = 80;
-	if (outcon) COLS=real_readw(BIOSMEM_SEG,BIOSMEM_NB_COLS);
+	if (!IS_PC98_ARCH && outcon) COLS=real_readw(BIOSMEM_SEG,BIOSMEM_NB_COLS);
 	BIOS_NCOLS;
 	uint8_t page=outcon?real_readb(BIOSMEM_SEG,BIOSMEM_CURRENT_PAGE):0;
 nextfile:
@@ -2806,20 +3105,35 @@ nextfile:
 		return;
 	}
 	ctrlbrk=false;
-	uint8_t c; uint16_t n=1;
+	uint8_t c,last,last2,last3;uint16_t n=1;
+	last3=last2=last=0;
 	bool iscon=DOS_FindDevice(word)==DOS_FindDevice("con");
 	while (n) {
 		DOS_ReadFile(handle,&c,&n);
+		if (outcon && !CURSOR_POS_COL(page)) last3=last2=last=0;
+		if (lead) lead=false;
+		else if ((IS_PC98_ARCH || isDBCSCP())
+#if defined(USE_TTF)
+            && dbcs_sbcs
+#endif
+        ) lead = isKanji1(c) && !(TTF_using()
+#if defined(USE_TTF)
+        && autoboxdraw
+#endif
+        && CheckBoxDrawing(last3, last2, last, c));
 		if (n==0 || c==0x1a) break; // stop at EOF
 		if (iscon) {
 			if (c==3) break;
 			else if (c==13) WriteOut("\r\n");
 		} else if (CheckBreak(this)) break;
+		else if (outcon && lead && CURSOR_POS_COL(page) == COLS-1) WriteOut(" ");
 		DOS_WriteFile(STDOUT,&c,&n);
+		if (outcon) {last3=last2;last2=last;last=c;}
 	}
 	DOS_CloseFile(handle);
 	if (*args) goto nextfile;
 }
+#endif
 
 void DOS_Shell::CMD_REM(char * args) {
 	HELP("REM");
@@ -2835,22 +3149,39 @@ static char PAUSED(void) {
 	return c;
 }
 
+#if !defined(OSFREE)
 void DOS_Shell::CMD_MORE(char * args) {
 	HELP("MORE");
 	//ScanCMDBool(args,">");
 	int nchars = 0, nlines = 0, linecount = 0, LINES = 25, COLS = 80, TABSIZE = 8;
 	char * word;
-	uint8_t c=0;
+	uint8_t c,last,last2,last3;
+	last3=last2=last=0;
+	bool lead=false;
 	uint16_t n=1;
-	uint8_t last=0;
 	StripSpaces(args);
-	LINES=(IS_EGAVGA_ARCH?real_readb(BIOSMEM_SEG,BIOSMEM_NB_ROWS):24)+1;
-	COLS=real_readw(BIOSMEM_SEG,BIOSMEM_NB_COLS);
+	if (IS_PC98_ARCH) {
+        LINES=real_readb(0x60,0x113) & 0x01 ? 25 : 20;
+        COLS=80;
+        if (real_readb(0x60,0x111)) LINES--; // Function keys displayed
+	} else {
+		LINES=(IS_EGAVGA_ARCH?real_readb(BIOSMEM_SEG,BIOSMEM_NB_ROWS):24)+1;
+		COLS=real_readw(BIOSMEM_SEG,BIOSMEM_NB_COLS);
+	}
 	LINES--;
 	if(!*args||!strcasecmp(args, "con")) {
 		while (true) {
-			last=c;
 			DOS_ReadFile (STDIN,&c,&n);
+			if (lead) lead=false;
+			else if ((IS_PC98_ARCH || isDBCSCP())
+#if defined(USE_TTF)
+                && dbcs_sbcs
+#endif
+            ) lead = isKanji1(c) && !(TTF_using()
+#if defined(USE_TTF)
+            && autoboxdraw
+#endif
+            && CheckBoxDrawing(last3, last2, last, c));
 			if (c==3) {dos.echo=echo;return;}
 			else if (n==0) {if (last!=10) WriteOut("\r\n");dos.echo=echo;return;}
 			else if (c==13&&last==26) {dos.echo=echo;return;}
@@ -2859,12 +3190,25 @@ void DOS_Shell::CMD_MORE(char * args) {
 				else if (c==13) {
 					linecount++;
 					WriteOut("\r\n");
+					last3=last2=last=0;
 				} else if (c=='\t') {
 					do {
 						WriteOut(" ");
 						nchars++;
 					} while ( nchars < COLS && nchars % TABSIZE );
 				} else {
+                    if (lead && nchars == COLS-1) {
+                        last3=last2=last=0;
+                        nlines++;
+                        nchars = 0;
+                        WriteOut("\n");
+                        if (nlines == LINES) {
+                            WriteOut("-- More -- (%u) --",linecount);
+                            if (PAUSED()==3) return;
+                            WriteOut("\n");
+                            nlines=0;
+                        }
+                    }
                     nchars++;
                     WriteOut("%c", c);
 				}
@@ -2878,6 +3222,7 @@ void DOS_Shell::CMD_MORE(char * args) {
 						nlines=0;
 					}
 				}
+				last3=last2;last2=last;last=c;
 			}
 		}
 	}
@@ -2894,11 +3239,36 @@ nextfile:
 		return;
 	}
 	ctrlbrk=false;
+	lead=false;
+	last3=last2=last=0;
 	nlines=0;
 	do {
 		n=1;
 		DOS_ReadFile(handle,&c,&n);
+		if (lead) lead=false;
+		else if ((IS_PC98_ARCH || isDBCSCP())
+#if defined(USE_TTF)
+            && dbcs_sbcs
+#endif
+        ) lead = isKanji1(c) && !(TTF_using()
+#if defined(USE_TTF)
+        && autoboxdraw
+#endif
+        && CheckBoxDrawing(last3, last2, last, c));
+		if (lead && nchars == COLS-1) {
+			last3=last2=last=0;
+			nlines++;
+			nchars = 0;
+			WriteOut("\n");
+			if (nlines == LINES && usecon) {
+				WriteOut("-- More -- %s (%u) --",word,linecount);
+				if (PAUSED()==3) {DOS_CloseFile(handle);return;}
+				WriteOut("\n");
+				nlines=0;
+            }
+		}
 		DOS_WriteFile(STDOUT,&c,&n);
+		last3=last2;last2=last;last=c;
 		if (c != '\t') nchars++;
 		else do {
 			WriteOut(" ");
@@ -2907,6 +3277,7 @@ nextfile:
 
 		if (c == '\n') linecount++;
 		if (c == '\n' || nchars >= COLS) {
+			last3=last2=last=0;
 			nlines++;
 			nchars = 0;
 			if (!usecon) {
@@ -2927,7 +3298,9 @@ nextfile:
 		goto nextfile;
 	}
 }
+#endif
 
+#if !defined(OSFREE)
 void DOS_Shell::CMD_PAUSE(char * args){
 	HELP("PAUSE");
 	if(args && *args) {
@@ -2939,6 +3312,7 @@ void DOS_Shell::CMD_PAUSE(char * args){
 	DOS_ReadFile(STDIN,&c,&n);
 	if (c==0) DOS_ReadFile(STDIN,&c,&n); // read extended key
 }
+#endif
 
 void DOS_Shell::CMD_CALL(char * args){
 	HELP("CALL");
@@ -2947,6 +3321,7 @@ void DOS_Shell::CMD_CALL(char * args){
 	this->call=false;
 }
 
+#if !defined(OSFREE)
 void DOS_Shell::CMD_DATE(char * args) {
 	HELP("DATE");
 	if(ScanCMDBool(args,"H")) {
@@ -2962,6 +3337,17 @@ void DOS_Shell::CMD_DATE(char * args) {
 
 		reg_ah=0x2b; // set system date
 		CALLBACK_RunRealInt(0x21);
+		if (sync_time) {manualtime=false;mainMenu.get_item("sync_host_datetime").check(true).refresh_item(mainMenu);}
+		return;
+	} else if(ScanCMDBool(args,"S")) {
+		sync_time=true;
+		manualtime=false;
+		mainMenu.get_item("sync_host_datetime").check(true).refresh_item(mainMenu);
+		return;
+	} else if(ScanCMDBool(args,"F")) {
+		sync_time=false;
+		manualtime=false;
+		mainMenu.get_item("sync_host_datetime").check(false).refresh_item(mainMenu);
 		return;
 	}
 	// check if a date was passed in command line
@@ -2999,7 +3385,9 @@ void DOS_Shell::CMD_DATE(char * args) {
 		WriteOut(MSG_Get("SHELL_CMD_DATE_SETHLP"), format);
 	}
 }
+#endif
 
+#if !defined(OSFREE)
 void DOS_Shell::CMD_TIME(char * args) {
 	HELP("TIME");
 	if(ScanCMDBool(args,"H")) {
@@ -3020,6 +3408,7 @@ void DOS_Shell::CMD_TIME(char * args) {
 										loctime->tm_min*60+
 										loctime->tm_sec))*18.206481481);
 		mem_writed(BIOS_TIMER,ticks);
+		if (sync_time) {manualtime=false;mainMenu.get_item("sync_host_datetime").check(true).refresh_item(mainMenu);}
 		return;
 	}
 	uint32_t newhour,newminute,newsecond;
@@ -3054,7 +3443,9 @@ void DOS_Shell::CMD_TIME(char * args) {
 		WriteOut(MSG_Get("SHELL_CMD_TIME_SETHLP"), format);
 	}
 }
+#endif
 
+#if !defined(OSFREE)
 void DOS_Shell::CMD_SUBST(char * args) {
 /* If more that one type can be substed think of something else
  * E.g. make basedir member dos_drive instead of localdrive
@@ -3067,18 +3458,48 @@ void DOS_Shell::CMD_SUBST(char * args) {
 		std::string arg;
 		CommandLine command(nullptr, args);
 		if (!command.GetCount()) {
+			char name[DOS_NAMELENGTH_ASCII],lname[LFN_NAMELENGTH];
+			uint32_t size,hsize;uint16_t date;uint16_t time;uint8_t attr;
+			/* Command uses dta so set it to our internal dta */
+			RealPt save_dta = dos.dta();
+			dos.dta(dos.tables.tempdta);
+			DOS_DTA dta(dos.dta());
+
 			WriteOut(MSG_Get("SHELL_CMD_SUBST_DRIVE_LIST"));
-			for (int d=0; d<DOS_DRIVES; ++d) {
-				const auto *local = dynamic_cast<localDrive *>(Drives[d]);
-				if (local) WriteOut("%c: %s\n",'A'+d,local->getBasedir());
+			WriteOut(MSG_Get("PROGRAM_MOUNT_STATUS_FORMAT"),"Drive","Type","Label");
+			int cols=IS_PC98_ARCH?80:real_readw(BIOSMEM_SEG,BIOSMEM_NB_COLS);
+			if (!cols) cols=80;
+			for(int p = 0;p < cols;p++) WriteOut("-");
+			bool none=true;
+			for (int d = 0;d < DOS_DRIVES;d++) {
+				if (!Drives[d]||strncmp(Drives[d]->GetInfo(),"local ",6)) continue;
+
+				char root[7] = {(char)('A'+d),':','\\','*','.','*',0};
+				bool ret = DOS_FindFirst(root,DOS_ATTR_VOLUME);
+				if (ret) {
+					dta.GetResult(name,lname,size,hsize,date,time,attr);
+					DOS_FindNext(); //Mark entry as invalid
+				} else name[0] = 0;
+
+				/* Change 8.3 to 11.0 */
+				const char* dot = strchr(name, '.');
+				if(dot && (dot - name == 8) ) {
+					name[8] = name[9];name[9] = name[10];name[10] = name[11];name[11] = 0;
+				}
+
+				root[1] = 0; //This way, the format string can be reused.
+				WriteOut(MSG_Get("PROGRAM_MOUNT_STATUS_FORMAT"),root, Drives[d]->GetInfo(),name);
+                none=false;
 			}
+            if (none) WriteOut(MSG_Get("PROGRAM_IMGMOUNT_STATUS_NONE"));
+			dos.dta(save_dta);
 			return;
 		}
 
 		if (command.GetCount() != 2) throw 0 ;
 
 		command.FindCommand(1,arg);
-		if (arg.empty() || !isalpha((unsigned char)arg[0]) || arg.size()>2 || (arg.size()==2 && arg[1]!=':')) throw 0;
+		if( (arg.size()>1) && arg[1] !=':')  throw(0);
 		char temp_str[2] = { 0,0 };
 		temp_str[0]=(char)toupper(args[0]);
 		command.FindCommand(2,arg);
@@ -3094,8 +3515,7 @@ void DOS_Shell::CMD_SUBST(char * args) {
 		strcat(mountstring," ");
 
         uint8_t drive;char dir[DOS_PATHLENGTH+2],fulldir[DOS_PATHLENGTH];
-		if (arg.size()>=DOS_PATHLENGTH) throw 3;
-		if (strchr(arg.c_str(),'"')==NULL)
+        if (strchr(arg.c_str(),'\"')==NULL)
             sprintf(dir,"\"%s\"",arg.c_str());
         else strcpy(dir,arg.c_str());
         if (!DOS_MakeName(dir,fulldir,&drive)) throw 3;
@@ -3103,8 +3523,10 @@ void DOS_Shell::CMD_SUBST(char * args) {
 		localDrive * const ldp = dynamic_cast<localDrive*>(Drives[drive]);
 		if (!ldp) throw 4;
 		char newname[CROSS_LEN];
-		if (!ldp->GetSystemFilename(newname,fulldir)) throw 3;
-		if (ldp->readonly) strcat(mountstring,"-ro ");
+		strcpy(newname, ldp->basedir);
+		strcat(newname,fulldir);
+		CROSS_FILENAME(newname);
+		ldp->dirCache.ExpandName(newname);
 		strcat(mountstring,"\"");
 		strcat(mountstring, newname);
 		strcat(mountstring,"\"");
@@ -3136,7 +3558,9 @@ void DOS_Shell::CMD_SUBST(char * args) {
 
 	return;
 }
+#endif
 
+#if !defined(OSFREE)
 void DOS_Shell::CMD_LOADHIGH(char *args){
 	HELP("LOADHIGH");
 	uint16_t umb_start=dos_infoblock.GetStartOfUMBChain();
@@ -3151,6 +3575,7 @@ void DOS_Shell::CMD_LOADHIGH(char *args){
 		DOS_SetMemAllocStrategy(old_memstrat);	// restore strategy
 	} else this->ParseLine(args);
 }
+#endif
 
 bool get_param(char*& args, char*& rem, char*& temp, char& wait_char, int& wait_sec, bool& optC, bool& optT)
 {
@@ -3200,10 +3625,11 @@ bool get_param(char*& args, char*& rem, char*& temp, char& wait_char, int& wait_
 	return false;
 }
 
+#if !defined(OSFREE)
 extern bool INT28_AllowOnce;
 void DOS_Shell::CMD_CHOICE(char * args){
 	HELP("CHOICE");
-	static char defchoice[3] = "YN";
+	static char defchoice[3] = {MSG_Get("INT21_6523_YESNO_CHARS")[0],MSG_Get("INT21_6523_YESNO_CHARS")[1],0};
 	//char *rem1 = NULL, *rem2 = NULL; /* unused */
 	char *rem = NULL, *temp = NULL, waitchar = 0, *ptr;
 	int waitsec = -1;
@@ -3280,18 +3706,20 @@ void DOS_Shell::CMD_CHOICE(char * args){
             (strchr(rem, toupper(waitchar)) != nullptr ||
                 strchr(rem, tolower(waitchar)) != nullptr));
 
-    uint32_t start_ticks = SDL_GetTicks();
+    uint32_t start_ticks = GetTicks();
     uint32_t timeout_ms = (uint32_t)waitsec * 1000u;
     uint32_t handle = RealHandle(STDIN);
     bool stdin_con = (handle < DOS_FILES && Files[handle] &&
         Files[handle]->IsName("CON"));
     bool timed_choice = stdin_con && in_char && waitsec >= 0;
 
+    static const bool idle_enabled =
+        ((Section_prop*)control->GetSection("dos"))->Get_bool("dos idle api");
 
     uint16_t n=1;
 	while(true) {
         if(timed_choice &&
-            (uint32_t)(SDL_GetTicks() - start_ticks) >= timeout_ms) {
+            (uint32_t)(GetTicks() - start_ticks) >= timeout_ms) {
             c = (uint8_t)(optS ? waitchar : toupper(waitchar));
             ptr = strchr(rem, c); // Time out, use choice of /T option
             break;
@@ -3303,7 +3731,11 @@ void DOS_Shell::CMD_CHOICE(char * args){
                 return;
             }
 
-            CALLBACK_Idle();
+            if(idle_enabled) {
+                INT28_AllowOnce = true;
+                CALLBACK_RunRealInt(0x28);
+            }
+            SDL_Delay(1);
             continue;
         }
         n = 1;
@@ -3319,10 +3751,11 @@ void DOS_Shell::CMD_CHOICE(char * args){
 	c = '\n'; DOS_WriteFile (STDOUT,&c, &n);
 	dos.return_code = (uint8_t)(ptr-rem+1);
 }
+#endif
 
 static bool doAttrib(DOS_Shell * shell, char * args, DOS_DTA dta, bool optS, bool adda, bool adds, bool addh, bool addr, bool suba, bool subs, bool subh, bool subr) {
     char spath[DOS_PATHLENGTH],sargs[DOS_PATHLENGTH+4],path[DOS_PATHLENGTH+4],full[DOS_PATHLENGTH],sfull[DOS_PATHLENGTH+2];
-	if (!DOS_Canonicalize(args,full)||strrchr(full,'\\')==NULL) {
+	if (!DOS_Canonicalize(args,full)||strrchr_dbcs(full,'\\')==NULL) {
         shell->WriteOut(MSG_Get("SHELL_ILLEGAL_PATH"));
         if (!optS) ctrlbrk=true;
         return false;
@@ -3338,9 +3771,9 @@ static bool doAttrib(DOS_Shell * shell, char * args, DOS_DTA dta, bool optS, boo
 	if (!res&&!optS) return false;
 	//end can't be 0, but if it is we'll get a nice crash, who cares :)
 	strcpy(path,full);
-	*(strrchr(path,'\\')+1)=0;
-	char * end=strrchr(full,'\\')+1;*end=0;
-	char * lend=strrchr(sfull,'\\')+1;*lend=0;
+	*(strrchr_dbcs(path,'\\')+1)=0;
+	char * end=strrchr_dbcs(full,'\\')+1;*end=0;
+	char * lend=strrchr_dbcs(sfull,'\\')+1;*lend=0;
     char name[DOS_NAMELENGTH_ASCII],lname[LFN_NAMELENGTH+1];
     uint32_t size,hsize;uint16_t time,date;uint8_t attr;uint16_t fattr;
 	while (res) {
@@ -3364,14 +3797,14 @@ static bool doAttrib(DOS_Shell * shell, char * args, DOS_DTA dta, bool optS, boo
 					if (DOS_SetFileAttr(((uselfn||strchr(full, ' ')?(full[0]!='"'?"\"":""):"")+std::string(full)+(uselfn||strchr(full, ' ')?(full[strlen(full)-1]!='"'?"\"":""):"")).c_str(), fattr)) {
 						if (DOS_GetFileAttr(((uselfn||strchr(full, ' ')?(full[0]!='"'?"\"":""):"")+std::string(full)+(uselfn||strchr(full, ' ')?(full[strlen(full)-1]!='"'?"\"":""):"")).c_str(), &fattr)) {
 							shell->WriteOut("  %c  %c%c%c	", fattr&DOS_ATTR_ARCHIVE?'A':' ', fattr&DOS_ATTR_SYSTEM?'S':' ', fattr&DOS_ATTR_HIDDEN?'H':' ', fattr&DOS_ATTR_READ_ONLY?'R':' ');
-							shell->WriteOut_NoParsing(uselfn?sfull:full);
+							shell->WriteOut_NoParsing(uselfn?sfull:full, true);
 							shell->WriteOut("\n");
 						}
 					} else
 						shell->WriteOut(MSG_Get("SHELL_CMD_ATTRIB_SET_ERROR"),uselfn?sfull:full);
 				} else {
 					shell->WriteOut("  %c  %c%c%c	", attra?'A':' ', attrs?'S':' ', attrh?'H':' ', attrr?'R':' ');
-					shell->WriteOut_NoParsing(uselfn?sfull:full);
+					shell->WriteOut_NoParsing(uselfn?sfull:full, true);
 					shell->WriteOut("\n");
 				}
 			} else
@@ -3394,7 +3827,7 @@ static bool doAttrib(DOS_Shell * shell, char * args, DOS_DTA dta, bool optS, boo
 				if((result.attr&DOS_ATTR_DIRECTORY) && strcmp(result.name, ".")&&strcmp(result.name, "..")) {
 					strcat(path, result.name);
 					strcat(path, "\\");
-					char *fname = strrchr(args, '\\');
+					char *fname = strrchr_dbcs(args, '\\');
 					if (fname!=NULL) fname++;
 					else {
 						fname = strrchr(args, ':');
@@ -3412,6 +3845,7 @@ static bool doAttrib(DOS_Shell * shell, char * args, DOS_DTA dta, bool optS, boo
 	return found;
 }
 
+#if !defined(OSFREE)
 void DOS_Shell::CMD_ATTRIB(char *args){
 	HELP("ATTRIB");
 	StripSpaces(args);
@@ -3441,7 +3875,7 @@ void DOS_Shell::CMD_ATTRIB(char *args){
 			strcpy(sfull, arg1);
 			if (uselfn&&strchr(sfull, '*')) {
 				char * find_last;
-				find_last=strrchr(sfull,'\\');
+				find_last=strrchr_dbcs(sfull,'\\');
 				if (find_last==NULL) find_last=sfull;
 				else find_last++;
 				if (sfull[strlen(sfull)-1]=='*'&&strchr(find_last, '.')==NULL) strcat(sfull, ".*");
@@ -3472,7 +3906,9 @@ void DOS_Shell::CMD_ATTRIB(char *args){
 	ctrlbrk=false;
 	dos.dta(save_dta);
 }
+#endif
 
+#if !defined(OSFREE)
 void DOS_Shell::CMD_PROMPT(char *args){
 	HELP("PROMPT");
 	if(args && *args) {
@@ -3482,7 +3918,9 @@ void DOS_Shell::CMD_PROMPT(char *args){
 		SetEnv("PROMPT","$P$G");
 	return;
 }
+#endif
 
+#if !defined(OSFREE)
 void DOS_Shell::CMD_PATH(char *args){
 	HELP("PATH");
 	if(args && *args){
@@ -3494,6 +3932,8 @@ void DOS_Shell::CMD_PATH(char *args){
 			*args = 0;
         if (args) {
             std::string vstr = args;
+            bool zdirpath = static_cast<Section_prop *>(control->GetSection("dos"))->Get_bool("drive z expand path");
+            if (zdirpath) GetExpandedPath(vstr);
             strcat(pathstring,vstr.c_str());
         }
 		this->ParseLine(pathstring);
@@ -3507,7 +3947,9 @@ void DOS_Shell::CMD_PATH(char *args){
 		}
 	}
 }
+#endif
 
+#if !defined(OSFREE)
 void DOS_Shell::CMD_VERIFY(char * args) {
 	HELP("VERIFY");
 	args = trim(args);
@@ -3520,7 +3962,10 @@ void DOS_Shell::CMD_VERIFY(char * args) {
 	else
 		WriteOut("Must specify ON or OFF\n");
 }
+#endif
 
+#if !defined(OSFREE)
+void dos_ver_menu(bool start);
 bool set_ver(char *s);
 void DOS_Shell::CMD_VER(char *args) {
 	HELP("VER");
@@ -3533,7 +3978,7 @@ void DOS_Shell::CMD_VER(char *args) {
     if (optV)
     {
         WriteOut("%d.%02d\n", dos.version.major, dos.version.minor);
-        if (optR) WriteOut("DOSBox-X %s / Ndless",VERSION);
+        if (optR) WriteOut("%s / %s / %d-bit", GIT_COMMIT_HASH, OS_PLATFORM_LONG, OS_BIT_INT);
         return;
     }
 	if (!optR && args && *args) {
@@ -3545,7 +3990,9 @@ void DOS_Shell::CMD_VER(char *args) {
 					WriteOut(MSG_Get("SHELL_INVALID_PARAMETER"), args);
 					return;
 				}
-				if (!set_ver(word))
+				if (set_ver(word))
+					dos_ver_menu(false);
+				else
 					WriteOut(MSG_Get("SHELL_CMD_VER_INVALID"));
 				return;
 			}
@@ -3561,11 +4008,13 @@ void DOS_Shell::CMD_VER(char *args) {
 			WriteOut(MSG_Get("SHELL_CMD_VER_INVALID"));
 			return;
 		}
+		dos_ver_menu(false);
 	} else {
-		WriteOut(MSG_Get("SHELL_CMD_VER_VER"),VERSION,"Ndless",dos.version.major,dos.version.minor);
-		if (optR) WriteOut("Platform: Ndless (ARM)\n");
+		WriteOut(MSG_Get("SHELL_CMD_VER_VER"),VERSION,SDL_STRING,dos.version.major,dos.version.minor);
+		if (optR) WriteOut("DOSBox-X Git commit %s, built on %s\nPlatform: %s %d-bit", GIT_COMMIT_HASH, UPDATED_STR, OS_PLATFORM_LONG, OS_BIT_INT);
 	}
 }
+#endif
 
 // OSFREE NTS: Even though we remove the command from the shell, the DIR command needs this to exist
 void DOS_Shell::CMD_VOL(char *args){
@@ -3606,13 +4055,24 @@ void DOS_Shell::CMD_VOL(char *args){
 	WriteOut(tree?MSG_Get("SHELL_CMD_VOL_SERIAL")+1:MSG_Get("SHELL_CMD_VOL_SERIAL"));
 	unsigned long serial_number=0x1234;
 	if (!strncmp(Drives[drive]->GetInfo(),"fatDrive ",9)) {
+#if !defined(OSFREE)
 		fatDrive* fdp = dynamic_cast<fatDrive*>(Drives[drive]);
 		if (fdp != NULL) serial_number=fdp->GetSerial();
+#endif
 	}
+#if defined (WIN32)
+	if (!strncmp(Drives[drive]->GetInfo(),"local ",6) || !strncmp(Drives[drive]->GetInfo(),"CDRom ",6)) {
+# if !defined(OSFREE)
+		localDrive* ldp = !strncmp(Drives[drive]->GetInfo(),"local ",6)?dynamic_cast<localDrive*>(Drives[drive]):dynamic_cast<cdromDrive*>(Drives[drive]);
+		if (ldp != NULL) serial_number=ldp->GetSerial();
+# endif
+	}
+#endif
 	WriteOut("%04X-%04X\n", serial_number/0x10000, serial_number%0x10000);
 	return;
 }
 
+#if !defined(OSFREE)
 void DOS_Shell::CMD_TRUENAME(char * args) {
 	HELP("TRUENAME");
 	bool optH=ScanCMDBool(args,"H");
@@ -3629,20 +4089,273 @@ void DOS_Shell::CMD_TRUENAME(char * args) {
 	uint8_t drive;
 	if (DOS_MakeName(name, fullname, &drive)) {
         if (optH) {
-            auto *ldp = dynamic_cast<localDrive*>(Drives[drive]);
-            char path[CROSS_LEN];
-            if (ldp && ldp->GetSystemFilename(path, fullname)) WriteOut("%s\n", path);
-            else WriteOut(MSG_Get("SHELL_ILLEGAL_DRIVE"));
+           if (!strncmp(Drives[drive]->GetInfo(),"local ",6) || !strncmp(Drives[drive]->GetInfo(),"CDRom ",6)) {
+               localDrive *ldp = dynamic_cast<localDrive*>(Drives[drive]);
+               Overlay_Drive *odp = dynamic_cast<Overlay_Drive*>(Drives[drive]);
+               std::string hostname = "";
+               if (odp) hostname = odp->GetHostName(fullname);
+               else if (ldp) hostname = ldp->GetHostName(fullname);
+               if (hostname.size()) {
+                   WriteOut_NoParsing(hostname.c_str(), true);
+                   WriteOut("\n");
+               }
+           }
         } else
+#if defined(WIN32) && !(defined(__MINGW32__) && !defined(__MINGW64_VERSION_MAJOR))
+ #if !defined(OSFREE)
+            if (Network_IsNetworkResource(fullname)) {
+                WriteOut_NoParsing(name, true);
+                WriteOut("\r\n");
+            } else
+ #endif
+#endif
             {
                 WriteOut("%c:\\", drive+'A');
-                WriteOut_NoParsing(fullname);
+                WriteOut_NoParsing(fullname, true);
                 WriteOut("\r\n");
             }
     }
 	else
 		WriteOut(dos.errorcode==DOSERR_PATH_NOT_FOUND?"Path not found\n":"File not found\n");
 }
+#endif
+
+void SetVal(const std::string& secname, const std::string& preval, const std::string& val);
+static void delayed_press(Bitu key) { KEYBOARD_AddKey((KBD_KEYS)key,true); }
+static void delayed_release(Bitu key) { KEYBOARD_AddKey((KBD_KEYS)key,false); }
+static void delayed_sdlpress(Bitu core) {
+	if(core==1) SetVal("cpu","core","normal");
+	else if(core==2) SetVal("cpu","core","simple");
+	else if(core==3) SetVal("cpu","core","dynamic");
+	else if(core==4) SetVal("cpu","core","full");
+}
+// ADDKEY patch was created by Moe
+void DOS_Shell::CMD_ADDKEY(char * args){
+	//HELP("ADDKEY");
+	StripSpaces(args);
+	if (!*args) {
+		WriteOut(MSG_Get("SHELL_SYNTAXERROR"));
+		return;
+	}
+    pic_tickindex_t delay = 0;
+    int duration = 0, core = 0;
+
+	while (*args) {
+		char *word=StripWord(args);
+		KBD_KEYS scankey = (KBD_KEYS)0;
+		char *tail;
+		bool alt = false, ctrl = false, shift = false;
+		while (word[1] == '-') {
+			switch (word[0]) {
+				case 'c':
+					ctrl = true;
+					word += 2;
+					break;
+				case 's':
+					shift = true;
+					word += 2;
+					break;
+				case 'a':
+					alt = true;
+					word += 2;
+					break;
+				default:
+					WriteOut(MSG_Get("SHELL_SYNTAXERROR"));
+					return;
+			}
+		}
+		if (!strcasecmp(word,"enter")) {
+			word[0] = (char)10;
+			word[1] = (char)0;
+		} else if (!strcasecmp(word,"space")) {
+			word[0] = (char)32;
+			word[1] = (char)0;
+		} else if (!strcasecmp(word,"bs")) {
+			word[0] = (char)8;
+			word[1] = (char)0;
+		} else if (!strcasecmp(word,"tab")) {
+			word[0] = (char)9;
+			word[1] = (char)0;
+		} else if (!strcasecmp(word,"escape")) {
+			word[0] = (char)27;
+			word[1] = (char)0;
+		} else if (!strcasecmp(word,"up")) {
+			word[0] = (char)141;
+			word[1] = (char)0;
+		} else if (!strcasecmp(word,"down")) {
+			word[0] = (char)142;
+			word[1] = (char)0;
+		} else if (!strcasecmp(word,"left")) {
+			word[0] = (char)143;
+			word[1] = (char)0;
+		} else if (!strcasecmp(word,"right")) {
+			word[0] = (char)144;
+			word[1] = (char)0;
+		} else if (!strcasecmp(word,"ins")) {
+			word[0] = (char)145;
+			word[1] = (char)0;
+		} else if (!strcasecmp(word,"del")) {
+			word[0] = (char)146;
+			word[1] = (char)0;
+		} else if (!strcasecmp(word,"home")) {
+			word[0] = (char)147;
+			word[1] = (char)0;
+		} else if (!strcasecmp(word,"end")) {
+			word[0] = (char)148;
+			word[1] = (char)0;
+		} else if (!strcasecmp(word,"pgup")) {
+			word[0] = (char)149;
+			word[1] = (char)0;
+		} else if (!strcasecmp(word,"pgdown")) {
+			word[0] = (char)150;
+			word[1] = (char)0;
+		} else if (!strcasecmp(word,"normal")) {
+			core = 1;
+		} else if (!strcasecmp(word,"simple")) {
+			core = 2;
+		} else if (!strcasecmp(word,"dynamic")) {
+			core = 3;
+		} else if (!strcasecmp(word,"full")) {
+			core = 4;
+		} else if (word[0] == 'k' && word[1] == 'p' && word[2] && !word[3]) {
+			word[0] = 151+word[2]-'0';
+			word[1] = 0;
+		} else if (word[0] == 'f' && word[1]) {
+			word[0] = 128+word[1]-'0';
+			if (word[1] == '1' && word[2]) word[0] = 128+word[2]-'0'+10;
+			word[1] = 0;
+		}
+		if (!word[1]) {
+			const int shiftflag = 0x1000000;
+			const int map[256] = {
+				0,0,0,0,0,0,0,0,
+				KBD_backspace,
+				KBD_tab,
+				KBD_enter,
+				0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+				KBD_esc,
+				0,0,0,0,
+				KBD_space, KBD_1|shiftflag, KBD_quote|shiftflag, KBD_3|shiftflag, KBD_4|shiftflag, KBD_5|shiftflag, KBD_7|shiftflag, KBD_quote,
+				KBD_9|shiftflag, KBD_0|shiftflag, KBD_8|shiftflag, KBD_equals|shiftflag, KBD_comma, KBD_minus, KBD_period, KBD_slash,
+				KBD_0, KBD_1, KBD_2, KBD_3, KBD_4, KBD_5, KBD_6, KBD_7,
+				KBD_8, KBD_9, KBD_semicolon|shiftflag, KBD_semicolon, KBD_comma|shiftflag, KBD_equals, KBD_period|shiftflag, KBD_slash|shiftflag,
+				KBD_2|shiftflag, KBD_a|shiftflag, KBD_b|shiftflag, KBD_c|shiftflag, KBD_d|shiftflag, KBD_e|shiftflag, KBD_f|shiftflag, KBD_g|shiftflag,
+				KBD_h|shiftflag, KBD_i|shiftflag, KBD_j|shiftflag, KBD_k|shiftflag, KBD_l|shiftflag, KBD_m|shiftflag, KBD_n|shiftflag, KBD_o|shiftflag,
+				KBD_p|shiftflag, KBD_q|shiftflag, KBD_r|shiftflag, KBD_s|shiftflag, KBD_t|shiftflag, KBD_u|shiftflag, KBD_v|shiftflag, KBD_w|shiftflag,
+				KBD_x|shiftflag, KBD_y|shiftflag, KBD_z|shiftflag, KBD_leftbracket, KBD_backslash, KBD_rightbracket, KBD_6|shiftflag, KBD_minus|shiftflag,
+				KBD_grave, KBD_a, KBD_b, KBD_c, KBD_d, KBD_e, KBD_f, KBD_g,
+				KBD_h, KBD_i, KBD_j, KBD_k, KBD_l, KBD_m, KBD_n, KBD_o,
+				KBD_p, KBD_q, KBD_r, KBD_s, KBD_t, KBD_u, KBD_v, KBD_w,
+				KBD_x, KBD_y, KBD_z, KBD_leftbracket|shiftflag, KBD_backslash|shiftflag, KBD_rightbracket|shiftflag, KBD_grave|shiftflag, 0,
+				0, KBD_f1, KBD_f2, KBD_f3, KBD_f4, KBD_f5, KBD_f6, KBD_f7, KBD_f8, KBD_f9, KBD_f10, KBD_f11, KBD_f12,
+				KBD_up, KBD_down, KBD_left, KBD_right, KBD_insert, KBD_delete, KBD_home, KBD_end, KBD_pageup, KBD_pagedown,
+				KBD_kp0, KBD_kp1, KBD_kp2, KBD_kp3, KBD_kp4, KBD_kp5, KBD_kp6, KBD_kp7, KBD_kp8, KBD_kp9,
+			};
+			scankey = (KBD_KEYS)(map[(unsigned char)word[0]] & ~shiftflag);
+			if (map[(unsigned char)word[0]] & shiftflag) shift = true;
+			if (!scankey && core == 0) {
+				WriteOut(MSG_Get("SHELL_SYNTAXERROR"),word);
+				return;
+			}
+			if (core == 0) word[0] = 0;
+		}
+		if (word[0] == 'p') {
+			delay += strtol(word+1,&tail,0);
+			if (tail && *tail) {
+				WriteOut(MSG_Get("SHELL_SYNTAXERROR"),word);
+				return;
+			}
+		} else if (word[0] == 'l') {
+			duration = strtol(word+1,&tail,0);
+			if (tail && *tail) {
+				WriteOut(MSG_Get("SHELL_SYNTAXERROR"),word);
+				return;
+			}
+		} else if (!word[0] || ((scankey = (KBD_KEYS)strtol(word,NULL,0)) > KBD_NONE && scankey < KBD_LAST)) {
+			if (shift) {
+				if (delay == 0) KEYBOARD_AddKey(KBD_leftshift,true);
+				else PIC_AddEvent(&delayed_press,delay++,KBD_leftshift);
+			}
+			if (ctrl) {
+				if (delay == 0) KEYBOARD_AddKey(KBD_leftctrl,true);
+				else PIC_AddEvent(&delayed_press,delay++,KBD_leftctrl);
+			}
+			if (alt) {
+				if (delay == 0) KEYBOARD_AddKey(KBD_leftalt,true);
+			else PIC_AddEvent(&delayed_press,delay++,KBD_leftalt);
+			}
+			if (delay == 0) KEYBOARD_AddKey(scankey,true);
+			else PIC_AddEvent(&delayed_press,delay++,scankey);
+
+			if (delay+duration == 0) KEYBOARD_AddKey(scankey,false);
+			else PIC_AddEvent(&delayed_release,delay+++duration,scankey);
+			if (alt) {
+				if (delay+duration == 0) KEYBOARD_AddKey(KBD_leftalt,false);
+				else PIC_AddEvent(&delayed_release,delay+++duration,KBD_leftalt);
+			}
+			if (ctrl) {
+				if (delay+duration == 0) KEYBOARD_AddKey(KBD_leftctrl,false);
+				else PIC_AddEvent(&delayed_release,delay+++duration,KBD_leftctrl);
+			}
+			if (shift) {
+				if (delay+duration == 0) KEYBOARD_AddKey(KBD_leftshift,false);
+				else PIC_AddEvent(&delayed_release,delay+++duration,KBD_leftshift);
+			}
+		} else if (core != 0) {
+			if (core == 1) {
+				if (delay == 0) SetVal("cpu","core","normal");
+				else PIC_AddEvent(&delayed_sdlpress,delay++,1);
+			} else if (core == 2) {
+				if (delay == 0) SetVal("cpu","core","simple");
+				else PIC_AddEvent(&delayed_sdlpress,delay++,2);
+			} else if (core == 3) {
+				if (delay == 0) SetVal("cpu","core","dynamic");
+				else PIC_AddEvent(&delayed_sdlpress,delay++,3);
+			} else if (core == 4) {
+				if (delay == 0) SetVal("cpu","core","full");
+				else PIC_AddEvent(&delayed_sdlpress,delay++,4);
+			}
+		} else {
+			WriteOut(MSG_Get("SHELL_SYNTAXERROR"),word);
+			return;
+		}
+	}
+ }
+
+#if !defined(OSFREE)
+#  if C_DEBUG
+extern bool tohide;
+bool debugger_break_on_exec = false;
+unsigned int debugger_box_depth = 0;
+void DEBUG_Enable_Handler(bool pressed);
+void DOS_Shell::CMD_DEBUGBOX(char * args) {
+    while (*args == ' ') args++;
+	std::string argv=std::string(args);
+	args=StripArg(args);
+	HELP("DEBUGBOX");
+    /* TODO: The command as originally taken from DOSBox SVN supported a /NOMOUSE option to remove the INT 33h vector */
+    if (!*args) {
+        tohide=false;
+        DEBUG_Enable_Handler(true);
+        tohide=true;
+        return;
+    } else if (!strcmp(args,"-?")) {
+		args[0]='/';
+		HELP("DEBUGBOX");
+		return;
+    }
+    debugger_break_on_exec = true;
+#if defined(C_DOSBOX_AGENT)
+    ++debugger_box_depth;
+#endif
+    DoCommand((char *)argv.c_str());
+#if defined(C_DOSBOX_AGENT)
+    --debugger_box_depth;
+#endif
+    debugger_break_on_exec = false;
+}
+# endif
+#endif
 
 char *str_replace(const char *orig, const char *rep, const char *with) {
     char *result, *ins, *tmp;
@@ -3722,7 +4435,7 @@ void DOS_Shell::CMD_FOR(char *args) {
 		if (strchr(fp, '?') || strchr(fp, '*')) {
 			char name[DOS_NAMELENGTH_ASCII], lname[LFN_NAMELENGTH], spath[DOS_PATHLENGTH], path[DOS_PATHLENGTH], pattern[DOS_PATHLENGTH], full[DOS_PATHLENGTH], *r;
 			if (!DOS_Canonicalize(fp,full)) return;
-			r=strrchr(full, '\\');
+			r=strrchr_dbcs(full, '\\');
 			if (r!=NULL) {
 				*r=0;
 				strcpy(path, full);
@@ -3749,8 +4462,8 @@ void DOS_Shell::CMD_FOR(char *args) {
 			DOS_DTA dta(dos.dta());
 			std::vector<std::string> sources;
 			std::string tmp;
-
-
+			int fbak=lfn_filefind_handle;
+			lfn_filefind_handle=lfn?LFN_FILEFIND_INTERNAL:LFN_FILEFIND_NONE;
 			if (DOS_FindFirst((std::string(spath)+std::string(pattern)).c_str(), ~(DOS_ATTR_VOLUME|DOS_ATTR_DIRECTORY|DOS_ATTR_DEVICE|DOS_ATTR_HIDDEN|DOS_ATTR_SYSTEM)))
 				{
 				dta.GetResult(name, lname, size, hsize, date, time, attr);
@@ -3763,7 +4476,7 @@ void DOS_Shell::CMD_FOR(char *args) {
 					sources.push_back(tmp);
 					}
 				}
-
+			lfn_filefind_handle=fbak;
 			for (std::vector<std::string>::iterator source = sources.begin(); source != sources.end(); ++source)
 				DoCommand(str_replace(args, s, source->c_str()));
 		} else
@@ -3773,6 +4486,7 @@ void DOS_Shell::CMD_FOR(char *args) {
 	}
 }
 
+#if !defined(OSFREE)
 void DOS_Shell::CMD_LFNFOR(char * args) {
 	HELP("LFNFOR");
 	args = trim(args);
@@ -3785,7 +4499,9 @@ void DOS_Shell::CMD_LFNFOR(char * args) {
 	else
 		WriteOut("Must specify ON or OFF\n");
 }
+#endif
 
+#if !defined(OSFREE)
 void DOS_Shell::CMD_ALIAS(char* args) {
     HELP("ALIAS");
 	args = trim(args);
@@ -3820,7 +4536,9 @@ void DOS_Shell::CMD_ALIAS(char* args) {
         }
     }
 }
+#endif
 
+#if !defined(OSFREE)
 void DOS_Shell::CMD_ASSOC(char* args) {
     HELP("ASSOC");
 	args = trim(args);
@@ -3859,17 +4577,146 @@ void DOS_Shell::CMD_ASSOC(char* args) {
         }
     }
 }
+#endif
 
+#if !defined(OSFREE)
 void DOS_Shell::CMD_HISTORY(char* args) {
     HELP("HISTORY");
     if (ScanCMDBool(args,"C"))
         l_history.clear();
     for (auto it = l_history.rbegin(); it != l_history.rend(); ++it) {
-        WriteOut_NoParsing(it->c_str());
+        WriteOut_NoParsing(it->c_str(), true);
         WriteOut("\n");
     }
 }
+#endif
 
+void CAPTURE_StartCapture(void);
+void CAPTURE_StopCapture(void);
+
+void CAPTURE_StartWave(void);
+void CAPTURE_StopWave(void);
+
+void CAPTURE_StartMTWave(void);
+void CAPTURE_StopMTWave(void);
+
+void CAPTURE_StartOPL(void);
+void CAPTURE_StopOPL(void);
+
+#if !defined(OSFREE)
+// Explanation: Start capture, run program, stop capture when program exits.
+//              Great for gameplay footage or demoscene capture.
+//
+//              The command name is chosen not to conform to the 8.3 pattern
+//              on purpose to avoid conflicts with any existing DOS applications.
+void DOS_Shell::CMD_DXCAPTURE(char * args) {
+    while (*args == ' ') args++;
+	std::string argv=std::string(args);
+	args=StripArg(args);
+	HELP("DXCAPTURE");
+    bool cap_video = false;
+    bool cap_audio = false;
+    bool cap_mtaudio = false;
+    bool cap_opl = false;
+    const unsigned long default_post_exit_delay_ms = 3000; /* 3 sec */
+    unsigned long post_exit_delay_ms = default_post_exit_delay_ms;
+
+    if (!strcmp(args,"-?")) {
+		args[0]='/';
+		HELP("DXCAPTURE");
+		return;
+	}
+
+    args=(char *)argv.c_str();
+    char *arg1;
+    while (strlen(args)&&args[0]=='/') {
+		arg1=StripArg(args);
+		upcase(arg1);
+		if (!(strcmp(arg1,"/V")))
+			cap_video = true;
+		else if (!(strcmp(arg1,"/-V")))
+			cap_video = false;
+		else if (!(strcmp(arg1,"/A")))
+			cap_audio = true;
+        else if (!(strcmp(arg1,"/O")))
+			cap_opl = true;
+		else if (!(strcmp(arg1,"/-A")))
+			cap_audio = false;
+        else if (!(strcmp(arg1,"/-O")))
+			cap_opl = false;
+		else if (!(strcmp(arg1,"/M")))
+			cap_mtaudio = true;
+		else if (!(strcmp(arg1,"/-M")))
+			cap_mtaudio = false;
+		else if (!(strcmp(arg1,"/D")))
+			post_exit_delay_ms = default_post_exit_delay_ms;
+		else if (!(strcmp(arg1,"/-D")))
+			post_exit_delay_ms = 0;
+		else {
+			WriteOut(MSG_Get("SHELL_ILLEGAL_SWITCH"),arg1);
+			return;
+		}
+    }
+
+    if (!cap_video && !cap_audio && !cap_mtaudio && !cap_opl)
+        cap_video = true;
+
+    if (cap_video)
+        CAPTURE_StartCapture();
+    if (cap_audio)
+        CAPTURE_StartWave();
+    if (cap_mtaudio)
+        CAPTURE_StartMTWave();
+    if (cap_opl)
+        CAPTURE_StartOPL();
+
+    DoCommand(args);
+
+    if (post_exit_delay_ms > 0) {
+        LOG_MSG("Pausing for post exit delay (%.3f seconds)",(double)post_exit_delay_ms / 1000);
+
+        uint32_t lasttick=GetTicks();
+        while ((GetTicks()-lasttick)<post_exit_delay_ms) {
+            CALLBACK_Idle();
+
+            if (machine == MCH_PC98) {
+                reg_eax = 0x0100;   // sense key
+                CALLBACK_RunRealInt(0x18);
+                SETFLAGBIT(ZF,reg_bh == 0);
+            }
+            else {
+                reg_eax = 0x0100;
+                CALLBACK_RunRealInt(0x16);
+            }
+
+            if (!GETFLAG(ZF)) {
+                if (machine == MCH_PC98) {
+                    reg_eax = 0x0000;   // read key
+                    CALLBACK_RunRealInt(0x18);
+                }
+                else {
+                    reg_eax = 0x0000;
+                    CALLBACK_RunRealInt(0x16);
+                }
+
+                if (reg_al == 32/*space*/ || reg_al == 27/*escape*/)
+                    break;
+            }
+        }
+    }
+
+    if (cap_video)
+        CAPTURE_StopCapture();
+    if (cap_audio)
+        CAPTURE_StopWave();
+    if (cap_mtaudio)
+        CAPTURE_StopMTWave();
+    if (cap_opl)
+        CAPTURE_StopOPL();
+}
+#endif
+
+#if !defined(OSFREE)
 void DOS_Shell::CMD_CTTY(char * args) {
 	HELP("CTTY");
 	/* NTS: This is written to emulate the simplistic parsing in MS-DOS 6.22 */
@@ -3897,7 +4744,9 @@ void DOS_Shell::CMD_CTTY(char * args) {
 	}
 	DOS_CloseFile(handle);
 }
+#endif
 
+#if !defined(OSFREE)
 void DOS_Shell::CMD_COUNTRY(char * args) {
 	HELP("COUNTRY");
 	if (char* rem = ScanCMDRemain(args)) {
@@ -3919,3 +4768,268 @@ void DOS_Shell::CMD_COUNTRY(char * args) {
 	WriteOut("Invalid country code - %s\n", StripArg(args));
 	return;
 }
+#endif
+
+#if !defined(OSFREE)
+extern bool jfont_init, finish_prepare, isDBCSCP();
+extern Bitu DOS_LoadKeyboardLayout(const char * layoutname, int32_t codepage, const char * codepagefile);
+void runRescan(const char *str), MSG_Init(), JFONT_Init(), InitFontHandle(), ShutFontHandle(), initcodepagefont(), DOSBox_SetSysMenu();
+int setTTFMap(bool changecp);
+int toSetCodePage(DOS_Shell *shell, int newCP, int opt) {
+    if((TTF_using() && isSupportedCP(newCP)) || !TTF_using()) {
+        int32_t oldcp = dos.loaded_codepage, cpbak = newCP;
+        Bitu keyb_error;
+        if(IS_PC98_ARCH || IS_JEGA_ARCH) newCP = 932;
+        else if(IS_DOSV) {
+            if(IS_JDOSV) newCP = 932;
+            else if(IS_PDOSV) newCP = 936;
+            else if(IS_KDOSV) newCP = 949;
+            else if(IS_TDOSV) newCP = 950;
+        }
+        else if (!CheckDBCSCP(newCP)){
+            keyb_error = DOS_ChangeCodepage(newCP, "auto");
+            if (keyb_error != KEYB_NOERROR) {
+                dos.loaded_codepage = oldcp;
+                return -1;
+            }
+        }
+        if(newCP != cpbak) LOG_MSG("SHELL: Invalid codepage %d, set to %d.", cpbak, newCP);
+        dos.loaded_codepage = newCP;
+        int missing = 0;
+#if defined(USE_TTF)
+		missing = TTF_using() ? setTTFCodePage() : 0;
+#endif
+        if (!TTF_using()) initcodepagefont();
+        if (opt==-1) {
+            MSG_Init();
+#if DOSBOXMENU_TYPE == DOSBOXMENU_HMENU
+            mainMenu.unbuild();
+            mainMenu.rebuild();
+            if (!GFX_GetPreventFullscreen()) {
+                if (menu.toggle) DOSBox_SetMenu(); else DOSBox_NoMenu();
+            }
+#endif
+            DOSBox_SetSysMenu();
+        }
+        if(isDBCSCP()) {
+            ShutFontHandle();
+            InitFontHandle();
+            JFONT_Init();
+            SetupDBCSTable();
+            if(newCP == 950 && !chinasea) makestdcp950table();
+            if(newCP == 951 && chinasea) makeseacp951table();
+        }
+        if (finish_prepare) runRescan("-A -Q");
+#if C_OPENGL && DOSBOXMENU_TYPE == DOSBOXMENU_SDLDRAW
+        if(OpenGL_using() && control->opt_lang.size())
+            UpdateSDLDrawTexture();
+#endif
+#if defined(USE_TTF)
+        if ((opt==-1||opt==-2)&&TTF_using()) {
+            Section_prop * ttf_section = static_cast<Section_prop *>(control->GetSection("ttf"));
+            const char *font = ttf_section->Get_string("font");
+            if (!font || !*font) {
+                ttf_reset();
+#if C_PRINTER
+                if (printfont) UpdateDefaultPrinterFont();
+#endif
+            }
+        }
+#endif
+        if(newCP != lastsetcp) {
+            LOG_MSG("Codepage set to %d", newCP);
+            lastsetcp = newCP;
+#if defined(USE_TTF)
+            setTTFMap(true/* force update mapping */);
+#endif
+        }
+        return missing;
+    } else if (opt<1 && shell) {
+       shell->WriteOut(MSG_Get("SHELL_CMD_CHCP_INVALID"), std::to_string(newCP).c_str());
+    }
+    return -1;
+}
+#endif
+
+#if !defined(OSFREE)
+const char* DOS_GetLoadedLayout(void);
+Bitu DOS_ChangeCodepage(int32_t codepage, const char* codepagefile);
+Bitu DOS_ChangeKeyboardLayout(const char* layoutname, int32_t codepage);
+#endif
+
+#if !defined(OSFREE)
+void DOS_Shell::CMD_CHCP(char * args) {
+	HELP("CHCP");
+	args = trim(args);
+	if (!*args) {
+		WriteOut(MSG_Get("SHELL_CMD_CHCP_ACTIVE"), dos.loaded_codepage);
+		return;
+	}
+    if (IS_PC98_ARCH || IS_JEGA_ARCH) {
+        WriteOut("Changing code page is not supported for the PC-98 or JEGA/AX system.\n");
+        return;
+    }
+    if (IS_DOSV || IS_J3100)
+    {
+        WriteOut("Changing code page is not supported for the DOS/V or J-3100 system.\n");
+        return;
+    }
+	int32_t newCP;
+	char buff[256], *r;
+    int missing = 0, n = sscanf(args, "%d%s", &newCP, buff);
+    auto iter = langcp_map.find(newCP);
+    const char* layout_name = DOS_GetLoadedLayout();
+    int32_t cp = dos.loaded_codepage;
+    Bitu keyb_error;
+    if(n == 1) {
+        if (!TTF_using() || (TTF_using() && isSupportedCP(newCP))){
+            bool load_language = SwitchLanguage(cp, newCP, true);
+            CHCP_changed = true;
+            missing = toSetCodePage(this, newCP, load_language ? -1: -2);
+            if(missing > 0) WriteOut(MSG_Get("SHELL_CMD_CHCP_MISSING"), missing);
+            else if(missing < 0) {
+                WriteOut(MSG_Get("SHELL_CMD_CHCP_INVALID"), StripArg(args));
+                CHCP_changed = false;
+                return;
+            }
+        }
+        else {
+            if(TTF_using() && !isSupportedCP(newCP)) {
+                WriteOut(MSG_Get("SHELL_CMD_CHCP_INVALID"), StripArg(args));
+                LOG_MSG("CHCP: Codepage %d not supported for TTF output", newCP);
+            }
+            else {
+                WriteOut(MSG_Get("SHELL_CMD_CHCP_INVALID"), StripArg(args));
+            }
+            CHCP_changed = false;
+            return;
+        }
+        CHCP_changed = false;
+        WriteOut(MSG_Get("SHELL_CMD_CHCP_ACTIVE"), dos.loaded_codepage);
+    }
+    else if(n == 2 && strlen(buff)) {
+        if(*buff == ':' && strchr(StripArg(args), ':')) {
+            std::string name = buff + 1;
+            if(name.empty() && iter != langcp_map.end()) name = iter->second;
+            if(!TTF_using() || (TTF_using() && isSupportedCP(newCP))) {
+                CHCP_changed = true;
+                missing = toSetCodePage(this, newCP, -1);
+                if(missing > 0) WriteOut(MSG_Get("SHELL_CMD_CHCP_MISSING"), missing);
+                else if(missing < 0) {
+                    WriteOut(MSG_Get("SHELL_CMD_CHCP_INVALID"), StripArg(args));
+                    CHCP_changed = false;
+                    return;
+                }
+            }
+            if(name.size() && dos.loaded_codepage == newCP) {
+                SetVal("dosbox", "language", name);
+                Load_Language(name);
+            }
+            WriteOut(MSG_Get("SHELL_CMD_CHCP_ACTIVE"), dos.loaded_codepage);
+            CHCP_changed = false;
+            return;
+        }
+#if defined(USE_TTF)
+        if(ttf.inUse) {
+            if(isSupportedCP(newCP)) {
+                missing = toSetCodePage(this, newCP, -1);
+                if(missing > -1) SwitchLanguage(cp, newCP, true);
+                if(missing > 0) WriteOut(MSG_Get("SHELL_CMD_CHCP_MISSING"), missing);
+                LOG_MSG("CHCP: Loading cpi/cpx files ignored for TTF output");
+            }
+            else {
+                WriteOut(MSG_Get("SHELL_CMD_CHCP_INVALID"), StripArg(args));
+                LOG_MSG("CHCP: Codepage %d not supported for TTF output", newCP);
+                return;
+            }
+        }
+        else {
+#endif
+            altcp = 0;
+            for(int i = 0; i < 256; i++) altcp_to_unicode[i] = 0;
+            std::string cpfile = buff;
+            FILE* file = fopen(cpfile.c_str(), "r"); /* should check the result */
+            std::string exepath = GetDOSBoxXPath();
+            if(!file && exepath.size()) file = fopen((exepath + CROSS_FILESPLIT + cpfile).c_str(), "r");
+            if(file && newCP > 0 && !CheckDBCSCP(newCP)) {
+                altcp = newCP;
+                char line[256], * l = line;
+                while(fgets(line, sizeof(line), file)) {
+                    l = trim(l);
+                    if(!strlen(l)) continue;
+                    r = strchr(l, '#');
+                    if(r) *r = 0;
+                    l = trim(l);
+                    if(!strlen(l) || strncasecmp(l, "0x", 2)) continue;
+                    r = strchr(l, ' ');
+                    if(!r) r = strchr(l, '\t');
+                    if(!r) continue;
+                    *r = 0;
+                    int ind = (int)strtol(l + 2, NULL, 16);
+                    r = trim(r + 1);
+                    if(ind > 0xFF || strncasecmp(r, "0x", 2)) continue;
+                    int map = (int)strtol(r + 2, NULL, 16);
+                    altcp_to_unicode[ind] = map;
+                }
+                if(file) fclose(file);
+                keyb_error = DOS_ChangeCodepage(newCP, cpfile.c_str());
+                if(keyb_error == KEYB_NOERROR) {
+                    if(layout_name != NULL) {
+                        keyb_error = DOS_ChangeKeyboardLayout(layout_name, cp);
+                    }
+                }
+                WriteOut(MSG_Get("SHELL_CMD_CHCP_ACTIVE"), dos.loaded_codepage);
+#if defined(USE_TTF)
+                if(missing > 0) WriteOut(MSG_Get("SHELL_CMD_CHCP_MISSING"), missing);
+#endif
+            }
+            else
+                WriteOut(MSG_Get("SHELL_CMD_CHCP_INVALID"), StripArg(args));
+            if(file) fclose(file);
+#if defined(USE_TTF)
+        }
+#endif
+    }
+    else WriteOut(MSG_Get("SHELL_CMD_CHCP_INVALID"), StripArg(args));
+	return;
+}
+#endif
+
+#if !defined(OSFREE)
+void DOS_Shell::CMD_VTEXT(char *args)
+{
+	HELP("VTEXT");
+    if (!IS_DOSV) {
+        WriteOut("This command is only supported in DOS/V mode.\n");
+        return;
+    }
+	if (char* rem = ScanCMDRemain(args)) {
+		WriteOut(MSG_Get("SHELL_ILLEGAL_SWITCH"), rem);
+		return;
+	}
+	args = trim(args);
+	if(args && *args) {
+		uint8_t new_mode = 0xff;
+		char *word  = StripWord(args);
+		if(!strcasecmp(word, "1"))
+			new_mode = 0x70;
+		else if(!strcasecmp(word, "2"))
+			new_mode = 0x78;
+		else if(!strcasecmp(word, "0"))
+			new_mode = 0x03;
+		else {
+			WriteOut(MSG_Get("SHELL_INVALID_PARAMETER"), word);
+			return;
+		}
+		if(new_mode != 0xff) {
+            uint16_t oldax=reg_ax;
+            reg_ax = new_mode;
+            CALLBACK_RunRealInt(0x10);
+			if(new_mode == 0x78) new_mode = 0x70;
+			reg_ax = oldax;
+		}
+	}
+	uint8_t mode = real_readb(BIOSMEM_SEG, BIOSMEM_CURRENT_MODE);
+	WriteOut(MSG_Get(mode == 0x70?"SHELL_CMD_VTEXT_ON":"SHELL_CMD_VTEXT_OFF"));
+}
+#endif

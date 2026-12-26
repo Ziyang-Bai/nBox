@@ -1,5 +1,3 @@
-/* Modified for nBOX-X on 2026-12-18. */
-
 /*
  *  Copyright (C) 2002-2021  The DOSBox Team
  *
@@ -29,6 +27,8 @@ extern bool ignore_sequencer_blanking;
 extern bool non_cga_ignore_oddeven_engage;
 extern bool vga_ignore_extended_memory_bit;
 
+extern bool vga_render_on_demand;
+void VGA_RenderOnDemandUpTo(void);
 
 Bitu read_p3c4(Bitu /*port*/,Bitu /*iolen*/) {
 	return seq(index);
@@ -67,7 +67,21 @@ void write_p3c4(Bitu /*port*/,Bitu val,Bitu /*iolen*/) {
 	 *   [http://www.pouet.net/prod.php?which=12630]
 	 */
 
-	val &= 0x0F;
+	if (machine == MCH_VGA) {
+		if (svgaCard == SVGA_S3Trio)
+			val &= 0x3F;	// observed behavior: only the low 6 bits
+		else if (svgaCard == SVGA_TsengET4K)
+			val &= 0x07;	// observed behavior: only the low 3 bits
+		else if (svgaCard == SVGA_TsengET3K)
+			val &= 0x07;	// FIXME: reasonable guess, since the ET4000 does it too
+		else
+			val &= 0x0F;	// FIXME: reasonable guess
+
+        /* Paradise/Western Digital sequencer registers appear to repeat every 0x40 aka decoding bits [5:0] */
+	}
+	else if (machine == MCH_EGA) {
+		val &= 0x0F; // FIXME: reasonable guess
+	}
 
 	seq(index)=(uint8_t)val;
 }
@@ -121,18 +135,21 @@ unsigned int VGA_ComplexityCheck_ODDEVEN(void) {
 	return vga.complexity.setf(VGACMPLX_ODDEVEN,unusual);
 }
 
-void write_p3c5(Bitu /*port*/,Bitu val,Bitu /*iolen*/) {
+void write_p3c5(Bitu /*port*/,Bitu val,Bitu iolen) {
 	unsigned int cmplx = 0;
+
+	if (vga.dosboxig.vga_reg_lockout)
+		return;
 
 //	LOG_MSG("SEQ WRITE reg %X val %X",seq(index),val);
 	switch(seq(index)) {
 	case 0:		/* Reset */
-		VGA_RenderOnDemandUpTo();
+		if (vga_render_on_demand) VGA_RenderOnDemandUpTo();
 		seq(reset)=(uint8_t)val;
 		break;
 	case 1:		/* Clocking Mode */
 		if (val!=seq(clocking_mode)) {
-			VGA_RenderOnDemandUpTo();
+			if (vga_render_on_demand) VGA_RenderOnDemandUpTo();
 			// don't resize if only the screen off bit was changed
 			if ((val&(~0x20u))!=(seq(clocking_mode)&(~0x20u))) {
 				seq(clocking_mode)=(uint8_t)val;
@@ -171,7 +188,7 @@ void write_p3c5(Bitu /*port*/,Bitu val,Bitu /*iolen*/) {
 		break;
 	case 3:		/* Character Map Select */
 		{
-			VGA_RenderOnDemandUpTo();
+			if (vga_render_on_demand) VGA_RenderOnDemandUpTo();
 			seq(character_map_select)=(uint8_t)val;
 			uint8_t font1=(val & 0x3) << 1;
 			if (IS_VGA_ARCH) font1|=(val & 0x10) >> 4;
@@ -213,13 +230,17 @@ void write_p3c5(Bitu /*port*/,Bitu val,Bitu /*iolen*/) {
 		}
 		break;
 	default:
-		LOG(LOG_VGAMISC,LOG_NORMAL)("VGA:SEQ:Write to illegal index %2X",seq(index));
+		if (svga.write_p3c5) {
+			svga.write_p3c5(seq(index), val, iolen);
+		} else {
+			LOG(LOG_VGAMISC,LOG_NORMAL)("VGA:SEQ:Write to illegal index %2X",seq(index));
+		}
 		break;
 	}
 }
 
 
-Bitu read_p3c5(Bitu /*port*/,Bitu /*iolen*/) {
+Bitu read_p3c5(Bitu /*port*/,Bitu iolen) {
 //	LOG_MSG("VGA:SEQ:Read from index %2X",seq(index));
 	switch(seq(index)) {
 	case 0:			/* Reset */
@@ -238,6 +259,8 @@ Bitu read_p3c5(Bitu /*port*/,Bitu /*iolen*/) {
 		return seq(memory_mode);
 		break;
 	default:
+		if (svga.read_p3c5)
+			return svga.read_p3c5(seq(index), iolen);
 		break;
 	}
 	return 0;
@@ -245,8 +268,39 @@ Bitu read_p3c5(Bitu /*port*/,Bitu /*iolen*/) {
 
 
 void VGA_SetupSEQ(void) {
-	IO_RegisterWriteHandler(0x3c4,write_p3c4,IO_MB);
-	IO_RegisterWriteHandler(0x3c5,write_p3c5,IO_MB);
-	IO_RegisterReadHandler(0x3c4,read_p3c4,IO_MB);
-	IO_RegisterReadHandler(0x3c5,read_p3c5,IO_MB);
+	if (IS_EGAVGA_ARCH) {
+		IO_RegisterWriteHandler(0x3c4,write_p3c4,IO_MB);
+		IO_RegisterWriteHandler(0x3c5,write_p3c5,IO_MB);
+		if (IS_VGA_ARCH) {
+			IO_RegisterReadHandler(0x3c4,read_p3c4,IO_MB);
+			IO_RegisterReadHandler(0x3c5,read_p3c5,IO_MB);
+		}
+	}
+}
+
+void VGA_UnsetupSEQ(void) {
+    IO_FreeWriteHandler(0x3c4,IO_MB);
+    IO_FreeReadHandler(0x3c4,IO_MB);
+    IO_FreeWriteHandler(0x3c5,IO_MB);
+    IO_FreeReadHandler(0x3c5,IO_MB);
+}
+
+// save state support
+void POD_Save_VGA_Seq( std::ostream& stream )
+{
+	// - pure struct data
+	WRITE_POD( &vga.seq, vga.seq );
+
+
+	// no static globals found
+}
+
+
+void POD_Load_VGA_Seq( std::istream& stream )
+{
+	// - pure struct data
+	READ_POD( &vga.seq, vga.seq );
+
+
+	// no static globals found
 }

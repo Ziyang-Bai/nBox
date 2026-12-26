@@ -1,5 +1,3 @@
-/* Modified for nBOX-X on 2026-12-18. */
-
 /*
  *  Copyright (C) 2002-2021  The DOSBox Team
  *
@@ -86,9 +84,26 @@ struct CommandTail{
 extern bool dos_kernel_disabled;
 extern std::string RunningProgram;
 
+#if !defined(OSFREE)
+#define IS_DOS_JAPANESE (!dos_kernel_disabled && mem_readb(Real2Phys(dos.tables.dbcs) + 0x02) == 0x81 && mem_readb(Real2Phys(dos.tables.dbcs) + 0x03) == 0x9F)
+#define IS_DOS_CJK (!dos_kernel_disabled && ((mem_readb(Real2Phys(dos.tables.dbcs) + 0x02) == 0x81 || mem_readb(Real2Phys(dos.tables.dbcs) + 0x02) == 0xA1) && (mem_readb(Real2Phys(dos.tables.dbcs) + 0x03) == 0x9F || mem_readb(Real2Phys(dos.tables.dbcs) + 0x03) == 0xFE)))
+#define IS_DOSV (dos.set_jdosv_enabled || dos.set_kdosv_enabled || dos.set_pdosv_enabled || dos.set_tdosv_enabled)
+#define IS_JDOSV (dos.set_jdosv_enabled)
+#define IS_KDOSV (dos.set_kdosv_enabled)
+#define IS_PDOSV (dos.set_pdosv_enabled)
+#define IS_TDOSV (dos.set_tdosv_enabled)
+#define IS_J3100 (dos.set_j3100_enabled)
+#else
+/* OSFREE: You don't get any of this! */
 #define IS_DOS_JAPANESE (0)
 #define IS_DOS_CJK (0)
+#define IS_DOSV (0)
+#define IS_JDOSV (0)
+#define IS_KDOSV (0)
+#define IS_PDOSV (0)
+#define IS_TDOSV (0)
 #define IS_J3100 (0)
+#endif
 
 extern uint16_t first_umb_seg;
 extern uint16_t first_umb_size;
@@ -125,11 +140,19 @@ extern "C" {
 
 typedef signed char         INT8, *PINT8;
 typedef signed short        INT16, *PINT16;
+#ifdef __TINSPIRE__
+typedef int32_t             INT32, *PINT32;
+#else
 typedef signed int          INT32, *PINT32;
+#endif
 //typedef signed __int64      INT64, *PINT64;
 typedef unsigned char       UINT8, *PUINT8;
 typedef unsigned short      UINT16, *PUINT16;
+#ifdef __TINSPIRE__
+typedef uint32_t            UINT32, *PUINT32;
+#else
 typedef unsigned int        UINT32, *PUINT32;
+#endif
 //typedef unsigned __int64    UINT64, *PUINT64;
 #ifdef __cplusplus
 }
@@ -205,6 +228,9 @@ extern DOS_Drive * Drives[DOS_DRIVES];
 extern DOS_Device * Devices[DOS_DEVICES];
 
 extern uint8_t ZDRIVE_NUM;
+#ifdef NBOX_X
+void DiskActivity(bool write);
+#endif
 
 extern uint8_t dos_copybuf[0x10000];
 
@@ -350,6 +376,13 @@ bool DOS_GetAllocationInfo(uint8_t drive,uint16_t * _bytes_sector,uint8_t * _sec
 
 /* Extra DOS Interrupts */
 void DOS_SetupMisc(void);
+/* AMIS (INT 2Dh) provider "DOS-UTF8" "CLIPBRD": UTF-8 text of the clipboard API for the processes that ask for it */
+bool DOS_UTF8Clipboard(void);
+void DOS_UTF8_ProcessEnded(uint16_t psp);
+bool DOS_UTF8Names_Available(void);
+bool DOS_UTF8Names_Call(uint8_t fn);
+bool DOS_UTF8NamesMode(void);
+void DOS_UTF8Names_ProcessEnded(uint16_t psp);
 
 /* The DOS Tables */
 void DOS_SetupTables(void);
@@ -387,8 +420,22 @@ static INLINE uint16_t DOS_PackDate(uint16_t year,uint16_t mon,uint16_t day) {
 	return ((year-1980)&0x7f)<<9 | (mon&0x3f) << 5 | (day&0x1f);
 }
 
+/* Modified for nBOX-X on 2026-12-23. */
 /* fopen64, ftello64, fseeko64 */
-#if defined(__linux__)
+#if defined(__TINSPIRE__)
+ #include <climits>
+ #include <cerrno>
+ #define fopen64 fopen
+ #define ftello64 ftell
+ #define fseek_ofs_t int64_t
+ static inline int fseeko64(FILE *file, int64_t offset, int origin) {
+     if (offset < LONG_MIN || offset > LONG_MAX) {
+         errno = EOVERFLOW;
+         return -1;
+     }
+     return fseek(file, (long)offset, origin);
+ }
+#elif defined(__linux__)
  #define fseek_ofs_t long
 #elif defined (_MSC_VER)
  #define fopen64 fopen
@@ -662,11 +709,13 @@ class DOS_DTA:public MemStruct{
 public:
 	DOS_DTA(RealPt addr) { SetPt(addr); }
 
+    int GetFindData(int fmt,char * finddata,int *c);
+	
 	void SetupSearch(uint8_t _sdrive,uint8_t _sattr,const char * pattern);
-	void SetResult(const char *name,uint32_t size,uint16_t date,uint16_t time,uint8_t attr);
+	void SetResult(const char * _name,const char * _lname,uint32_t _size,uint32_t _hsize,uint16_t _date,uint16_t _time,uint8_t _attr);
 	
 	uint8_t GetSearchDrive(void);
-	void GetSearchParams(uint8_t &attr,char *pattern);
+	void GetSearchParams(uint8_t & _sattr,char * _spattern,bool lfn);
     void GetResult(char * _name,char * _lname,uint32_t & _size,uint32_t & _hsize,uint16_t & _date,uint16_t & _time,uint8_t & _attr);
 
 	void	SetDirID(uint16_t entry)			{ sSave(sDTA,dirID,entry); };
@@ -984,6 +1033,7 @@ extern std::list<DOS_GetMemLog_Entry> DOS_GetMemLog;
 
 extern int customcp, altcp;
 bool isSupportedCP(int cp);
+void SetupDBCSTable(void);
 const char* DOS_GetLoadedLayout(void);
 
 enum COUNTRYNO {
@@ -1056,6 +1106,129 @@ enum COUNTRYNO {
 	Uzbekistan = 998,
 };
 
+const std::map<std::string, int> country_code_map {
+	// reference: https://gitlab.com/FreeDOS/base/keyb_lay/-/blob/master/DOC/KEYB/LAYOUTS/LAYOUTS.TXT
+	{"ar462",  COUNTRYNO::Arabic         },
+	{"ar470",  COUNTRYNO::Arabic         },
+	{"az",     COUNTRYNO::Azerbaijan     },
+	{"ba",     COUNTRYNO::Bosnia         },
+	{"be",     COUNTRYNO::Belgium        },
+	{"bg",     COUNTRYNO::Bulgaria       }, // 101-key
+	{"bg103",  COUNTRYNO::Bulgaria       }, // 101-key, Phonetic
+	{"bg241",  COUNTRYNO::Bulgaria       }, // 102-key
+	{"bl",     COUNTRYNO::Belarus        },
+	{"bn",     COUNTRYNO::Benin          },
+	{"br",     COUNTRYNO::Brazil         }, // ABNT layout
+	{"br274",  COUNTRYNO::Brazil         }, // US layout
+	{"bx",     COUNTRYNO::Belgium        }, // International
+	{"by",     COUNTRYNO::Belarus        },
+	{"ca",     COUNTRYNO::Candian_French }, // Standard
+	{"ce",     COUNTRYNO::Russia         }, // Chechnya Standard
+	{"ce443",  COUNTRYNO::Russia         }, // Chechnya Typewriter
+	{"cg",     COUNTRYNO::Montenegro     },
+	{"cf",     COUNTRYNO::Candian_French }, // Standard
+	{"cf445",  COUNTRYNO::Candian_French }, // Dual-layer
+	{"co",     COUNTRYNO::United_States  }, // Colemak
+	{"cz",     COUNTRYNO::Czech_Slovak   }, // Czechia, QWERTY
+	{"cz243",  COUNTRYNO::Czech_Slovak   }, // Czechia, Standard
+	{"cz489",  COUNTRYNO::Czech_Slovak   }, // Czechia, Programmers
+	{"de",     COUNTRYNO::Germany        }, // Standard
+	{"dk",     COUNTRYNO::Denmark        },
+	{"dv",     COUNTRYNO::United_States  }, // Dvorak
+	{"ee",     COUNTRYNO::Estonia        },
+	{"el",     COUNTRYNO::Greece         }, // 319
+	{"es",     COUNTRYNO::Spain          },
+	{"et",     COUNTRYNO::Estonia        },
+	{"fi",     COUNTRYNO::Finland        },
+	{"fo",     COUNTRYNO::Faeroe_Islands },
+	{"fr",     COUNTRYNO::France         }, // Standard
+	{"fx",     COUNTRYNO::France         }, // International
+	{"gk",     COUNTRYNO::Greece         }, // 319
+	{"gk220",  COUNTRYNO::Greece         }, // 220
+	{"gk459",  COUNTRYNO::Greece         }, // 101-key
+	{"gr",     COUNTRYNO::Germany        }, // Standard
+	{"gr453",  COUNTRYNO::Germany        }, // Dual-layer
+	{"hr",     COUNTRYNO::Croatia        },
+	{"hu",     COUNTRYNO::Hungary        }, // 101-key
+	{"hu208",  COUNTRYNO::Hungary        }, // 102-key
+	{"hy",     COUNTRYNO::Armenia        },
+	{"il",     COUNTRYNO::Israel         },
+	{"is",     COUNTRYNO::Iceland        }, // 101-key
+	{"is161",  COUNTRYNO::Iceland        }, // 102-key
+	{"it",     COUNTRYNO::Italy          }, // Standard
+	{"it142",  COUNTRYNO::Italy          }, // Comma on Numeric Pad
+	{"ix",     COUNTRYNO::Italy          }, // International
+	{"jp",     COUNTRYNO::Japan          },
+	{"ka",     COUNTRYNO::Georgia        },
+	{"kk",     COUNTRYNO::Kazakhstan     },
+	{"kk476",  COUNTRYNO::Kazakhstan     },
+	{"kx",     COUNTRYNO::United_Kingdom }, // International
+	{"ky",     COUNTRYNO::Kyrgyzstan     },
+	{"la",     COUNTRYNO::Latin_America  },
+	{"lh",     COUNTRYNO::United_States  }, // Left-Hand Dvorak
+	{"lt",     COUNTRYNO::Lithuania      }, // Baltic
+	{"lt210",  COUNTRYNO::Lithuania      }, // 101-key, Programmers
+	{"lt211",  COUNTRYNO::Lithuania      }, // AZERTY
+	{"lt221",  COUNTRYNO::Lithuania      }, // Standard
+	{"lt456",  COUNTRYNO::Lithuania      }, // Dual-layout
+	{"lv",     COUNTRYNO::Latvia         }, // Standard
+	{"lv455",  COUNTRYNO::Latvia         }, // Dual-layout
+	{"ml",     COUNTRYNO::Malta          }, // UK-based
+	{"mk",     COUNTRYNO::Macedonia      },
+	{"mn",     COUNTRYNO::Mongolia       },
+	{"mo",     COUNTRYNO::Mongolia       },
+	{"mt",     COUNTRYNO::Malta          }, // UK-based
+	{"mt103",  COUNTRYNO::Malta          }, // US-based
+	{"ne",     COUNTRYNO::Niger          },
+	{"ng",     COUNTRYNO::Nigeria        },
+	{"nl",     COUNTRYNO::Netherlands    }, // 102-key
+	{"no",     COUNTRYNO::Norway         },
+	{"ph",     COUNTRYNO::Philippines    },
+	{"pl",     COUNTRYNO::Poland         }, // 101-key, Programmers
+	{"pl214",  COUNTRYNO::Poland         }, // 102-key
+	{"po",     COUNTRYNO::Portugal       },
+	{"px",     COUNTRYNO::Portugal       }, // International
+	{"ro",     COUNTRYNO::Romania        }, // Standard
+	{"ro446",  COUNTRYNO::Romania        }, // QWERTY
+	{"rh",     COUNTRYNO::United_States  }, // Right-Hand Dvorak
+	{"ru",     COUNTRYNO::Russia         }, // Standard
+	{"ru443",  COUNTRYNO::Russia         }, // Typewriter
+	{"rx",     COUNTRYNO::Russia         }, // Extended Standard
+	{"rx443",  COUNTRYNO::Russia         }, // Extended Typewriter
+	{"sd",     COUNTRYNO::Switzerland    }, // German
+	{"sf",     COUNTRYNO::Switzerland    }, // French
+	{"sg",     COUNTRYNO::Switzerland    }, // German
+	{"si",     COUNTRYNO::Slovenia       },
+	{"sk",     COUNTRYNO::Czech_Slovak   }, // Slovakia
+	{"sp",     COUNTRYNO::Spain          },
+	{"sq",     COUNTRYNO::Albania        }, // No-deadkeys
+	{"sq448",  COUNTRYNO::Albania        }, // Deadkeys
+	{"sr",     COUNTRYNO::Serbia         }, // Deadkey
+	{"su",     COUNTRYNO::Finland        },
+	{"sv",     COUNTRYNO::Sweden         },
+	{"sx",     COUNTRYNO::Spain          }, // International
+	{"tj",     COUNTRYNO::Tadjikistan    },
+	{"tm",     COUNTRYNO::Turkmenistan   },
+	{"tr",     COUNTRYNO::Turkey         }, // QWERTY
+	{"tr440",  COUNTRYNO::Turkey         }, // Non-standard
+	{"tt",     COUNTRYNO::Russia         }, // Tatarstan Standard
+	{"tt443",  COUNTRYNO::Russia         }, // Tatarstan Typewriter
+	{"ua",     COUNTRYNO::Ukraine        }, // 101-key
+	{"uk",     COUNTRYNO::United_Kingdom }, // Standard
+	{"uk168",  COUNTRYNO::United_Kingdom }, // Alternate
+	{"ur",     COUNTRYNO::Ukraine        }, // 101-key
+	{"ur465",  COUNTRYNO::Ukraine        }, // 101-key
+	{"ur1996", COUNTRYNO::Ukraine        }, // 101-key
+	{"ur2001", COUNTRYNO::Ukraine        }, // 102-key
+	{"ur2007", COUNTRYNO::Ukraine        }, // 102-key
+	{"us",     COUNTRYNO::United_States  }, // Standard
+	{"ux",     COUNTRYNO::United_States  }, // International
+	{"uz",     COUNTRYNO::Uzbekistan     },
+	{"vi",     COUNTRYNO::Vietnam        },
+	{"yc",     COUNTRYNO::Serbia         }, // Deadkey
+	{"yc450",  COUNTRYNO::Serbia         }, // No-deadkey
+	{"yu",     COUNTRYNO::Yugoslavia     },
+};
 
 void DOS_FlushSTDIN(void);
 

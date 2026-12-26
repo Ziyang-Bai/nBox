@@ -1,5 +1,3 @@
-/* Modified for nBOX-X on 2026-12-18. */
-
 /*
  *  Copyright (C) 2002-2021  The DOSBox Team
  *
@@ -418,13 +416,48 @@ static void dyn_pop_seg(uint8_t seg) {
 	dyn_check_exception(FC_RETOP);
 }
 
-static void dyn_push_reg(uint8_t reg) {
-	MOV_REG_WORD_TO_HOST_REG(FC_OP1,reg,decode.big_op);
+#ifdef NBOX_X
+#include "paged_stack.h"
+
+static bool dynrec_paged_push(uint32_t value) {
+	return paged_push_dword(value,cpu.stack.mask);
+}
+
+static bool dynrec_paged_pop(uint32_t *dest) {
+	return paged_pop_dword(dest,cpu.stack.mask);
+}
+
+static void dyn_paged_pop(uint32_t *dest) {
+	gen_load_param_addr((DRC_PTR_SIZE_IM)dest,0);
+	gen_call_function_raw(dynrec_paged_pop);
+	dyn_check_exception(FC_RETOP);
+}
+#endif
+
+static void dyn_push_op1(void) {
+#ifdef NBOX_X
+	if (paging.enabled) {
+		gen_call_function_raw(dynrec_paged_push);
+		dyn_check_exception(FC_RETOP);
+		return;
+	}
+#endif
 	if (decode.big_op) gen_call_function_raw(dynrec_push_dword);
 	else gen_call_function_raw(dynrec_push_word);
 }
 
+static void dyn_push_reg(uint8_t reg) {
+	MOV_REG_WORD_TO_HOST_REG(FC_OP1,reg,decode.big_op);
+	dyn_push_op1();
+}
+
 static void dyn_pop_reg(uint8_t reg) {
+#ifdef NBOX_X
+	if (paging.enabled) {
+		dyn_paged_pop(&reg_32(reg));
+		return;
+	}
+#endif
 	if (decode.big_op) gen_call_function_raw(dynrec_pop_dword);
 	else gen_call_function_raw(dynrec_pop_word);
 	MOV_REG_WORD_FROM_HOST_REG(FC_RETOP,reg,decode.big_op);
@@ -432,18 +465,13 @@ static void dyn_pop_reg(uint8_t reg) {
 
 static void dyn_push_byte_imm(int8_t imm) {
 	gen_mov_dword_to_reg_imm(FC_OP1,(uint32_t)imm);
-	if (decode.big_op) gen_call_function_raw(dynrec_push_dword);
-	else gen_call_function_raw(dynrec_push_word);
+	dyn_push_op1();
 }
 
 static void dyn_push_word_imm(uint32_t imm) {
-	if (decode.big_op) {
-		gen_mov_dword_to_reg_imm(FC_OP1,imm);
-		gen_call_function_raw(dynrec_push_dword);
-	} else {
-		gen_mov_word_to_reg_imm(FC_OP1,(uint16_t)imm);
-		gen_call_function_raw(dynrec_push_word);
-	}
+	if (decode.big_op) gen_mov_dword_to_reg_imm(FC_OP1,imm);
+	else gen_mov_word_to_reg_imm(FC_OP1,(uint16_t)imm);
+	dyn_push_op1();
 }
 
 static void dyn_pop_ev(void) {
@@ -1099,10 +1127,20 @@ static void dyn_sahf(void) {
 }
 
 
+static void dyn_link_exit(Bitu index,uint32_t delta,bool dword) {
+#ifdef NBOX_X
+	// The same physical page may be mapped at several linear addresses.
+	// Only a full-width relative addition within the page is alias invariant.
+	if (dword && decode.block->page.start+delta<4096)
+		decode.block->page.local_links|=1u<<index;
+#endif
+	gen_add_direct_word(&reg_eip,delta,dword);
+	gen_jmp_ptr(&decode.block->link[index].to,offsetof(CacheBlockDynRec,cache.xstart));
+}
+
 static void dyn_exit_link(int32_t eip_change) {
-	gen_add_direct_word(&reg_eip,(decode.code-decode.code_start)+eip_change,decode.big_op);
 	dyn_reduce_cycles();
-	gen_jmp_ptr(&decode.block->link[0].to,offsetof(CacheBlockDynRec,cache.start));
+	dyn_link_exit(0,(decode.code-decode.code_start)+eip_change,decode.big_op);
 	dyn_closeblock();
 }
 
@@ -1115,13 +1153,11 @@ static void dyn_branched_exit(BranchTypes btype,int32_t eip_add) {
 	DRC_PTR_SIZE_IM data=gen_create_branch_on_nonzero(FC_RETOP,true);
 
  	// Branch not taken
-	gen_add_direct_word(&reg_eip,eip_base,decode.big_op);
- 	gen_jmp_ptr(&decode.block->link[0].to,offsetof(CacheBlockDynRec,cache.start));
+	dyn_link_exit(0,eip_base,decode.big_op);
  	gen_fill_branch(data);
 
  	// Branch taken
-	gen_add_direct_word(&reg_eip,eip_base+eip_add,decode.big_op);
- 	gen_jmp_ptr(&decode.block->link[1].to,offsetof(CacheBlockDynRec,cache.start));
+	dyn_link_exit(1,eip_base+eip_add,decode.big_op);
  	dyn_closeblock();
 }
 
@@ -1173,8 +1209,7 @@ static void dyn_loop(LoopTypes type) {
 	default:
 		break;
 	}
-	gen_add_direct_word(&reg_eip,eip_base+eip_add,true);
-	gen_jmp_ptr(&decode.block->link[0].to,offsetof(CacheBlockDynRec,cache.start));
+	dyn_link_exit(0,eip_base+eip_add,true);
 	if (branch1) {
 		gen_fill_branch(branch1);
 		MOV_REG_WORD_TO_HOST_REG(FC_OP1,DRC_REG_ECX,decode.big_addr);
@@ -1183,13 +1218,22 @@ static void dyn_loop(LoopTypes type) {
 	}
 	// Branch taken
 	gen_fill_branch(branch2);
-	gen_add_direct_word(&reg_eip,eip_base,decode.big_op);
-	gen_jmp_ptr(&decode.block->link[1].to,offsetof(CacheBlockDynRec,cache.start));
+	dyn_link_exit(1,eip_base,decode.big_op);
 	dyn_closeblock();
 }
 
 
 static void dyn_ret_near(uint16_t bytes) {
+#ifdef NBOX_X
+	if (paging.enabled) {
+		dyn_paged_pop(&reg_eip);
+		if (bytes) gen_add_direct_word(&reg_esp,bytes,true);
+		dyn_reduce_cycles();
+		dyn_return(BR_Normal);
+		dyn_closeblock();
+		return;
+	}
+#endif
 	dyn_reduce_cycles();
 
 	if (decode.big_op) gen_call_function_raw(dynrec_pop_dword);
@@ -1209,15 +1253,8 @@ static void dyn_call_near_imm(void) {
 	if (decode.big_op) imm=(int32_t)decode_fetchd();
 	else imm=(int16_t)decode_fetchw();
 	dyn_set_eip_end(FC_OP1);
-	if (decode.big_op) gen_call_function_raw(dynrec_push_dword);
-	else gen_call_function_raw(dynrec_push_word);
-
-	dyn_set_eip_end(FC_OP1,imm);
-	gen_mov_word_from_reg(FC_OP1,decode.big_op?(void*)(&reg_eip):(void*)(&reg_ip),decode.big_op);
-
-	dyn_reduce_cycles();
-	gen_jmp_ptr(&decode.block->link[0].to,offsetof(CacheBlockDynRec,cache.start));
-	dyn_closeblock();
+	dyn_push_op1();
+	dyn_exit_link(imm);
 }
 
 static void dyn_ret_far(Bitu bytes) {

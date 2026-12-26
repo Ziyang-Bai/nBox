@@ -1,5 +1,3 @@
-/* Modified for nBOX-X on 2026-12-19. */
-
 /*
  *  Copyright (C) 2002-2021  The DOSBox Team
  *
@@ -137,12 +135,24 @@ static int xms_local_enable_count = 0;
 void DOS_Write_HMA_CPM_jmp(void);
 
 Bitu XMS_EnableA20(bool enable) {
-	const uint8_t val = IO_Read(0x92);
-	IO_Write(0x92, enable ? val | 2 : val & ~2);
+    if (IS_PC98_ARCH) {
+        // NEC PC-98: Unmask (enable) A20 by writing to port 0xF2.
+        //            Mask (disable) A20 by writing to port 0xF6.
+        IO_Write(0xF6,enable ? 0x02 : 0x03); /* 0000 001x  x = mask A20 */
+    }
+    else {
+        // IBM PC/AT: Port 0x92, bit 1, set if A20 enabled
+        uint8_t val = IO_Read(0x92);
+        if (enable) IO_Write(0x92,val | 2);
+        else		IO_Write(0x92,val & ~2);
+    }
+
 	return 0;
 }
 
 Bitu XMS_GetEnabledA20(void) {
+    if (IS_PC98_ARCH) // NEC PC-98: Port 0xF2, bit 0, cleared if A20 enabled (set if A20 masked)
+	    return (IO_Read(0xF2)&1) == 0;
 
     // IBM PC/AT: Port 0x92, bit 1, set if A20 enabled
 	return (IO_Read(0x92)&2)>0;
@@ -152,6 +162,7 @@ static RealPt xms_callback;
 #if !defined(OSFREE)
 static bool umb_available = false;
 static bool umb_init = false;
+uint16_t desired_ems_segment = 0;
 #else
 static constexpr bool umb_available = false;
 #endif
@@ -722,6 +733,23 @@ void RemoveUMBBlock() {
 }
 #endif
 
+#if !defined(OSFREE)
+void Update_Get_Desired_Segment(void) {
+	const Section_prop * section=static_cast<Section_prop *>(control->GetSection("dos"));
+
+	desired_ems_segment=section->Get_hex("ems frame");
+
+	if (IS_PC98_ARCH && (desired_ems_segment == 0xC000 || desired_ems_segment == 0xD000)) {
+		/* ok */
+	}
+	else if (!IS_PC98_ARCH && (desired_ems_segment == 0xE000)) {
+		/* ok */
+	}
+	else {
+		desired_ems_segment = IS_PC98_ARCH ? 0xD000 : 0xE000;
+	}
+}
+#endif
 
 class XMS: public Module_base {
 private:
@@ -847,6 +875,21 @@ public:
 		first_umb_size=section->Get_hex("umb end");
 #endif
 
+#if !defined(OSFREE)
+		Update_Get_Desired_Segment();
+#endif
+
+#if !defined(OSFREE)
+		/* This code will mess up the MCB chain in PCjr mode if umb=true */
+		if (umb_available && machine == MCH_PCJR) {
+			LOG(LOG_MISC,LOG_DEBUG)("UMB emulation is incompatible with PCjr emulation, disabling UMBs");
+			umb_available = false;
+		}
+#endif
+
+#if !defined(OSFREE)
+		LOG(LOG_MISC,LOG_DEBUG)("Desired EMS segment 0x%04x",desired_ems_segment);
+#endif
 
 		DOS_GetMemory_Choose();
 
@@ -874,6 +917,24 @@ public:
 #endif
 
 #if !defined(OSFREE)
+		if (IS_PC98_ARCH) {
+			bool PC98_FM_SoundBios_Enabled(void);
+
+			/* Do not let the private segment overlap with anything else after segment C800:0000 including the SOUND ROM at CC00:0000.
+			 * Limiting to 32KB also leaves room for UMBs if enabled between C800:0000 and the EMS page frame at (usually) D000:0000 */
+			unsigned int limit = (desired_ems_segment == 0xC000) ? 0xDFFF : 0xCFFF;
+
+			if (PC98_FM_SoundBios_Enabled() && desired_ems_segment == 0xD000) {
+				// TODO: What about sound BIOSes larger than 16KB?
+				if (limit > 0xCBFF)
+					limit = 0xCBFF;
+			}
+
+			if (first_umb_seg > limit)
+				first_umb_seg = limit;
+			if (first_umb_size > limit)
+				first_umb_size = limit;
+		}
 
 		if (first_umb_size >= (rombios_minimum_location>>4)) {
 			/* we can ask the BIOS code to trim back the region, assuming it hasn't allocated anything there yet */
@@ -891,11 +952,19 @@ public:
 #if !defined(OSFREE)
 		bool ems_available = GetEMSType(section)>0;
 
-		/* Reserve the EMS page frame above the UMB chain. */
+		/* 2017/12/24 I just noticed that the EMS page frame will conflict with UMB on standard configuration.
+		 * In IBM PC mode the EMS page frame is at E000:0000.
+		 * In PC-98 mode the EMS page frame is at D000:0000. */
 		if (ems_available && first_umb_size >= GetEMSPageFrameSegment() && first_umb_seg < GetEMSPageFrameSegment()) {
 			assert(GetEMSPageFrameSegment() >= 0xA000);
 			LOG(LOG_MISC,LOG_DEBUG)("UMB overlaps EMS page frame at 0x%04x, truncating region",(unsigned int)GetEMSPageFrameSegment());
 			first_umb_size = (uint16_t)(GetEMSPageFrameSegment() - 1);
+		}
+		/* UMB cannot interfere with EGC 4th graphics bitplane on PC-98 */
+		/* TODO: Allow UMB into E000:xxxx if emulating a PC-98 that lacks 16-color mode. */
+		if (IS_PC98_ARCH && first_umb_size >= 0xE000) {
+			LOG(LOG_MISC,LOG_DEBUG)("UMB overlaps PC-98 EGC 4th graphics bitplane, truncating region");
+			first_umb_size = 0xDFFF;
 		}
 		if (first_umb_size < first_umb_seg) {
 			LOG(LOG_MISC,LOG_NORMAL)("UMB end segment below UMB start. I'll just assume you mean to disable UMBs then.");
@@ -906,7 +975,7 @@ public:
 		if (umb_available) {
 			LOG(LOG_MISC,LOG_NORMAL)("UMB assigned region is 0x%04x-0x%04x",(int)first_umb_seg,(int)(first_umb_seg+first_umb_size-1));
 			if (MEM_map_RAM_physmem((unsigned int)first_umb_seg<<4u,(((unsigned int)first_umb_seg+(unsigned int)first_umb_size)<<4u)-1u)) {
-				guest_ram.fill((unsigned int)first_umb_seg<<4u,0,(unsigned int)first_umb_size<<4u);
+				memset(GetMemBase()+((unsigned int)first_umb_seg<<4u),0x00u,(unsigned int)first_umb_size<<4u);
 			}
 			else {
 				LOG(LOG_MISC,LOG_WARN)("Unable to claim UMB region (perhaps adapter ROM is in the way). Disabling UMB");
@@ -960,7 +1029,7 @@ public:
 static XMS* test = NULL;
 void XMS_DoShutDown() {
 	if (test != NULL) {
-		delete test;
+		if (RunningProgram != "LOADLIN") delete test;
 		test = NULL;
 	}
 }
@@ -987,4 +1056,17 @@ void XMS_Init() {
 	AddExitFunction(AddExitFunctionFuncPair(XMS_ShutDown),true);
 	AddVMEventFunction(VM_EVENT_RESET,AddVMEventFunctionFuncPair(XMS_ShutDown));
 	AddVMEventFunction(VM_EVENT_DOS_EXIT_BEGIN,AddVMEventFunctionFuncPair(XMS_ShutDown));
+}
+
+//save state support
+namespace
+{
+class SerializeXMS : public SerializeGlobalPOD
+{
+public:
+    SerializeXMS() : SerializeGlobalPOD("XMS")
+    {
+        registerPOD(xms_handles);
+    }
+} dummy;
 }

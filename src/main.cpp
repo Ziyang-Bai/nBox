@@ -1,9 +1,9 @@
 #include "nbox.h"
 #include "control.h"
 #ifdef NBOX_X
-#include "render.h"
-#include <climits>
-void DOSBOX_Start();
+#include "libs/tinyfiledialogs/tinyfiledialogs.h"
+int NBOX_Run(int argc, char **argv);
+void NBOX_AddKeySettings(Config &config);
 #endif
 #include <SDL.h>
 #include <os.h>
@@ -12,6 +12,7 @@ void DOSBOX_Start();
 #include <new>
 #include <stdarg.h>
 
+#ifndef NBOX_X
 bool startup_state_numlock = false;
 bool startup_state_capslock = false;
 
@@ -23,6 +24,42 @@ void GFX_ShowMsg(const char *format, ...)
     va_end(args);
     fputc('\n', stderr);
 }
+#else
+int tinyfd_messageBox(const char *title, const char *message, const char *type, const char *, int)
+{
+    if (!strcmp(type, "ok")) {
+        show_msgbox(title, message);
+        return 1;
+    }
+    if (!strcmp(type, "yesnocancel"))
+        return show_msgbox_3b(title, message, "Yes", "No", "Cancel") % 3;
+    return show_msgbox_2b(title, message, "Yes", "No") == 1;
+}
+
+char *tinyfd_inputBox(const char *title, const char *message, const char *initial)
+{
+    static char *result;
+    free(result);
+    result = nullptr;
+    if (show_msg_user_input(title, message, initial, &result) <= 0) return nullptr;
+    return result;
+}
+
+char *tinyfd_openFileDialog(const char *title, const char *path, int, const char *const *, const char *, int multi)
+{
+    return tinyfd_inputBox(title, multi ? "File paths separated by |" : "File path", path);
+}
+
+char *tinyfd_selectFolderDialog(const char *title, const char *path)
+{
+    return tinyfd_inputBox(title, "Folder path", path);
+}
+
+char *tinyfd_saveFileDialog(const char *title, const char *path, int, const char *const *, const char *)
+{
+    return tinyfd_inputBox(title, "Save as", path);
+}
+#endif
 
 // SDL uses the first SP804 counter. Borrow the second only while it is idle.
 static bool waitForTimer(unsigned ms, bool verify)
@@ -80,6 +117,22 @@ void WaitForKeyRelease()
     while (any_key_pressed()) NBOX_Delay(1);
 }
 
+#ifdef NBOX_X
+void NBOX_Configure(Config &config)
+{
+    auto *sdl = static_cast<Section_prop *>(config.GetSection("sdl"));
+    auto *cpu = static_cast<Section_prop *>(config.GetSection("cpu"));
+    const auto start = Property::Changeable::OnlyAtStart;
+    cpu->Add_bool("autocycles", start, false)->SetBasic(true);
+    auto *drives = config.AddSection_prop("drives", nullptr);
+    drives->Add_string("c", start, "")->SetBasic(true);
+    drives->Add_bool("readonly", start, true)->SetBasic(true);
+    NBOX_AddKeySettings(config);
+    config.GetSection("render")->HandleInputline("frameskip=1");
+    config.GetSection("dosbox")->HandleInputline("fastbioslogo=true");
+    config.GetSection("voodoo")->HandleInputline("voodoo_card=false");
+    sdl->HandleInputline("showmenu=false");
+#else
 static void run_dosbox(const char *name)
 {
     CommandLine command(name, "");
@@ -89,6 +142,7 @@ static void run_dosbox(const char *name)
     Prop_int *speed = sdl->Add_int("sensitivity", Property::Changeable::Always, 100);
     speed->SetMinMax(minSensitivity, maxSensitivity);
     speed->Set_help("Mouse speed in percent. Doc+multiply/divide adjusts it, Doc+= resets it.");
+#endif
     Prop_int *osd = sdl->Add_int("osd", Property::Changeable::Always, OsdOff);
     osd->SetMinMax(OsdOff, OsdCount - 1);
     osd->Set_help("On-screen display (Doc+H): 0 off, 1 compact, 2 detailed.");
@@ -99,31 +153,20 @@ static void run_dosbox(const char *name)
     edge->SetMinMax(0, maxMargin);
     edge->Set_help("Horizontal safe area on each side, in LCD pixels.");
 #ifdef NBOX_X
-    const auto start = Property::Changeable::OnlyAtStart;
-    auto *dosbox = config.AddSection_prop("dosbox", nullptr);
-    dosbox->Add_int("memsize", start, 2)->SetMinMax(minMemoryMiB, maxMemoryMiB);
-    auto *cpu = config.AddSection_prop("cpu", nullptr);
-    static const char *const cores[] = {"normal", "dynamic", nullptr};
-    cpu->Add_string("core", start, "normal")->Set_values(cores);
-    cpu->Add_int("cycles", start, 1000)->SetMinMax(1, INT_MAX);
-    cpu->Add_bool("autocycles", start, false);
-    auto *display = config.AddSection_prop("render", nullptr);
-    display->Add_int("frameskip", start, 1)->SetMinMax(0, maxFrameskip);
-    auto *dos = config.AddSection_prop("dos", nullptr);
-    dos->Add_bool("xms", start, true);
-    dos->Add_bool("umb", start, true);
-    dos->Add_bool("hma", start, true);
-    static const char *const ems[] = {"true", "false", nullptr};
-    dos->Add_string("ems", start, "true")->Set_values(ems);
-    dos->Add_bool("vcpi", start, true);
-    dos->Add_int("ems system handle memory size", start, 384);
-    config.AddSection_line("autoexec", nullptr);
+    osd->SetBasic(true);
+    follow->SetBasic(true);
+    edge->SetBasic(true);
 #else
     DOSBOX_Init();
+#endif
     config.GetSection("dosbox")->HandleInputline("machine=vgaonly");
     config.GetSection("dosbox")->HandleInputline("memsize=2");
     config.GetSection("cpu")->HandleInputline("core=normal");
+#ifdef NBOX_X
+    config.GetSection("cpu")->HandleInputline("cycles=1000");
+#else
     config.GetSection("cpu")->HandleInputline("cycles=fixed 1000");
+#endif
     config.GetSection("render")->HandleInputline("scaler=none");
     config.GetSection("mixer")->HandleInputline("nosound=true");
     config.GetSection("midi")->HandleInputline("mpu401=none");
@@ -134,11 +177,14 @@ static void run_dosbox(const char *name)
     config.GetSection("speaker")->HandleInputline("disney=false");
     config.GetSection("joystick")->HandleInputline("joysticktype=none");
     config.GetSection("dos")->HandleInputline("keyboardlayout=none");
-#endif
 #ifdef NBOX_BENCH
     void RunBenchmark(Config &);
     RunBenchmark(config);
+#ifdef NBOX_X
+    throw 0;
+#else
     return;
+#endif
 #endif
     CaptureSetupDefaults();
 
@@ -167,8 +213,6 @@ static void run_dosbox(const char *name)
     }
 #ifdef NBOX_X
     InputInit(sdl);
-    render.frameskip.max = display->Get_int("frameskip");
-    DOSBOX_Start();
 #else
     config.Init();
     config.StartUp();
@@ -190,7 +234,12 @@ int main(int argc, char **argv)
     const char *error = nullptr;
     try {
         VideoInit();
+#ifdef NBOX_X
+        SelectMachine();
+        if (NBOX_Run(1, argv)) error = "Unable to start DOSBox-X";
+#else
         run_dosbox(argv[0]);
+#endif
     } catch (int code) {
         if (code) error = "DOS requested a restart";
     } catch (const char *message) {

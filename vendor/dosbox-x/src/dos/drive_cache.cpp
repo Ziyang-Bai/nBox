@@ -1,5 +1,3 @@
-/* Modified for nBOX-X on 2026-12-18. */
-
 /*
  *  Copyright (C) 2002-2021  The DOSBox Team
  *
@@ -19,6 +17,7 @@
  */
 
 
+/* Modified for nBOX-X on 2026-12-23. */
 #include "drives.h"
 #include "dos_inc.h"
 #include "logging.h"
@@ -30,8 +29,20 @@
 #include <iterator>
 #include <algorithm>
 
+#if defined (WIN32)   /* Win 32 */
+#define WIN32_LEAN_AND_MEAN        // Exclude rarely-used stuff from
+#include <windows.h>
+#endif
 
-bool filename_not_8x3(const char *n);
+#if defined (OS2)
+#define INCL_DOSERRORS
+#define INCL_DOSFILEMGR
+#include <os2.h>
+#endif
+
+extern bool gbk;
+char * DBCS_upcase(char * str);
+bool isDBCSCP(), shiftjis_lead_byte(int c), isKanji1_gbk(uint8_t chr), filename_not_8x3(const char *n), filename_not_strict_8x3(const char *n);
 
 bool SortByName(DOS_Drive_Cache::CFileInfo* const &a, DOS_Drive_Cache::CFileInfo* const &b) {
     return strcmp(a->shortname,b->shortname)<0;
@@ -134,20 +145,49 @@ void DOS_Drive_Cache::SetBaseDir(const char* baseDir, DOS_Drive *drive) {
         ReadDir(id,result,lresult);
     }
     // Get Volume Label
+#if defined (WIN32) || defined (OS2)
+    char labellocal[256]={ 0 };
+    char drives[4] = "C:\\";
+    drives[0] = basePath[0];
+#if defined (WIN32)
+    if (GetVolumeInformation(drives,labellocal,256,NULL,NULL,NULL,NULL,0)) {
+    bool cdrom = false;
+    UINT test = GetDriveType(drives);
+    if(test == DRIVE_CDROM) cdrom = true;
+#else // OS2
+    //TODO determine whether cdrom or not!
+    FSINFO fsinfo;
+    ULONG drivenumber = drives[0];
+    if (drivenumber > 26) { // drive letter was lowercase
+        drivenumber = drives[0] - 'a' + 1;
+    }
+    APIRET rc = DosQueryFSInfo(drivenumber, FSIL_VOLSER, &fsinfo, sizeof(FSINFO));
+    if (rc == NO_ERROR) {
+        bool cdrom = false;
+#endif
+        /* Set label and allow being updated */
+        SetLabel(labellocal,cdrom,true);
+    }
+#endif
 }
 
 void DOS_Drive_Cache::ExpandName(char* path) {
     strcpy(path,GetExpandName(path));
 }
 
+#ifdef __TINSPIRE__
+char* DOS_Drive_Cache::GetExpandName(const char* path, bool *matched) {
+    if (matched) *matched = false;
+#else
 char* DOS_Drive_Cache::GetExpandName(const char* path) {
+#endif
     static char work [CROSS_LEN] = { 0 };
     char dir [CROSS_LEN];
 
     work[0] = 0;
     strcpy (dir,path);
 
-    const char* pos = strrchr((char *)path,CROSS_FILESPLIT);
+    const char* pos = strrchr_dbcs((char *)path,CROSS_FILESPLIT);
 
     if (pos) dir[pos-path+1] = 0;
     CFileInfo* dirInfo = FindDirInfo(dir, work);
@@ -155,13 +195,44 @@ char* DOS_Drive_Cache::GetExpandName(const char* path) {
     if (pos) {
         // Last Entry = File
         strcpy(dir,pos+1);
+#ifdef __TINSPIRE__
+        const Bits index = GetLongName(dirInfo, dir);
+        if (matched) {
+            *matched = index >= 0;
+        } else if (index < 0) {
+            // Don't let a lookup of FOO.TNS open or delete the document for FOO.
+            const size_t len = strlen(dir);
+            if (len > 4 && !strcasecmp(dir + len - 4, ".tns")) {
+                for (const auto *entry : dirInfo->fileList) {
+                    if (*entry->documentSuffix && strlen(entry->orgname) == len - 4 &&
+                        !strncasecmp(dir, entry->orgname, len - 4)) {
+                        work[0] = 0;
+                        return work;
+                    }
+                }
+            }
+        }
+        const char *suffix = index < 0 ? "" : dirInfo->fileList[index]->documentSuffix;
+        if (strlen(work) + strlen(dir) + strlen(suffix) >= sizeof(work)) {
+            work[0] = 0;
+            return work;
+        }
+        strcat(work,dir);
+        strcat(work,suffix);
+#else
         GetLongName(dirInfo, dir);
         strcat(work,dir);
+#endif
     }
 
     if (*work) {
         size_t len = strlen(work);
+#if defined (WIN32)
+//What about OS/2
+		if(check_last_split_char(work, len, CROSS_FILESPLIT) && (len >= 2) && (work[len-2] != ':')) {
+#else
 		if((len > 1) && check_last_split_char(work, len, CROSS_FILESPLIT)) {
+#endif
             work[len-1] = 0; // Remove trailing slashes except when in root
         }
     }
@@ -173,7 +244,7 @@ void DOS_Drive_Cache::AddEntry(const char* path, bool checkExists) {
     char expand [CROSS_LEN];
 
     CFileInfo* dir = FindDirInfo(path,expand);
-    const char* pos = strrchr((char *)path,CROSS_FILESPLIT);
+    const char* pos = strrchr_dbcs((char *)path,CROSS_FILESPLIT);
 
     if (pos) {
         char file   [CROSS_LEN];
@@ -201,6 +272,86 @@ void DOS_Drive_Cache::AddEntry(const char* path, bool checkExists) {
     }
 }
 
+void DOS_Drive_Cache::AddEntryDirOverlay(const char* path, char *sfile, bool checkExists) {
+  // Get Last part...
+  char file   [CROSS_LEN];
+  char expand [CROSS_LEN];
+  char dironly[CROSS_LEN + 1];
+
+  //When adding a directory, the directory we want to operate inside in is the above it. (which can go wrong if the directory already exists.)
+  strcpy(dironly,path);
+  char* post = strrchr_dbcs(dironly,CROSS_FILESPLIT);
+
+  if (post) {
+#if defined (WIN32)
+      //OS2 ?
+      if (post > dironly && *(post - 1) == ':' && (post - dironly) == 2)
+          post++; //move away from X: as need to end up with "x:\"
+#else
+  //Lets hope this is not really used.. (root folder specified as overlay)
+      if (post == dironly)
+          post++; //move away from /
+#endif
+      *post = 0; //TODO take care of AddEntryDIR D:\\piet) (so mount d d:\ as base)
+      *(post + 1) = 0; //As FindDirInfo is skipping over the base directory
+  }
+  CFileInfo* dir = FindDirInfo(dironly,expand);
+  const char* pos = strrchr_dbcs((char *)path,CROSS_FILESPLIT);
+
+  char sname[CROSS_LEN], *p=strrchr_dbcs(sfile, '\\');
+  if (p!=NULL)
+	strcpy(sname, p+1);
+  else
+	strcpy(sname, sfile);
+  if (pos) {
+      strcpy(file,pos + 1);
+      // Check if directory already exists, then don't add new entry...
+      if (checkExists) {
+          Bits index = GetLongName(dir,(char *)(!strlen(sname)||filename_not_strict_8x3(sname)?file:sname));
+          if (index >= 0) {
+              //directory already exists, but most likely empty.
+              dir = dir->fileList[index];
+              if (dir->isOverlayDir && dir->fileList.empty()) {
+                  //maybe care about searches ? but this function should only run on cache inits/refreshes.
+                  //add dot entries
+                  CreateEntry(dir,".",".",true);
+                  CreateEntry(dir,"..","..",true);
+              }
+              return;
+          }
+      }
+
+      if (filename_not_strict_8x3(sname)) sname[0]=0;
+      char* genname=CreateEntry(dir,file,sname,true);
+      Bits index = GetLongName(dir,(char *)(!strlen(sname)||filename_not_strict_8x3(sname)?file:sname));
+	  if (strlen(genname)) {
+		  strcpy(sfile, sname);
+		  p=strrchr_dbcs(sfile, '\\');
+		  if (p!=NULL) {
+			  *(p+1)=0;
+			  strcat(sfile, genname);
+		  } else
+			  strcpy(sfile, genname);
+	  }
+      if (index>=0) {
+          uint32_t i;
+          // Check if there are any open search dir that are affected by this...
+          if (dir) for (i=0; i<MAX_OPENDIRS; i++) {
+              if ((dirSearch[i]==dir) && ((uint32_t)index<=dirSearch[i]->nextEntry))
+                  dirSearch[i]->nextEntry++;
+          }
+
+          dir = dir->fileList[index];
+          dir->isOverlayDir = true;
+          CreateEntry(dir,".",".",true);
+          CreateEntry(dir,"..","..",true);
+      }
+      //      LOG_DEBUG("DIR: Added Entry %s",path);
+  } else {
+      //      LOG_DEBUG("DIR: Error: Failed to add %s",path);
+    }
+}
+
 void DOS_Drive_Cache::DeleteEntry(const char* path, bool ignoreLastDir) {
     CacheOut(path,ignoreLastDir);
     if (dirSearch[srchNr] && (dirSearch[srchNr]->nextEntry>0)) dirSearch[srchNr]->nextEntry--;
@@ -223,7 +374,7 @@ void DOS_Drive_Cache::CacheOut(const char* path, bool ignoreLastDir) {
     if (ignoreLastDir) {
         char tmp[CROSS_LEN] = { 0 };
         int32_t len=0;
-        const char* pos = strrchr((char *)path,CROSS_FILESPLIT);
+        const char* pos = strrchr_dbcs((char *)path,CROSS_FILESPLIT);
         if (pos) len = (int32_t)(pos - path);
         if (len>0) {
             safe_strncpy(tmp,path,len+1);
@@ -262,7 +413,7 @@ bool DOS_Drive_Cache::GetShortName(const char* fullname, char* shortname) {
     char expand[CROSS_LEN] = {0};
     CFileInfo* curDir = FindDirInfo(fullname,expand);
 
-    const char* pos = strrchr((char *)fullname,CROSS_FILESPLIT);
+    const char* pos = strrchr_dbcs((char *)fullname,CROSS_FILESPLIT);
     if (pos) pos++; else return false;
 
     std::vector<CFileInfo*>::size_type filelist_size = curDir->longNameList.size();
@@ -270,7 +421,11 @@ bool DOS_Drive_Cache::GetShortName(const char* fullname, char* shortname) {
 
     // The orgname part of the list is not sorted (shortname is)! So we can only walk through it.
     for(Bitu i = 0; i < filelist_size; i++) {
+#if defined (WIN32) || defined (OS2)                        /* Win 32 & OS/2*/
         if (strcmp(pos,curDir->longNameList[i]->orgname) == 0) {
+#else
+        if (strcmp(pos,curDir->longNameList[i]->orgname) == 0) {
+#endif
             strcpy(shortname,curDir->longNameList[i]->shortname);
             return true;
         }
@@ -471,10 +626,10 @@ void DOS_Drive_Cache::CreateShortName(CFileInfo* curDir, CFileInfo* info) {
 
     // Remove Spaces
     strcpy(tmpName,info->orgname);
-    upcase(tmpName);
-    const size_t length = strlen(tmpName);
-    if (!info->isDir && length > 4 && !strcmp(tmpName+length-4,".TNS"))
-        tmpName[length-4] = 0;
+    if (IS_PC98_ARCH || isDBCSCP())
+        DBCS_upcase(tmpName);
+    else
+        upcase(tmpName);
 
     createShort = RemoveSpaces(tmpName);
 
@@ -496,8 +651,11 @@ void DOS_Drive_Cache::CreateShortName(CFileInfo* curDir, CFileInfo* info) {
     if (strcmp(tmpName, ".") && strcmp(tmpName, "..") && filename_not_8x3(tmpName)) {
         createShort = true;
         unsigned int i = 0;
+        bool lead = false;
         while (tmpName[i] != 0) {
-                if ((tmpName[i]&0xFF)<=32||tmpName[i]==127||tmpName[i]=='"'||tmpName[i]=='+'||tmpName[i]=='='||tmpName[i]==','||tmpName[i]==';'||tmpName[i]==':'||tmpName[i]=='<'||tmpName[i]=='>'||((tmpName[i]=='['||tmpName[i]==']'||tmpName[i]=='|'||tmpName[i]=='\\'))||tmpName[i]=='?'||tmpName[i]=='*') tmpName[i]='_';
+                if ((tmpName[i]&0xFF)<=32||tmpName[i]==127||tmpName[i]=='"'||tmpName[i]=='+'||tmpName[i]=='='||tmpName[i]==','||tmpName[i]==';'||tmpName[i]==':'||tmpName[i]=='<'||tmpName[i]=='>'||((tmpName[i]=='['||tmpName[i]==']'||tmpName[i]=='|'||tmpName[i]=='\\')&&(!lead||((dos.loaded_codepage==936||IS_PDOSV)&&!gbk)))||tmpName[i]=='?'||tmpName[i]=='*') tmpName[i]='_';
+                if (lead) lead = false;
+                else if ((IS_PC98_ARCH && shiftjis_lead_byte(tmpName[i]&0xFF)) || (isDBCSCP() && isKanji1_gbk(tmpName[i]&0xFF))) lead = true;
                 i++;
         }
     }
@@ -521,6 +679,13 @@ void DOS_Drive_Cache::CreateShortName(CFileInfo* curDir, CFileInfo* info) {
         size_t buflen = strlen(buffer);
         if ((size_t)len+buflen+1u>8u) {
             tocopy = (Bits)(8u - buflen - 1u);
+            bool lead = false;
+            if (IS_PC98_ARCH || isDBCSCP())
+                for (int i=0; i<tocopy; i++) {
+                    if (lead) lead = false;
+                    else if ((IS_PC98_ARCH && shiftjis_lead_byte(tmpName[i]&0xFF)) || (isDBCSCP() && isKanji1_gbk(tmpName[i]&0xFF))) lead = true;
+                }
+            if (lead) tocopy--;
         }
         else                          tocopy = len;
         safe_strncpy(info->shortname,tmpName,tocopy+1);
@@ -604,7 +769,7 @@ DOS_Drive_Cache::CFileInfo* DOS_Drive_Cache::FindDirInfo(const char* path, char*
 
     do {
 //      bool errorcheck = false;
-        pos = strchr((char *)start,CROSS_FILESPLIT);
+        pos = strchr_dbcs((char *)start,CROSS_FILESPLIT);
         if (pos) { safe_strncpy(dir,start,pos-start+1); /*errorcheck = true;*/ }
         else     { strcpy(dir,start); }
 
@@ -697,6 +862,17 @@ char* DOS_Drive_Cache::CreateEntry(CFileInfo* dir, const char* name, const char*
 	strcpy(info->orgname, name);
     info->shortNr = 0;
     info->isDir = is_directory;
+#ifdef __TINSPIRE__
+    // Only host directory entries carry the TI document suffix, not archive members.
+    if (!is_directory && skipSort && !dynamic_cast<physfsDrive*>(drive)) {
+        const size_t len = strlen(name);
+        if (len > 4 && !strcasecmp(name + len - 4, ".tns") &&
+            strspn(name, ".") < len - 4) {
+            strcpy(info->documentSuffix, name + len - 4);
+            info->orgname[len - 4] = 0;
+        }
+    }
+#endif
 
     // Check for long filenames...
     if (sname[0]==0) CreateShortName(dir, info);

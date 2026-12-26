@@ -1,5 +1,4 @@
-/* Modified for nBOX-X on 2026-12-19. */
-
+/* Modified for nBOX-X on 2026-12-23. */
 /*
  *  Copyright (C) 2002-2021  The DOSBox Team
  *
@@ -33,6 +32,7 @@ extern bool enable_pse;
 extern uint8_t enable_pse_extbits;
 extern uint8_t enable_pse_extmask;
 
+extern bool dos_kernel_disabled;
 PagingBlock paging;
 
 // Pagehandler implementation
@@ -113,7 +113,7 @@ static struct {
 Bits PageFaultCore(void) {
 	CPU_CycleLeft+=CPU_Cycles;
 	CPU_Cycles=1;
-	Bits ret=CPU_Core_Normal_Run();
+	Bits ret=CPU_Core_Full_Run(); // FIXME: What is the Full core doing right that Normal core is doing wrong here?
 	CPU_CycleLeft+=CPU_Cycles;
 	if (ret<0) E_Exit("Got a dosbox close machine in pagefault core?");
 	if (ret) 
@@ -253,6 +253,8 @@ static inline PhysPt GetPageTableEntryAddr(LinearPt lin_addr, const X86PageEntry
 	return PhysPt(dir_entry.dirblock.base << PhysPt(12u)) + PhysPt((lin_addr >> LinearPt(10u)) & 0xffcu); /* equiv: ((lin_addr >> 12) & 0x3ff) * 4 */
 }
 
+bool use_dynamic_core_with_paging = false; /* allow dynamic core even with paging (AT YOUR OWN RISK!!!!) */
+bool auto_determine_dynamic_core_paging = false; /* enable use_dynamic_core_with_paging when paging is enabled */
 bool dosbox_allow_nonrecursive_page_fault = false;	/* when set, do nonrecursive mode (when executing instruction) */
 
 void PAGING_PageFault(PhysPt lin_addr,Bitu page_addr,Bitu faultcode) {
@@ -328,11 +330,11 @@ class PageFoilHandler : public PageHandler {
 private:
 	void work(PhysPt addr) {
 		const PageNum lin_page = PageNum(addr >> 12u);
-		const PageNum phys_page = PageNum(paging.tlb[lin_page].phys_page & PHYSPAGE_ADDR);
+		const PageNum phys_page = PageNum(TLB_FIELD(lin_page,phys_page) & PHYSPAGE_ADDR);
 		X86PageEntry dir_entry, table_entry;
 			
 		// set the page dirty in the tlb
-		paging.tlb[lin_page].phys_page |= PHYSPAGE_DIRTY;
+		TLB_FIELD(lin_page,phys_page) |= PHYSPAGE_DIRTY;
 
 		// mark the page table entry dirty
 		const PhysPt dirEntryAddr = GetPageDirectoryEntryAddr(addr);
@@ -373,11 +375,11 @@ private:
 		// replace this handler with the real thing
 		PageHandler* const handler = MEM_GetPageHandler(phys_page);
 		if (handler->getFlags() & PFLAG_WRITEABLE)
-			paging.tlb[lin_page].write = handler->GetHostWritePt(phys_page) - (lin_page << 12);
+			TLB_FIELD(lin_page,write) = handler->GetHostWritePt(phys_page) - (lin_page << 12);
 		else
-			paging.tlb[lin_page].write = nullptr;
+			TLB_FIELD(lin_page,write) = nullptr;
 
-		paging.tlb[lin_page].writehandler = handler;
+		TLB_FIELD(lin_page,writehandler) = handler;
 	}
 
 	void read() {
@@ -430,7 +432,7 @@ class ExceptionPageHandler : public PageHandler {
 private:
 	PageHandler* getHandler(PhysPt addr) {
 		const PageNum lin_page = PageNum(addr >> 12u);
-		const PageNum phys_page = paging.tlb[lin_page].phys_page & PHYSPAGE_ADDR;
+		const PageNum phys_page = TLB_FIELD(lin_page,phys_page) & PHYSPAGE_ADDR;
 		PageHandler* const handler = MEM_GetPageHandler(phys_page);
 		return handler;
 	}
@@ -452,7 +454,7 @@ private:
 		// unlikely to use those page table features. --J.C.
 
 		if (!do_pse) {
-			const uint8_t old_attirbs = uint8_t(paging.tlb[addr>>12].phys_page >> PHYSPAGE_ACCESS_BITS_SHIFT);
+			const uint8_t old_attirbs = uint8_t(TLB_FIELD(addr>>12,phys_page) >> PHYSPAGE_ACCESS_BITS_SHIFT);
 			X86PageEntry dir_entry, table_entry;
 
 			dir_entry.load = phys_readd(GetPageDirectoryEntryAddr(addr));
@@ -491,7 +493,7 @@ private:
 
 	uint8_t readb_through(PhysPt addr) {
 		Bitu lin_page = addr >> 12;
-		uint32_t phys_page = paging.tlb[lin_page].phys_page & PHYSPAGE_ADDR;
+		uint32_t phys_page = TLB_FIELD(lin_page,phys_page) & PHYSPAGE_ADDR;
 		PageHandler* handler = MEM_GetPageHandler(phys_page);
 		if (handler->getFlags() & PFLAG_READABLE) {
 			return host_readb(handler->GetHostReadPt(phys_page) + (addr&0xfff));
@@ -500,7 +502,7 @@ private:
 	}
 	uint16_t readw_through(PhysPt addr) {
 		Bitu lin_page = addr >> 12;
-		uint32_t phys_page = paging.tlb[lin_page].phys_page & PHYSPAGE_ADDR;
+		uint32_t phys_page = TLB_FIELD(lin_page,phys_page) & PHYSPAGE_ADDR;
 		PageHandler* handler = MEM_GetPageHandler(phys_page);
 		if (handler->getFlags() & PFLAG_READABLE) {
 			return host_readw(handler->GetHostReadPt(phys_page) + (addr&0xfff));
@@ -509,7 +511,7 @@ private:
 	}
 	uint32_t readd_through(PhysPt addr) {
 		Bitu lin_page = addr >> 12;
-		uint32_t phys_page = paging.tlb[lin_page].phys_page & PHYSPAGE_ADDR;
+		uint32_t phys_page = TLB_FIELD(lin_page,phys_page) & PHYSPAGE_ADDR;
 		PageHandler* handler = MEM_GetPageHandler(phys_page);
 		if (handler->getFlags() & PFLAG_READABLE) {
 			return host_readd(handler->GetHostReadPt(phys_page) + (addr&0xfff));
@@ -519,7 +521,7 @@ private:
 
 	void writeb_through(PhysPt addr, uint8_t val) {
 		Bitu lin_page = addr >> 12;
-		uint32_t phys_page = paging.tlb[lin_page].phys_page & PHYSPAGE_ADDR;
+		uint32_t phys_page = TLB_FIELD(lin_page,phys_page) & PHYSPAGE_ADDR;
 		PageHandler* handler = MEM_GetPageHandler(phys_page);
 		if (handler->getFlags() & PFLAG_WRITEABLE) {
 			return host_writeb(handler->GetHostWritePt(phys_page) + (addr&0xfff), val);
@@ -529,7 +531,7 @@ private:
 
 	void writew_through(PhysPt addr, uint16_t val) {
 		Bitu lin_page = addr >> 12;
-		uint32_t phys_page = paging.tlb[lin_page].phys_page & PHYSPAGE_ADDR;
+		uint32_t phys_page = TLB_FIELD(lin_page,phys_page) & PHYSPAGE_ADDR;
 		PageHandler* handler = MEM_GetPageHandler(phys_page);
 		if (handler->getFlags() & PFLAG_WRITEABLE) {
 			return host_writew(handler->GetHostWritePt(phys_page) + (addr&0xfff), val);
@@ -539,7 +541,7 @@ private:
 
 	void writed_through(PhysPt addr, uint32_t val) {
 		Bitu lin_page = addr >> 12;
-		uint32_t phys_page = paging.tlb[lin_page].phys_page & PHYSPAGE_ADDR;
+		uint32_t phys_page = TLB_FIELD(lin_page,phys_page) & PHYSPAGE_ADDR;
 		PageHandler* handler = MEM_GetPageHandler(phys_page);
 		if (handler->getFlags() & PFLAG_WRITEABLE) {
 			return host_writed(handler->GetHostWritePt(phys_page) + (addr&0xfff), val);
@@ -787,6 +789,9 @@ initpage_retry:
 			// Read the paging stuff, throw not present exceptions if needed
 			// and find out how the page should be mapped
 			const PhysPt dirEntryAddr = GetPageDirectoryEntryAddr(lin_addr);
+			// Range check to avoid emulator segfault: phys_readd() reads from MemBase+addr and does NOT range check.
+			// Needed to avoid segfault when running 1999 demo "Void Main" in a bootable Windows 95 image in pure DOS mode.
+			// 2024/12/22: phys_readx() does range checking now
 			dir_entry.load = phys_readd(dirEntryAddr);
 
 			if (!dir_entry.dirblock.p) {
@@ -828,6 +833,8 @@ initpage_retry:
 			}
 			else {
 				const PhysPt tableEntryAddr = GetPageTableEntryAddr(lin_addr, dir_entry);
+				// Range check to avoid emulator segfault: phys_readd() reads from MemBase+addr and does NOT range check.
+				// 2024/12/22: phys_readx() does range checking now
 				table_entry.load = phys_readd(tableEntryAddr);
 
 				// set page table accessed (IA manual: A is set whenever the entry is 
@@ -969,7 +976,16 @@ Bitu PAGING_GetDirBase(void) {
 }
 
 void PAGING_InitTLB(void) {
+#ifdef NBOX_X
 	paging.tlb.reset(&init_page_handler);
+#else
+	for (Bitu i=0;i<TLB_SIZE;i++) {
+		paging.tlb.read[i]=nullptr;
+		paging.tlb.write[i]=nullptr;
+		paging.tlb.readhandler[i]=&init_page_handler;
+		paging.tlb.writehandler[i]=&init_page_handler;
+	}
+#endif
 	paging.ur_links.used=0;
 	paging.krw_links.used=0;
 	paging.kr_links.used=0;
@@ -983,10 +999,10 @@ void PAGING_ClearTLB(void) {
 	uint32_t * entries=&paging.links.entries[0];
 	for (;paging.links.used>0;paging.links.used--) {
 		Bitu page=*entries++;
-		paging.tlb[page].read=nullptr;
-		paging.tlb[page].write=nullptr;
-		paging.tlb[page].readhandler=&init_page_handler;
-		paging.tlb[page].writehandler=&init_page_handler;
+		TLB_FIELD(page,read)=nullptr;
+		TLB_FIELD(page,write)=nullptr;
+		TLB_FIELD(page,readhandler)=&init_page_handler;
+		TLB_FIELD(page,writehandler)=&init_page_handler;
 	}
 	paging.ur_links.used=0;
 	paging.krw_links.used=0;
@@ -996,10 +1012,16 @@ void PAGING_ClearTLB(void) {
 
 void PAGING_UnlinkPages(PageNum lin_page,PageNum pages) {
 	for (;pages>0;pages--) {
-		paging.tlb[lin_page].read=nullptr;
-		paging.tlb[lin_page].write=nullptr;
-		paging.tlb[lin_page].readhandler=&init_page_handler;
-		paging.tlb[lin_page].writehandler=&init_page_handler;
+#ifdef NBOX_X
+		if (!paging.tlb.allocated(lin_page)) {
+			++lin_page;
+			continue;
+		}
+#endif
+		TLB_FIELD(lin_page,read)=nullptr;
+		TLB_FIELD(lin_page,write)=nullptr;
+		TLB_FIELD(lin_page,readhandler)=&init_page_handler;
+		TLB_FIELD(lin_page,writehandler)=&init_page_handler;
 		lin_page++;
 	}
 }
@@ -1007,14 +1029,22 @@ void PAGING_UnlinkPages(PageNum lin_page,PageNum pages) {
 void PAGING_MapPage(PageNum lin_page,PageNum phys_page) {
 	if (lin_page<LINK_START) {
 		paging.firstmb[lin_page]=(uint32_t)phys_page;
-		paging.tlb[lin_page].read=nullptr;
-		paging.tlb[lin_page].write=nullptr;
-		paging.tlb[lin_page].readhandler=&init_page_handler;
-		paging.tlb[lin_page].writehandler=&init_page_handler;
+		TLB_FIELD(lin_page,read)=nullptr;
+		TLB_FIELD(lin_page,write)=nullptr;
+		TLB_FIELD(lin_page,readhandler)=&init_page_handler;
+		TLB_FIELD(lin_page,writehandler)=&init_page_handler;
 	} else {
 		PAGING_LinkPage(lin_page,phys_page);
 	}
 }
+
+#ifdef NBOX_X
+// Bound the cache even for workloads probing a single page per MiB.
+static void PAGING_ReserveBank(PageNum page) {
+	if (paging.tlb.banks_used() >= 64 && !paging.tlb.allocated(page))
+		PAGING_InitTLB();
+}
+#endif
 
 static void PAGING_LinkPageNew(PageNum lin_page, PageNum phys_page, const uint8_t linkmode, bool dirty) {
 	const uint8_t xlat_index = linkmode | (paging.wp? 8:0) | ((cpu.cpl==3)? 4:0);
@@ -1031,6 +1061,9 @@ static void PAGING_LinkPageNew(PageNum lin_page, PageNum phys_page, const uint8_
 	
 	if (GCC_UNLIKELY(lin_page>=TLB_SIZE))
 		E_Exit("Illegal page");
+#ifdef NBOX_X
+	PAGING_ReserveBank(lin_page);
+#endif
 	if (GCC_UNLIKELY(paging.links.used>=PAGING_LINKS)) {
 		LOG(LOG_PAGING,LOG_NORMAL)("Not enough paging links, resetting cache");
 		PAGING_ClearTLB();
@@ -1040,44 +1073,44 @@ static void PAGING_LinkPageNew(PageNum lin_page, PageNum phys_page, const uint8_
 	// bit31-30 ACMAP_
 	// bit29	dirty
 	// these bits are shifted off at the places paging.tlb.phys_page is read
-	paging.tlb[lin_page].phys_page= (uint32_t)(phys_page | (linkmode << 30u) | (dirty ? PHYSPAGE_DIRTY : 0));
+	TLB_FIELD(lin_page,phys_page)= (uint32_t)(phys_page | (linkmode << 30u) | (dirty ? PHYSPAGE_DIRTY : 0));
 	switch(outcome) {
 	case ACMAP_RW:
 		// read
-		if (handler->getFlags() & PFLAG_READABLE) paging.tlb[lin_page].read = 
+		if (handler->getFlags() & PFLAG_READABLE) TLB_FIELD(lin_page,read) = 
 			handler->GetHostReadPt(phys_page)-lin_base;
 		else
-			paging.tlb[lin_page].read=nullptr;
-		paging.tlb[lin_page].readhandler=handler;
+			TLB_FIELD(lin_page,read)=nullptr;
+		TLB_FIELD(lin_page,readhandler)=handler;
 
 		// write
 		if (dirty) { // in case it is already dirty we don't need to check
-			if (handler->getFlags() & PFLAG_WRITEABLE) paging.tlb[lin_page].write = 
+			if (handler->getFlags() & PFLAG_WRITEABLE) TLB_FIELD(lin_page,write) = 
 				handler->GetHostWritePt(phys_page)-lin_base;
 			else
-				paging.tlb[lin_page].write=nullptr;
-			paging.tlb[lin_page].writehandler=handler;
+				TLB_FIELD(lin_page,write)=nullptr;
+			TLB_FIELD(lin_page,writehandler)=handler;
 		} else {
-			paging.tlb[lin_page].writehandler= &foiling_handler;
-			paging.tlb[lin_page].write=nullptr;
+			TLB_FIELD(lin_page,writehandler)= &foiling_handler;
+			TLB_FIELD(lin_page,write)=nullptr;
 		}
 		break;
 	case ACMAP_RE:
 		// read
-		if (handler->getFlags() & PFLAG_READABLE) paging.tlb[lin_page].read = 
+		if (handler->getFlags() & PFLAG_READABLE) TLB_FIELD(lin_page,read) = 
 			handler->GetHostReadPt(phys_page)-lin_base;
 		else
-			paging.tlb[lin_page].read=nullptr;
-		paging.tlb[lin_page].readhandler=handler;
+			TLB_FIELD(lin_page,read)=nullptr;
+		TLB_FIELD(lin_page,readhandler)=handler;
 		// exception
-		paging.tlb[lin_page].writehandler= &exception_handler;
-		paging.tlb[lin_page].write=nullptr;
+		TLB_FIELD(lin_page,writehandler)= &exception_handler;
+		TLB_FIELD(lin_page,write)=nullptr;
 		break;
 	case ACMAP_EE:
-		paging.tlb[lin_page].readhandler= &exception_handler;
-		paging.tlb[lin_page].writehandler= &exception_handler;
-		paging.tlb[lin_page].read=nullptr;
-		paging.tlb[lin_page].write=nullptr;
+		TLB_FIELD(lin_page,readhandler)= &exception_handler;
+		TLB_FIELD(lin_page,writehandler)= &exception_handler;
+		TLB_FIELD(lin_page,read)=nullptr;
+		TLB_FIELD(lin_page,write)=nullptr;
 		break;
 	}
 
@@ -1108,20 +1141,23 @@ void PAGING_LinkPage(PageNum lin_page,PageNum phys_page) {
 	if (lin_page>=TLB_SIZE)
 		return E_Exit("Illegal page");
 
+#ifdef NBOX_X
+	PAGING_ReserveBank(lin_page);
+#endif
 	if (paging.links.used>=PAGING_LINKS) {
 		LOG(LOG_PAGING,LOG_NORMAL)("Not enough paging links, resetting cache");
 		PAGING_ClearTLB();
 	}
 
-	paging.tlb[lin_page].phys_page= (uint32_t)phys_page;
-	if (handler->getFlags() & PFLAG_READABLE) paging.tlb[lin_page].read=handler->GetHostReadPt(phys_page)-lin_base;
-	else paging.tlb[lin_page].read=nullptr;
-	if (handler->getFlags() & PFLAG_WRITEABLE) paging.tlb[lin_page].write=handler->GetHostWritePt(phys_page)-lin_base;
-	else paging.tlb[lin_page].write=nullptr;
+	TLB_FIELD(lin_page,phys_page)= (uint32_t)phys_page;
+	if (handler->getFlags() & PFLAG_READABLE) TLB_FIELD(lin_page,read)=handler->GetHostReadPt(phys_page)-lin_base;
+	else TLB_FIELD(lin_page,read)=nullptr;
+	if (handler->getFlags() & PFLAG_WRITEABLE) TLB_FIELD(lin_page,write)=handler->GetHostWritePt(phys_page)-lin_base;
+	else TLB_FIELD(lin_page,write)=nullptr;
 
 	paging.links.entries[paging.links.used++]= (uint32_t)lin_page;
-	paging.tlb[lin_page].readhandler=handler;
-	paging.tlb[lin_page].writehandler=handler;
+	TLB_FIELD(lin_page,readhandler)=handler;
+	TLB_FIELD(lin_page,writehandler)=handler;
 }
 
 // parameter is the new cpl mode
@@ -1137,37 +1173,37 @@ void PAGING_SwitchCPL(bool isUser) {
 		// sv -> us: rw -> ee 
 		for(Bitu i = 0; i < paging.krw_links.used; i++) {
 			const tlbentry_t tlb_index = paging.krw_links.entries[i];
-			paging.tlb[tlb_index].readhandler = &exception_handler;
-			paging.tlb[tlb_index].writehandler = &exception_handler;
-			paging.tlb[tlb_index].read = nullptr;
-			paging.tlb[tlb_index].write = nullptr;
+			TLB_FIELD(tlb_index,readhandler) = &exception_handler;
+			TLB_FIELD(tlb_index,writehandler) = &exception_handler;
+			TLB_FIELD(tlb_index,read) = nullptr;
+			TLB_FIELD(tlb_index,write) = nullptr;
 		}
 	} else {
 		// us -> sv: ee -> rw
 		for(Bitu i = 0; i < paging.krw_links.used; i++) {
 			const tlbentry_t tlb_index = paging.krw_links.entries[i];
-			const PageNum phys_page = paging.tlb[tlb_index].phys_page & PHYSPAGE_ADDR;
+			const PageNum phys_page = TLB_FIELD(tlb_index,phys_page) & PHYSPAGE_ADDR;
 			const LinearPt lin_base = LinearPt(tlb_index << 12u);
 			const bool dirty = (phys_page & PHYSPAGE_DIRTY) ? true : false;
 			PageHandler* const handler = MEM_GetPageHandler(phys_page);
 			
 			// map read handler
-			paging.tlb[tlb_index].readhandler = handler;
+			TLB_FIELD(tlb_index,readhandler) = handler;
 			if (handler->getFlags()&PFLAG_READABLE)
-				paging.tlb[tlb_index].read = handler->GetHostReadPt(phys_page)-lin_base;
+				TLB_FIELD(tlb_index,read) = handler->GetHostReadPt(phys_page)-lin_base;
 			else
-				paging.tlb[tlb_index].read = nullptr;
+				TLB_FIELD(tlb_index,read) = nullptr;
 			
 			// map write handler
 			if (dirty) {
-				paging.tlb[tlb_index].writehandler = handler;
+				TLB_FIELD(tlb_index,writehandler) = handler;
 				if (handler->getFlags()&PFLAG_WRITEABLE)
-					paging.tlb[tlb_index].write = handler->GetHostWritePt(phys_page)-lin_base;
+					TLB_FIELD(tlb_index,write) = handler->GetHostWritePt(phys_page)-lin_base;
 				else
-					paging.tlb[tlb_index].write = nullptr;
+					TLB_FIELD(tlb_index,write) = nullptr;
 			} else {
-				paging.tlb[tlb_index].writehandler = &foiling_handler;
-				paging.tlb[tlb_index].write = nullptr;
+				TLB_FIELD(tlb_index,writehandler) = &foiling_handler;
+				TLB_FIELD(tlb_index,write) = nullptr;
 			}
 		}
 	}
@@ -1179,22 +1215,22 @@ void PAGING_SwitchCPL(bool isUser) {
 			// sv -> us: re -> ee 
 			for(Bitu i = 0; i < paging.kr_links.used; i++) {
 				const tlbentry_t tlb_index = paging.kr_links.entries[i];
-				paging.tlb[tlb_index].readhandler = &exception_handler;
-				paging.tlb[tlb_index].read = nullptr;
+				TLB_FIELD(tlb_index,readhandler) = &exception_handler;
+				TLB_FIELD(tlb_index,read) = nullptr;
 			}
 		} else {
 			// us -> sv: ee -> re
 			for(Bitu i = 0; i < paging.kr_links.used; i++) {
 				const tlbentry_t tlb_index = paging.kr_links.entries[i];
 				const LinearPt lin_base = LinearPt(tlb_index << 12);
-				const PageNum phys_page = paging.tlb[tlb_index].phys_page & PHYSPAGE_ADDR;
+				const PageNum phys_page = TLB_FIELD(tlb_index,phys_page) & PHYSPAGE_ADDR;
 				PageHandler* const handler = MEM_GetPageHandler(phys_page);
 
-				paging.tlb[tlb_index].readhandler = handler;
+				TLB_FIELD(tlb_index,readhandler) = handler;
 				if (handler->getFlags()&PFLAG_READABLE)
-					paging.tlb[tlb_index].read = handler->GetHostReadPt(phys_page)-lin_base;
+					TLB_FIELD(tlb_index,read) = handler->GetHostReadPt(phys_page)-lin_base;
 				else
-					paging.tlb[tlb_index].read = nullptr;
+					TLB_FIELD(tlb_index,read) = nullptr;
 			}
 		}
 	} else { // WP=0
@@ -1203,27 +1239,27 @@ void PAGING_SwitchCPL(bool isUser) {
 			// sv -> us: rw -> re 
 			for(Bitu i = 0; i < paging.ur_links.used; i++) {
 				const tlbentry_t tlb_index = paging.ur_links.entries[i];
-				paging.tlb[tlb_index].writehandler = &exception_handler;
-				paging.tlb[tlb_index].write = nullptr;
+				TLB_FIELD(tlb_index,writehandler) = &exception_handler;
+				TLB_FIELD(tlb_index,write) = nullptr;
 			}
 		} else {
 			// us -> sv: re -> rw
 			for(Bitu i = 0; i < paging.ur_links.used; i++) {
 				const tlbentry_t tlb_index = paging.ur_links.entries[i];
-				const PageNum phys_page = paging.tlb[tlb_index].phys_page & PHYSPAGE_ADDR;
+				const PageNum phys_page = TLB_FIELD(tlb_index,phys_page) & PHYSPAGE_ADDR;
 				const bool dirty = (phys_page & PHYSPAGE_DIRTY) ? true : false;
 				PageHandler* const handler = MEM_GetPageHandler(phys_page);
 
 				if (dirty) {
 					const LinearPt lin_base = LinearPt(tlb_index << 12);
-					paging.tlb[tlb_index].writehandler = handler;
+					TLB_FIELD(tlb_index,writehandler) = handler;
 					if (handler->getFlags()&PFLAG_WRITEABLE)
-						paging.tlb[tlb_index].write = handler->GetHostWritePt(phys_page)-lin_base;
+						TLB_FIELD(tlb_index,write) = handler->GetHostWritePt(phys_page)-lin_base;
 					else
-						paging.tlb[tlb_index].write = nullptr;
+						TLB_FIELD(tlb_index,write) = nullptr;
 				} else {
-					paging.tlb[tlb_index].writehandler = &foiling_handler;
-					paging.tlb[tlb_index].write = nullptr;
+					TLB_FIELD(tlb_index,writehandler) = &foiling_handler;
+					TLB_FIELD(tlb_index,write) = nullptr;
 				}
 			}
 		}
@@ -1408,10 +1444,20 @@ void PAGING_SetWP(bool wp) {
 		PAGING_ClearTLB();
 }
 
+int CPU_IsDynamicCore(void);
+
 void PAGING_Enable(bool enabled) {
 	/* If paging is disabled, we work from a default paging table */
 	if (paging.enabled==enabled) return;
 	paging.enabled=enabled;
+	if (auto_determine_dynamic_core_paging) {
+#ifdef NBOX_X
+		use_dynamic_core_with_paging = enabled;
+#else
+		int coretype=CPU_IsDynamicCore();
+		if (coretype) use_dynamic_core_with_paging = coretype==1?enabled&&dos_kernel_disabled:enabled&&!dos_kernel_disabled;
+#endif
+	}
 	if (enabled) {
 //		LOG(LOG_PAGING,LOG_NORMAL)("Enabled");
 		PAGING_SetDirBase(paging.cr3);
@@ -1436,3 +1482,111 @@ void PAGING_Init() {
 	for (i=0;i<LINK_START;i++) paging.firstmb[i]=i;
 	pf_queue.used=0;
 }
+
+// save state support
+void POD_Save_CPU_Paging( std::ostream& stream )
+{
+	WRITE_POD( &paging.cr3, paging.cr3 );
+	WRITE_POD( &paging.cr2, paging.cr2 );
+//	WRITE_POD( &paging.wp, paging.wp );
+	WRITE_POD( &paging.base, paging.base );
+
+#ifdef NBOX_X
+	WRITE_POD( &paging.wp, paging.wp );
+#else
+	WRITE_POD( &paging.tlb.read, paging.tlb.read );
+	WRITE_POD( &paging.tlb.write, paging.tlb.write );
+	WRITE_POD( &paging.tlb.phys_page, paging.tlb.phys_page );
+
+	WRITE_POD( &paging.links, paging.links );
+//	WRITE_POD( &paging.ur_links, paging.ur_links );
+//	WRITE_POD( &paging.krw_links, paging.krw_links );
+//	WRITE_POD( &paging.kr_links, paging.kr_links );
+#endif
+
+	WRITE_POD( &paging.firstmb, paging.firstmb );
+	WRITE_POD( &paging.enabled, paging.enabled );
+
+	WRITE_POD( &pf_queue, pf_queue );
+}
+
+void POD_Load_CPU_Paging( std::istream& stream )
+{
+	READ_POD( &paging.cr3, paging.cr3 );
+	READ_POD( &paging.cr2, paging.cr2 );
+//	READ_POD( &paging.wp, paging.wp );
+	READ_POD( &paging.base, paging.base );
+
+#ifdef NBOX_X
+	READ_POD( &paging.wp, paging.wp );
+#else
+	READ_POD( &paging.tlb.read, paging.tlb.read );
+	READ_POD( &paging.tlb.write, paging.tlb.write );
+	READ_POD( &paging.tlb.phys_page, paging.tlb.phys_page );
+
+	READ_POD( &paging.links, paging.links );
+//	READ_POD( &paging.ur_links, paging.ur_links );
+//	READ_POD( &paging.krw_links, paging.krw_links );
+//	READ_POD( &paging.kr_links, paging.kr_links );
+#endif
+
+	READ_POD( &paging.firstmb, paging.firstmb );
+	READ_POD( &paging.enabled, paging.enabled );
+
+	READ_POD( &pf_queue, pf_queue );
+
+	PAGING_InitTLB();
+}
+
+uint8_t PageHandler_HostPtReadB(PageHandler *p,PhysPt addr) {
+	return p->GetHostReadPt(PAGING_GetPhysicalPageNumber(addr))[addr&0xFFF];
+}
+
+uint16_t PageHandler_HostPtReadW(PageHandler *p,PhysPt addr) {
+	if ((addr&0xFFF) < 0xFFF) {
+		return host_readw(&(p->GetHostReadPt(PAGING_GetPhysicalPageNumber(addr))[addr&0xFFF]));
+	}
+	else {
+		return 	 PageHandler_HostPtReadB(p,addr) +
+			(PageHandler_HostPtReadB(p,addr+PhysPt(1u)) << 8u);
+	}
+}
+
+uint32_t PageHandler_HostPtReadD(PageHandler *p,PhysPt addr) {
+	if ((addr&0xFFF) < 0xFFD) {
+		return host_readd(&(p->GetHostReadPt(PAGING_GetPhysicalPageNumber(addr))[addr&0xFFF]));
+	}
+	else {
+		return 	 PageHandler_HostPtReadB(p,addr) +
+			(PageHandler_HostPtReadB(p,addr+PhysPt(1u)) << 8u) +
+			(PageHandler_HostPtReadB(p,addr+PhysPt(2u)) << 16u) +
+			(PageHandler_HostPtReadB(p,addr+PhysPt(3u)) << 24u);
+	}
+}
+
+void PageHandler_HostPtWriteB(PageHandler *p,PhysPt addr,uint8_t val) {
+	p->GetHostWritePt(PAGING_GetPhysicalPageNumber(addr))[addr&0xFFF] = val;
+}
+
+void PageHandler_HostPtWriteW(PageHandler *p,PhysPt addr,uint16_t val) {
+	if ((addr&0xFFF) < 0xFFF) {
+		host_writew(&(p->GetHostWritePt(PAGING_GetPhysicalPageNumber(addr))[addr&0xFFF]),val);
+	}
+	else {
+		PageHandler_HostPtWriteB(p,addr,            val     &0xFFu);
+		PageHandler_HostPtWriteB(p,addr+PhysPt(1u),(val>>8u)&0xFFu);
+	}
+}
+
+void PageHandler_HostPtWriteD(PageHandler *p,PhysPt addr,uint32_t val) {
+	if ((addr&0xFFF) < 0xFFD) {
+		host_writed(&(p->GetHostWritePt(PAGING_GetPhysicalPageNumber(addr))[addr&0xFFF]),val);
+	}
+	else {
+		PageHandler_HostPtWriteB(p,addr,            val      &0xFFu);
+		PageHandler_HostPtWriteB(p,addr+PhysPt(1u),(val>> 8u)&0xFFu);
+		PageHandler_HostPtWriteB(p,addr+PhysPt(2u),(val>>16u)&0xFFu);
+		PageHandler_HostPtWriteB(p,addr+PhysPt(3u),(val>>24u)&0xFFu);
+	}
+}
+

@@ -1,5 +1,3 @@
-/* Modified for nBOX-X on 2026-12-18. */
-
 /*
  *  Copyright (C) 2002-2021  The DOSBox Team
  *
@@ -24,15 +22,45 @@
 
 #include "programs.h"
 
-#define CMD_MAXLINE 1024
+#include <SDL.h>
+#if SDL_VERSION_ATLEAST(2, 0, 0)
+#define SDL_STRING "SDL2"
+#else
+#define SDL_STRING "SDL1"
+#endif
 
+#define CMD_MAXLINE 4096
+#define CMD_MAXCMDS 20
+#define CMD_OLDSIZE 4096
+
+#define CONFIG_SIZE 4096
+#define AUTOEXEC_SIZE 4096
+
+extern Bitu call_shellstop;
 class DOS_Shell;
 
 /* first_shell is used to add and delete stuff from the shell env 
  * by "external" programs. (config) */
 extern DOS_Shell * first_shell;
 
+// The first shell owns the parent PSP for externally initiated DOS commands.
+uint16_t DOS_ShellGetPSP();
 
+const std::map<int, std::string> langcp_map {
+	{437, "en_US"},
+	//{850, "de_DE"},
+    {852, "hu_HU"},
+    {857, "tr_TR"},
+	{858, "es_ES"},
+	{859, "fr_FR"},
+	{860, "pt_BR"},
+	{866, "ru_RU"},
+	{932, "ja_JP"},
+	{936, "zh_CN"},
+	{949, "ko_KR"},
+	{950, "zh_TW"},
+	{951, "zh_TW"},
+};
 
 enum DOS_COMMAND_TYPE {
     DOS_COMMAND_NONE = 0,
@@ -59,12 +87,15 @@ public:
 	std::string filename;
 };
 
+class AutoexecEditor;
+
 /*! \brief          DOS shell program object
  *
  *  \description    This is the DOS shell, including built-in commands
  */
 class DOS_Shell : public Program {
 private:
+	friend class AutoexecEditor;
 	std::list<std::string> l_history, l_completion;
     template<class _Type>
     struct less_ignore_case {
@@ -93,7 +124,11 @@ public:
 	DOS_Shell();
 	virtual ~DOS_Shell();
 
+#if defined(OSFREE)
+	bool OSFreeOperatingSystemNotFound(void);
+#endif
 
+	void Prepare(void);
     /*! \brief      Program entry point, when the command is run
      */
 	void Run(void) override;
@@ -141,6 +176,7 @@ public:
     bool Execute(char* name, const char* args);
 
 	/*! \brief      Checks if it matches a hardware-property */
+	bool CheckConfig(char* cmd_in,char*line);
 
     /*! \brief       Checks whether Ctrl+C was pressed during batch file execution and handles batch termination */
     bool CheckBatchBreak(void);
@@ -283,6 +319,7 @@ public:
 
     /*! \brief      TODO?
      */
+	void CMD_ADDKEY(char * args);
 
     /*! \brief      TODO?
      */
@@ -302,10 +339,12 @@ public:
 
     /*! \brief      Change country code
      */
+	void CMD_CHCP(char * args);
 	void CMD_COUNTRY(char * args);
 	void CMD_PUSHD(char * args);
 	void CMD_POPD(char * args);
     void CMD_TRUENAME(char * args);
+    void CMD_DXCAPTURE(char * args);
 
     /*! \brief      Looping execution (FOR)
      */
@@ -323,11 +362,23 @@ public:
     */
 	void CMD_ASSOC(char* args);
 
+    /*! \brief      VTEXT
+    */
+	void CMD_VTEXT(char *args);
 
     /*! \brief      LS
     */
 	void CMD_LS(char *args);
 
+#if C_DEBUG
+    /*! \brief      Execute command within debugger (break at entry point)
+     */
+	void CMD_DEBUGBOX(char * args);
+
+    /*! \brief      INT 2Fh debugging tool
+     */
+	void CMD_INT2FDBG(char * args);
+#endif
 
 	virtual bool execute_shell_cmd(char *name, char *arguments);
 
@@ -342,14 +393,43 @@ public:
 	bool lfnfor;
     /* Status */
     bool input_eof;                     //! STDIN has hit EOF
+    bool config_shell = false;
 };
 
+#if !defined(OSFREE)
+class DOS_ConfigShell : public DOS_Shell {
+public:
+	DOS_ConfigShell();
+	virtual ~DOS_ConfigShell();
+
+    /*! \brief      Program entry point, when the command is run
+     */
+	void Run(void) override;
+};
+#endif
 
 struct SHELL_Cmd {
 	const char * name;								/* Command name*/
 	uint32_t flags;									/* Flags about the command */
 	void (DOS_Shell::*handler)(char * args);		/* Handler for this command */
 	const char * help;								/* String with command help */
+};
+
+/* Object to manage lines in the autoexec.bat The lines get removed from
+ * the file if the object gets destroyed. The environment is updated
+ * as well if the line set a variable */
+class AutoexecObject{
+private:
+	bool installed = false;
+	std::string buf;
+public:
+	AutoexecObject() {};
+	void Install(std::string const &in);
+	void InstallBefore(std::string const &in);
+	void Uninstall();
+	~AutoexecObject();
+private:
+	void CreateAutoexec(void);
 };
 
 size_t GetPauseCount();

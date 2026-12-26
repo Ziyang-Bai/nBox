@@ -1,5 +1,3 @@
-/* Modified for nBOX-X on 2026-12-19. */
-
 /*
  *  Copyright (C) 2002-2021  The DOSBox Team
  *
@@ -43,6 +41,7 @@
  *
  * Hopefully this can be done without breaking things --J.C.
  */
+/* Modified for nBOX-X on 2026-12-23. */
 #include <algorithm>
 #include <array>
 #include <cassert>
@@ -61,6 +60,13 @@
 #include "cross.h"
 #include "bios.h"
 #include "bios_disk.h"
+#include "imagedisk_d88.h"
+#include "imagedisk_eltorito.h"
+#include "imagedisk_int13.h"
+#include "imagedisk_nfd.h"
+#include "imagedisk_teledisk.h"
+#include "imagedisk_vfd.h"
+#include "qcow2_disk.h"
 #include "bitop.h"
 #include "callback.h"
 #include "regs.h"
@@ -73,6 +79,7 @@
 #define ftello64 ftello
 #endif
 
+#if !defined(OSFREE)
 #define IMGTYPE_FLOPPY          0
 #define IMGTYPE_ISO             1
 #define IMGTYPE_HDD             2
@@ -80,11 +87,23 @@
 #define FAT12                   0
 #define FAT16                   1
 #define FAT32                   2
+#endif
 
+#if !defined(OSFREE)
+static uint16_t dpos[256];
+static uint32_t dnum[256];
+extern bool wpcolon, force_sfn;
+extern int lfn_filefind_handle, fat32setver;
+extern void dos_ver_menu(bool start);
+extern char * DBCS_upcase(char * str), sfn[DOS_NAMELENGTH_ASCII];
+extern bool gbk, isDBCSCP(), isKanji1_gbk(uint8_t chr), shiftjis_lead_byte(int c);
+extern bool CodePageGuestToHostUTF16(uint16_t *d/*CROSS_LEN*/,const char *s/*CROSS_LEN*/);
+extern bool CodePageHostToGuestUTF16(char *d/*CROSS_LEN*/,const uint16_t *s/*CROSS_LEN*/);
 bool systemmessagebox(char const * aTitle, char const * aMessage, char const * aDialogType, char const * aIconType, int aDefaultButton);
 
 extern bool int13_enable_48bitLBA;
 
+#endif
 
 char* removeTrailingSpaces(char* str) {
 	char* end = str + strlen(str) - 1;
@@ -109,13 +128,18 @@ char* trimString(char* str) {
 	return removeTrailingSpaces(removeLeadingSpaces(str));
 }
 
+#if !defined(OSFREE)
 bool filename_not_8x3(const char *n) {
+        bool lead;
         unsigned int i;
 
         i = 0;
+        lead = false;
         while (*n != 0) {
                 if (*n == '.') break;
-                if ((*n&0xFF)<=32||*n==127||*n=='"'||*n=='+'||*n=='='||*n==','||*n==';'||*n==':'||*n=='<'||*n=='>'||((*n=='['||*n==']'||*n=='|'||*n=='\\'))||*n=='?'||*n=='*') return true;
+                if ((*n&0xFF)<=32||*n==127||*n=='"'||*n=='+'||*n=='='||*n==','||*n==';'||*n==':'||*n=='<'||*n=='>'||((*n=='['||*n==']'||*n=='|'||*n=='\\')&&(!lead||((dos.loaded_codepage==936||IS_PDOSV)&&!gbk)))||*n=='?'||*n=='*') return true;
+                if (lead) lead = false;
+                else if ((IS_PC98_ARCH && shiftjis_lead_byte(*n&0xFF)) || (isDBCSCP() && isKanji1_gbk(*n&0xFF))) lead = true;
                 i++;
                 n++;
         }
@@ -127,9 +151,12 @@ bool filename_not_8x3(const char *n) {
         n++;
 
         i = 0;
+        lead = false;
         while (*n != 0) {
                 if (*n == '.') return true; /* another '.' means LFN */
-                if ((*n&0xFF)<=32||*n==127||*n=='"'||*n=='+'||*n=='='||*n==','||*n==';'||*n==':'||*n=='<'||*n=='>'||((*n=='['||*n==']'||*n=='|'||*n=='\\'))||*n=='?'||*n=='*') return true;
+                if ((*n&0xFF)<=32||*n==127||*n=='"'||*n=='+'||*n=='='||*n==','||*n==';'||*n==':'||*n=='<'||*n=='>'||((*n=='['||*n==']'||*n=='|'||*n=='\\')&&(!lead||((dos.loaded_codepage==936||IS_PDOSV)&&!gbk)))||*n=='?'||*n=='*') return true;
+                if (lead) lead = false;
+                else if ((IS_PC98_ARCH && shiftjis_lead_byte(*n&0xFF)) || (isDBCSCP() && isKanji1_gbk(*n&0xFF))) lead = true;
                 i++;
                 n++;
         }
@@ -137,11 +164,62 @@ bool filename_not_8x3(const char *n) {
 
         return false; /* it is 8.3 case */
 }
+#else
+bool filename_not_8x3(const char *n) {
+	return false;
+}
+#endif
 
+/* Assuming an LFN call, if the name is not strict 8.3 uppercase, return true.
+ * If the name is strict 8.3 uppercase like "FILENAME.TXT" there is no point making an LFN because it is a waste of space */
+bool filename_not_strict_8x3(const char *n) {
+#if !defined(OSFREE)
+        if (filename_not_8x3(n)) return true;
+        bool lead = false;
+        for (unsigned int i=0; i<strlen(n); i++) {
+                if (lead) lead = false;
+                else if ((IS_PC98_ARCH && shiftjis_lead_byte(n[i]&0xFF)) || (isDBCSCP() && isKanji1_gbk(n[i]&0xFF))) lead = true;
+                else if (n[i]>='a' && n[i]<='z') return true;
+        }
+#endif
+        return false; /* it is strict 8.3 upper case */
+}
+
+#if !defined(OSFREE)
+int PC98AutoChoose_FAT(const std::vector<_PC98RawPartition> &parts,imageDisk *loadedDisk) {
+        for (size_t i=0;i < parts.size();i++) {
+                const _PC98RawPartition &pe = parts[i];
+                /* skip partitions already in use */
+                if (loadedDisk->partitionInUse(i)) continue;
+                uint8_t syss = parts[i].sid;
+
+                /* We're looking for MS-DOS partitions.
+                 * I've heard that some other OSes were once ported to PC-98, including Windows NT and OS/2,
+                 * so I would rather not mistake NTFS or HPFS as FAT and cause damage. --J.C.
+                 * FIXME: Is there a better way? */
+                if(!strncasecmp(pe.name, "MS-DOS", 6) ||
+                    !strncasecmp(pe.name, "MSDOS", 5) ||
+                    !strncasecmp(pe.name, "Windows", 7) ||
+                    ((parts[i].mid == 0x20 || (parts[i].mid >= 0xa1 && parts[i].mid <= 0xaf)) // bootable or non-bootable MS-DOS partition
+                        && (syss == 0x81 || syss == 0x91 || syss == 0xa1 || syss == 0xe1) // is an active MS-DOS partition
+                        && (parts[i].end_cyl <= loadedDisk->cylinders))) {   // end_cyl is a valid value 
+                    return (int)i;
+                }
+        }
+
+        return -1;
+}
+#endif
+
+#if !defined(OSFREE)
 int MBRAutoChoose_FAT(const std::vector<partTable::partentry_t> &parts,imageDisk *loadedDisk,uint8_t use_ver_maj=0,uint8_t use_ver_min=0) {
+        uint16_t n=1;
+        const char *msg;
+        bool prompt1 = false, prompt2 = false;
         if (use_ver_maj == 0 && use_ver_min == 0) {
                 use_ver_maj = dos.version.major;
                 use_ver_min = dos.version.minor;
+                prompt1 = prompt2 = true;
         }
 
         for (size_t i=0;i < parts.size();i++) {
@@ -156,18 +234,87 @@ int MBRAutoChoose_FAT(const std::vector<partTable::partentry_t> &parts,imageDisk
                         return (int)i;
                 }
                 else if (pe.parttype == 0x0E/*FAT16B LBA*/) {
+                        if (use_ver_maj < 7 && prompt1) {
+                            std::string dos_ver = "7.0";
+                            std::string drive_warn = formatString(MSG_Get("IMAGEMOUNT_CHANGE_DOSVER"), dos_ver.c_str(), dos_ver.c_str());
+                            if (fat32setver == 1 || (fat32setver == -1 && systemmessagebox("Mounting LBA disk image", drive_warn.c_str(), "yesno", "question", 1))) {
+                                use_ver_maj = dos.version.major = 7;
+                                use_ver_min = dos.version.minor = 0;
+                                dos_ver_menu(false);
+                            } else {
+                                msg = "LBA disk images are supported but require a higher reported DOS version.\r\n";
+                                n = (uint16_t)strlen(msg);
+                                DOS_WriteFile (STDOUT,(uint8_t *)msg, &n);
+                                msg = "Please set the reported DOS version to at least 7.0 to mount this disk image.\r\n";
+                                n = (uint16_t)strlen(msg);
+                                DOS_WriteFile (STDOUT,(uint8_t *)msg, &n);
+                            }
+                        }
                         if (use_ver_maj >= 7) /* MS-DOS 7.0 or higher */
                                 return (int)i;
+                        else
+                                prompt1 = false;
                 }
                 else if (pe.parttype == 0x0B || pe.parttype == 0x0C) { /* FAT32 types */
+                        if ((use_ver_maj < 7 || (use_ver_maj == 7 && use_ver_min < 10)) && prompt2) {
+                            std::string dos_ver = "7.10";
+                            std::string drive_warn = formatString(MSG_Get("IMAGEMOUNT_CHANGE_DOSVER"), dos_ver.c_str(), dos_ver.c_str());
+                            if (fat32setver == 1 || (fat32setver == -1 && systemmessagebox("Mounting FAT32 disk image",drive_warn.c_str(), "yesno", "question", 1))) {
+                                use_ver_maj = dos.version.major = 7;
+                                use_ver_min = dos.version.minor = 10;
+                                dos_ver_menu(true);
+                            } else {
+                                msg = "FAT32 disk images are supported but require a higher reported DOS version.\r\n";
+                                n = (uint16_t)strlen(msg);
+                                DOS_WriteFile (STDOUT,(uint8_t *)msg, &n);
+                                msg = "Please set the reported DOS version to at least 7.10 to mount this disk image.\r\n";
+                                n = (uint16_t)strlen(msg);
+                                DOS_WriteFile (STDOUT,(uint8_t *)msg, &n);
+                            }
+                        }
                         if (use_ver_maj > 7 || (use_ver_maj == 7 && use_ver_min >= 10)) /* MS-DOS 7.10 or higher */
                                 return (int)i;
+                        else
+                                prompt2 = false;
                 }
         }
 
         return -1;
 }
+#endif
 
+#if !defined(OSFREE)
+void GenerateSFN(char *lfn, unsigned int k, unsigned int &i, unsigned int &t);
+/* Generate 8.3 names from LFNs, with tilde usage (from ~1 to ~999999). */
+char* fatDrive::Generate_SFN(const char *path, const char *name) {
+        if (!filename_not_8x3(name)) {
+                strcpy(sfn, name);
+                DBCS_upcase(sfn);
+                return sfn;
+        }
+        char lfn[LFN_NAMELENGTH+1], fullname[DOS_PATHLENGTH+DOS_NAMELENGTH_ASCII];
+        if (name==NULL||!*name) return NULL;
+        if (strlen(name)>LFN_NAMELENGTH) {
+                strncpy(lfn, name, LFN_NAMELENGTH);
+                lfn[LFN_NAMELENGTH]=0;
+        } else
+                strcpy(lfn, name);
+        if (!strlen(lfn)) return NULL;
+        direntry fileEntry = {};
+        uint32_t dirClust, subEntry;
+        unsigned int k=1, i, t=1000000;
+        while (k<1000000) {
+                GenerateSFN(lfn, k, i, t);
+                strcpy(fullname, path);
+                strcat(fullname, sfn);
+                if(!getFileDirEntry(fullname, &fileEntry, &dirClust, &subEntry,/*dirOk*/true)) return sfn;
+                k++;
+        }
+        return nullptr;
+}
+#endif
+
+#if !defined(OSFREE)
 class fatFile : public DOS_File {
         public:
                 fatFile(const char* name, uint32_t startCluster, uint32_t fileLen, fatDrive *useDrive);
@@ -194,7 +341,9 @@ class fatFile : public DOS_File {
                 fatDrive::clusterChainMemory file_ccm;
                 fatDrive *myDrive;
 };
+#endif
 
+#if !defined(OSFREE)
 void time_t_to_DOS_DateTime(uint16_t &t,uint16_t &d,time_t unix_time) {
         struct tm time;
         time.tm_isdst = -1;
@@ -229,7 +378,9 @@ void time_t_to_DOS_DateTime(uint16_t &t,uint16_t &d,time_t unix_time) {
         t = ((unsigned int)tm->tm_hour << 11u) + ((unsigned int)tm->tm_min << 5u) + ((unsigned int)tm->tm_sec >> 1u);
         d = (((unsigned int)tm->tm_year - 80u) << 9u) + (((unsigned int)tm->tm_mon + 1u) << 5u) + (unsigned int)tm->tm_mday;
 }
+#endif
 
+#if !defined(OSFREE)
 /* IN - char * filename: Name in regular filename format, e.g. bob.txt */
 /* OUT - char * filearray: Name in DOS directory format, eleven char, e.g. bob     txt */
 static void convToDirFile(const char *filename, char *filearray) {
@@ -252,7 +403,9 @@ static void convToDirFile(const char *filename, char *filearray) {
                 }
         }
 }
+#endif
 
+#if !defined(OSFREE)
 fatFile::fatFile(const char* /*name*/, uint32_t startCluster, uint32_t fileLen, fatDrive *useDrive) : firstCluster(startCluster), filelength(fileLen), myDrive(useDrive) {
 	memset(&sectorBuffer[0], 0, sizeof(sectorBuffer));
 	open = true;
@@ -262,12 +415,15 @@ fatFile::fatFile(const char* /*name*/, uint32_t startCluster, uint32_t fileLen, 
 		Seek(&seekto, DOS_SEEK_SET);
 	}
 }
+#endif
 
+#if !defined(OSFREE)
 void fatFile::Flush(void) {
+	// Write() already commits each sector. A read or seek also sets loadedSector.
 	if (!myDrive->readonly && (modified || newtime)) {
 		direntry tmpentry = {};
 
-		myDrive->directoryBrowse(dirCluster, &tmpentry, (int32_t)dirIndex);
+		if (!myDrive->directoryBrowse(dirCluster, &tmpentry, (int32_t)dirIndex)) return;
 
 		if (newtime) {
 			tmpentry.modTime = time;
@@ -282,12 +438,14 @@ void fatFile::Flush(void) {
 			tmpentry.modDate = cd;
 		}
 
-		myDrive->directoryChange(dirCluster, &tmpentry, (int32_t)dirIndex);
+		if (!myDrive->directoryChange(dirCluster, &tmpentry, (int32_t)dirIndex)) return;
 		modified = false;
 		newtime = false;
 	}
 }
+#endif
 
+#if !defined(OSFREE)
 bool fatFile::Read(uint8_t * data, uint16_t *size) {
 	if ((this->flags & 0xf) == OPEN_WRITE) {	// check if file opened in write-only mode
 		DOS_SetError(DOSERR_ACCESS_DENIED);
@@ -308,7 +466,11 @@ bool fatFile::Read(uint8_t * data, uint16_t *size) {
 			return true;
 		}
 		curSectOff = seekpos % myDrive->getSectorSize();
-		myDrive->readSector(currentSector, sectorBuffer);
+		if (myDrive->readSector(currentSector, sectorBuffer)) {
+			*size = 0;
+			DOS_SetError(DOSERR_DRIVE_NOT_READY);
+			return false;
+		}
 		loadedSector = true;
 	}
 
@@ -331,18 +493,29 @@ bool fatFile::Read(uint8_t * data, uint16_t *size) {
 				return true;
 			}
 			curSectOff = 0;
-			myDrive->readSector(currentSector, sectorBuffer);
+			loadedSector = false;
+			if (sizedec == 1 || seekpos == filelength) break;
+			if (myDrive->readSector(currentSector, sectorBuffer)) {
+				*size = sizecount;
+				DOS_SetError(DOSERR_DRIVE_NOT_READY);
+				return false;
+			}
 			loadedSector = true;
-			//LOG_MSG("Reading absolute sector at %d for seekpos %d", currentSector, seekpos);
 		}
 		--sizedec;
 	}
 	*size =sizecount;
 	return true;
 }
+#endif
 
+#if !defined(OSFREE)
 bool fatFile::Write(const uint8_t * data, uint16_t *size) {
-	if ((this->flags & 0xf) == OPEN_READ) {	// check if file opened in read-only mode
+	if (myDrive->readonly) {
+		DOS_SetError(DOSERR_WRITE_PROTECTED);
+		return false;
+	}
+	if ((flags & 0xf) == OPEN_READ || (flags & 0xf) == OPEN_READ_NO_MOD) {
 		DOS_SetError(DOSERR_ACCESS_DENIED);
 		return false;
 	}
@@ -396,6 +569,10 @@ bool fatFile::Write(const uint8_t * data, uint16_t *size) {
 		if(*size == 0) goto finalizeWrite;
 	}
 
+	if (sizedec && !loadedSector && seekpos < filelength) {
+		uint32_t pos = seekpos;
+		if (!Seek(&pos, DOS_SEEK_SET) || !loadedSector) return false;
+	}
 	while(sizedec != 0) {
 		/* Increase filesize if necessary */
 		if(seekpos >= filelength) {
@@ -414,7 +591,7 @@ bool fatFile::Write(const uint8_t * data, uint16_t *size) {
 					LOG(LOG_DOSMISC,LOG_WARN)("FAT file write: unable to allocate first cluster, erroring out");
 					goto finalizeWrite;
 				}
-				myDrive->readSector(currentSector, sectorBuffer);
+				if (myDrive->readSector(currentSector, sectorBuffer)) return false;
 				loadedSector = true;
 			}
 			if (!loadedSector) {
@@ -431,7 +608,7 @@ bool fatFile::Write(const uint8_t * data, uint16_t *size) {
 					}
 				}
 				curSectOff = seekpos % myDrive->getSectorSize();
-				myDrive->readSector(currentSector, sectorBuffer);
+				if (myDrive->readSector(currentSector, sectorBuffer)) return false;
 				loadedSector = true;
 			}
 			filelength = seekpos+1;
@@ -441,8 +618,10 @@ bool fatFile::Write(const uint8_t * data, uint16_t *size) {
 		sectorBuffer[curSectOff++] = data[sizecount++];
 		seekpos++;
 		if(curSectOff >= myDrive->getSectorSize()) {
-			if(loadedSector) myDrive->writeSector(currentSector, sectorBuffer);
+			if (myDrive->writeSector(currentSector, sectorBuffer)) return false;
 			loadedSector = false;
+			curSectOff = 0;
+			if (!sizedec) break;
 
 			currentSector = myDrive->getAbsoluteSectFromBytePos(firstCluster, seekpos, &file_ccm);
 			if(currentSector == 0) {
@@ -457,12 +636,11 @@ bool fatFile::Write(const uint8_t * data, uint16_t *size) {
 					goto finalizeWrite;
 				}
 			}
-			curSectOff = 0;
-			myDrive->readSector(currentSector, sectorBuffer);
+			if (myDrive->readSector(currentSector, sectorBuffer)) return false;
 			loadedSector = true;
 		}
 	}
-	if(curSectOff>0 && loadedSector) myDrive->writeSector(currentSector, sectorBuffer);
+	if (sizecount && curSectOff && loadedSector && myDrive->writeSector(currentSector, sectorBuffer)) return false;
 
 	/* FIXME: MS-DOS as far as I know does not update the dirent until you flush or close.
 	 *        You can verify this by writing a program to create a file, write data to it,
@@ -473,7 +651,7 @@ bool fatFile::Write(const uint8_t * data, uint16_t *size) {
 	 *        dirent's size and write the extra data to those FILE*.CHK files in the root
 	 *        directory. --J.C. */
 finalizeWrite:
-	myDrive->directoryBrowse(dirCluster, &tmpentry, (int32_t)dirIndex);
+	if (!myDrive->directoryBrowse(dirCluster, &tmpentry, (int32_t)dirIndex)) return false;
 	tmpentry.entrysize = filelength;
 
 	if (myDrive->GetBPB().is_fat32())
@@ -481,12 +659,14 @@ finalizeWrite:
 	else
 		tmpentry.loFirstClust = (uint16_t)firstCluster;
 
-	myDrive->directoryChange(dirCluster, &tmpentry, (int32_t)dirIndex);
+	if (!myDrive->directoryChange(dirCluster, &tmpentry, (int32_t)dirIndex)) return false;
 
 	*size =sizecount;
 	return true;
 }
+#endif
 
+#if !defined(OSFREE)
 bool fatFile::Seek(uint32_t *pos, uint32_t type) {
 	int32_t seekto=0;
 	
@@ -512,19 +692,26 @@ bool fatFile::Seek(uint32_t *pos, uint32_t type) {
 		loadedSector = false;
 	} else {
 		curSectOff = seekpos % myDrive->getSectorSize();
-		myDrive->readSector(currentSector, sectorBuffer);
-		loadedSector = true;
+		loadedSector = !myDrive->readSector(currentSector, sectorBuffer);
+		if (!loadedSector) {
+			DOS_SetError(DOSERR_DRIVE_NOT_READY);
+			return false;
+		}
 	}
 	*pos = seekpos;
 	return true;
 }
+#endif
 
+#if !defined(OSFREE)
 bool fatFile::Close() {
 	Flush();
-	file_ccm.clear();
-	return true;
+	file_ccm = fatDrive::clusterChainMemory();
+	return false;
 }
+#endif
 
+#if !defined(OSFREE)
 uint16_t fatFile::GetInformation() {
 	return 0;
 }
@@ -694,29 +881,32 @@ bool fatDrive::getEntryName(const char *fullname, char *entname) {
 	strcpy(dirtoken,fullname);
 
 	//LOG_MSG("Testing for filename %s", fullname);
-	findDir = strtok(dirtoken,"\\");
+	findDir = strtok_dbcs(dirtoken,"\\");
 	if (findDir==NULL) {
 		return true;	// root always exists
 	}
 	findFile = findDir;
 	while(findDir != NULL) {
 		findFile = findDir;
-		findDir = strtok(NULL,"\\");
+		findDir = strtok_dbcs(NULL,"\\");
 	}
 	int j=0;
+	bool lead = false;
 	for (int i=0; i<(int)strlen(findFile); i++) {
-		if (findFile[i]!=' '&&findFile[i]!='"'&&findFile[i]!='+'&&findFile[i]!='='&&findFile[i]!=','&&findFile[i]!=';'&&findFile[i]!=':'&&findFile[i]!='<'&&findFile[i]!='>'&&!((findFile[i]=='['||findFile[i]==']'||findFile[i]=='|'||findFile[i]=='\\'))&&findFile[i]!='?'&&findFile[i]!='*') findFile[j++]=findFile[i];
+		if (findFile[i]!=' '&&findFile[i]!='"'&&findFile[i]!='+'&&findFile[i]!='='&&findFile[i]!=','&&findFile[i]!=';'&&findFile[i]!=':'&&findFile[i]!='<'&&findFile[i]!='>'&&!((findFile[i]=='['||findFile[i]==']'||findFile[i]=='|'||findFile[i]=='\\')&&(!lead||((dos.loaded_codepage==936||IS_PDOSV)&&!gbk)))&&findFile[i]!='?'&&findFile[i]!='*') findFile[j++]=findFile[i];
+		if (lead) lead = false;
+		else if ((IS_PC98_ARCH && shiftjis_lead_byte(findFile[i]&0xFF)) || (isDBCSCP() && isKanji1_gbk(findFile[i]&0xFF))) lead = true;
 	}
 	findFile[j]=0;
 	if (strlen(findFile)>12)
-		strncpy(entname, upcase(findFile), 12);
+		strncpy(entname, DBCS_upcase(findFile), 12);
 	else
-		strcpy(entname, upcase(findFile));
+		strcpy(entname, DBCS_upcase(findFile));
 	return true;
 }
 
 void fatDrive::UpdateBootVolumeLabel(const char *label) {
-	if (unformatted) return;
+	if (unformatted || readonly) return;
 
 	FAT_BootSector bootbuffer = {};
 
@@ -728,7 +918,7 @@ void fatDrive::UpdateBootVolumeLabel(const char *label) {
 		loadedDisk->Read_AbsoluteSector(0+partSectOff,&bootbuffer);
 
 		strncpy(upcasebuf, label, 11);
-		upcase(upcasebuf);
+		DBCS_upcase(upcasebuf);
 		// initial 0xe5 substituted to 0x05 in the same way as other SFN
 		// even though this is in BPB and 0xe5 shouldn't matter
 		if (upcasebuf[0] == (char)0xe5) upcasebuf[0] = 0x05;
@@ -740,7 +930,7 @@ void fatDrive::UpdateBootVolumeLabel(const char *label) {
 }
 
 void fatDrive::SetLabel(const char *label, bool /*iscdrom*/, bool /*updatable*/) {
-	if (unformatted) return;
+	if (unformatted || readonly) return;
 
 	direntry sectbuf[MAX_DIRENTS_PER_SECTOR]; /* 16 directory entries per 512 byte sector */
 	uint32_t dirClustNumber;
@@ -772,8 +962,7 @@ nextfile:
 			if (*label == 0) return; // removing volume label, so stop now
 			uint32_t newClust;
 			newClust = appendCluster(dirClustNumber);
-			if(newClust == 0) return;
-			zeroOutCluster(newClust);
+			if(newClust == 0 || !zeroOutCluster(newClust)) return;
 			/* Try again to get tmpsector */
 			tmpsector = getAbsoluteSectFromChain(dirClustNumber, logentsector);
 			if(tmpsector == 0) return; /* Give up if still can't get more room for directory */
@@ -783,11 +972,13 @@ nextfile:
 	readSector(tmpsector,sectbuf);
 	dirPos++;
 
+#if !defined(OSFREE)
 	if (dos.version.major >= 7 || uselfn) {
 		/* skip LFN entries */
 		if ((sectbuf[entryoffset].attrib & 0x3F) == 0x0F)
 			goto nextfile;
 	}
+#endif
 
 	if (*label != 0) {
 		/* adding a volume label */
@@ -800,7 +991,7 @@ nextfile:
 				const char *s;
 				char upcasebuf[12] = {0};
 				strncpy(upcasebuf, label, 11);
-				upcase(upcasebuf);
+				DBCS_upcase(upcasebuf);
 				// initial 0xe5 substituted to 0x05 in the same way as other SFN
 				if (upcasebuf[0] == (char)0xe5) upcasebuf[0] = 0x05;
 				s = upcasebuf;
@@ -874,11 +1065,12 @@ bool fatDrive::getFileDirEntry(char const * const filename, direntry * useEntry,
 		currentClust = BPB.v32.BPB_RootClus;
 	}
 
-
+	int fbak=lfn_filefind_handle;
+	lfn_filefind_handle=uselfn?LFN_FILEFIND_IMG:LFN_FILEFIND_NONE;
 	/* Skip if testing in root directory */
 	if ((len>0) && (filename[len-1]!='\\')) {
 		//LOG_MSG("Testing for filename %s", filename);
-		findDir = strtok(dirtoken,"\\");
+		findDir = strtok_dbcs(dirtoken,"\\");
 		findFile = findDir;
 		while(findDir != NULL) {
 			imgDTA->SetupSearch(0,DOS_ATTR_DIRECTORY,findDir);
@@ -894,7 +1086,7 @@ bool fatDrive::getFileDirEntry(char const * const filename, direntry * useEntry,
 				if(!(find_attr & DOS_ATTR_DIRECTORY)) break;
 
 				char * findNext;
-				findNext = strtok(NULL,"\\");
+				findNext = strtok_dbcs(NULL,"\\");
 				if (findNext == NULL && dirOk) break; /* dirOk means that if the last element is a directory, then refer to the directory itself */
 				findDir = findNext;
 			}
@@ -911,8 +1103,8 @@ bool fatDrive::getFileDirEntry(char const * const filename, direntry * useEntry,
 	/* Search found directory for our file */
 	imgDTA->SetupSearch(0,0x7 | (dirOk ? DOS_ATTR_DIRECTORY : 0),findFile);
 	imgDTA->SetDirID(0);
-	if(!FindNextInternal(currentClust, *imgDTA, &foundEntry)) {return false;}
-
+	if(!FindNextInternal(currentClust, *imgDTA, &foundEntry)) {lfn_filefind_handle=fbak;return false;}
+	lfn_filefind_handle=fbak;
 
 	memcpy(useEntry, &foundEntry, sizeof(direntry));
 	*dirClust = (uint32_t)currentClust;
@@ -928,6 +1120,7 @@ bool fatDrive::getDirClustNum(const char *dir, uint32_t *clustNum, bool parDir) 
 	direntry foundEntry;
 	strcpy(dirtoken,dir);
 
+	int fbak=lfn_filefind_handle;
 	/* Skip if testing for root directory */
 	if ((len>0) && (dir[len-1]!='\\')) {
 		uint32_t currentClust = 0;
@@ -938,22 +1131,22 @@ bool fatDrive::getDirClustNum(const char *dir, uint32_t *clustNum, bool parDir) 
         }
 
 		//LOG_MSG("Testing for dir %s", dir);
-		char * findDir = strtok(dirtoken,"\\");
+		char * findDir = strtok_dbcs(dirtoken,"\\");
 		while(findDir != NULL) {
-
+			lfn_filefind_handle=uselfn?LFN_FILEFIND_IMG:LFN_FILEFIND_NONE;
 			imgDTA->SetupSearch(0,DOS_ATTR_DIRECTORY,findDir);
 			imgDTA->SetDirID(0);
-			findDir = strtok(NULL,"\\");
-			if(parDir && (findDir == NULL)) {break;}
+			findDir = strtok_dbcs(NULL,"\\");
+			if(parDir && (findDir == NULL)) {lfn_filefind_handle=fbak;break;}
 
 			if(!FindNextInternal(currentClust, *imgDTA, &foundEntry)) {
-
+				lfn_filefind_handle=fbak;
 				return false;
 			} else {
                 char find_name[DOS_NAMELENGTH_ASCII],lfind_name[LFN_NAMELENGTH];
                 uint16_t find_date,find_time;uint32_t find_size,find_hsize;uint8_t find_attr;
 				imgDTA->GetResult(find_name,lfind_name,find_size,find_hsize,find_date,find_time,find_attr);
-
+				lfn_filefind_handle=fbak;
 				if(!(find_attr &DOS_ATTR_DIRECTORY)) return false;
 			}
 			if (BPB.is_fat32())
@@ -985,6 +1178,7 @@ bool fatDrive::getDirClustNum(const char *dir, uint32_t *clustNum, bool parDir) 
    RAW images keep working.  2023.05.11 - maxpat78 */
 uint8_t fatDrive::readSector(uint32_t sectnum, void * data) {
 	if (absolute) return Read_AbsoluteSector(sectnum, data);
+    assert(!IS_PC98_ARCH);
 #ifdef OLD_CHS_CONVERSION
 	uint32_t cylindersize = (unsigned int)BPB.v.BPB_NumHeads * (unsigned int)BPB.v.BPB_SecPerTrk;
 	uint32_t cylinder = sectnum / cylindersize;
@@ -1002,7 +1196,9 @@ uint8_t fatDrive::readSector(uint32_t sectnum, void * data) {
 }
 
 uint8_t fatDrive::writeSector(uint32_t sectnum, void * data) {
+	if (readonly) return (uint8_t)Int13Status::WriteProtected;
 	if (absolute) return Write_AbsoluteSector(sectnum, data);
+    assert(!IS_PC98_ARCH);
 #ifdef OLD_CHS_CONVERSION
 	uint32_t cylindersize = (unsigned int)BPB.v.BPB_NumHeads * (unsigned int)BPB.v.BPB_SecPerTrk;
 	uint32_t cylinder = sectnum / cylindersize;
@@ -1303,20 +1499,125 @@ fatDrive::~fatDrive() {
 	}
 }
 
-fatDrive::fatDrive(const char *sysFilename,uint32_t bytesector,uint32_t cylsector,uint32_t headscyl,uint32_t cylinders,bool read_only) {
+FILE * fopen_lock(const char * fname, const char * mode, bool &readonly);
+fatDrive::fatDrive(const char* sysFilename, uint32_t bytesector, uint32_t cylsector, uint32_t headscyl, uint32_t cylinders, std::vector<std::string>& options) {
 	if(!dos_kernel_disabled && imgDTASeg == 0) {
 		imgDTASeg = DOS_GetMemory(4,"imgDTASeg");
 		imgDTAPtr = RealMake(imgDTASeg, 0);
 		imgDTA    = new DOS_DTA(imgDTAPtr);
 	}
-	loadedDisk = imageDisk::Open(sysFilename, read_only);
-	if (!loadedDisk) {created_successfully = false;return;}
-	readonly = loadedDisk->readOnly;
-	if (loadedDisk->hardDrive && !(headscyl && cylinders && cylsector))
-		loadedDisk->Set_GeometryForHardDisk();
-	fatDriveInit(sysFilename,bytesector,cylsector,headscyl,cylinders,loadedDisk->diskSizeK);
+
+	const bool roflag = std::find(options.begin(), options.end(), "readonly") != options.end();
+	readonly = wpcolon && strlen(sysFilename) > 1 && sysFilename[0] == ':';
+	const char *fname = readonly ? sysFilename + 1 : sysFilename;
+	readonly = readonly || roflag;
+	FILE *diskfile = fopen_lock(fname, readonly ? "rb" : "rb+", readonly);
+	if (!diskfile) {created_successfully = false;return;}
+
+	opts.bytesector = bytesector;
+	opts.cylsector = cylsector;
+	opts.headscyl = headscyl;
+	opts.cylinders = cylinders;
+	opts.mounttype = 0;
+
+	// all disk I/O is in sector-sized blocks.
+	// modern OSes have good caching.
+	// there are plenty of cases where this code aborts, exits, or re-execs itself (such as reboot)
+	// where stdio buffering can cause loss of data.
+	setbuf(diskfile,NULL);
+
+	// size in KB, filled in by whichever image loader below claims the file.
+	uint64_t filesize;
+
+	QCow2Image::QCow2Header qcow2_header = QCow2Image::read_header(diskfile);
+	if (qcow2_header.magic == QCow2Image::magic && (qcow2_header.version == 2 || qcow2_header.version == 3)) {
+		if (qcow2_header.cluster_bits < 9 || qcow2_header.cluster_bits > 21 ||
+		    bytesector < 512 || (1u << qcow2_header.cluster_bits) % bytesector) {
+			fclose(diskfile);
+			created_successfully = false;
+			return;
+		}
+		filesize = (uint32_t)(qcow2_header.size / 1024L);
+		loadedDisk = new QCow2Disk(qcow2_header, diskfile, fname, qcow2_header.size, bytesector, (filesize > 2880));
+		loadedDisk->sector_size = bytesector;
+		loadedDisk->sectors = cylsector;
+		loadedDisk->heads = headscyl;
+		loadedDisk->cylinders = cylinders;
+
+		uint64_t LBA = loadedDisk->getLBA();
+		if(!int13_enable_48bitLBA && (LBA > 0x0FFFFFFF))
+			LOG_MSG("Warning: Disk size (%lf GB) exceeds 128GB limit for 28-bit LBA. You may need to enable 48-bit LBA support.", (double)LBA * 512.0 / (1024.0 * 1024 * 1024));
+	}
+	else {
+		unsigned char bootcode[256];
+		fseeko64(diskfile, 0L, SEEK_SET);
+		if (fread(bootcode,sizeof(bootcode),1,diskfile) != 1) { // look for magic signatures
+			LOG(LOG_IO, LOG_ERROR) ("Reading error in fatDrive constructor\n");
+			fclose(diskfile);
+			created_successfully = false;
+			return;
+		}
+
+		fseeko64(diskfile, 0L, SEEK_END);
+		const uint64_t rawsize = (uint64_t)ftello64(diskfile);
+		filesize = rawsize / 1024L;
+
+		const char *ext = ImageExtension(sysFilename);
+		const bool is_hdd = (ext != NULL) && (!strcasecmp(ext, ".hdi") || !strcasecmp(ext, ".nhd"));
+
+		if (ext != NULL && !strcasecmp(ext, ".d88"))
+			loadedDisk = new imageDiskD88(diskfile, fname, (uint32_t)filesize, false);
+		else if (!memcmp(bootcode, "TD\0", 3))
+			loadedDisk = new imageDiskTeledisk(diskfile, fname, (uint32_t)filesize, false);
+		else if (!memcmp(bootcode,"VFD1.",5)) /* FDD files */
+			loadedDisk = new imageDiskVFD(diskfile, fname, (uint32_t)filesize, false);
+		else if (!memcmp(bootcode,"T98FDDIMAGE.R0\0\0",16))
+			loadedDisk = new imageDiskNFD(diskfile, fname, (uint32_t)filesize, false, 0);
+		else if (!memcmp(bootcode,"T98FDDIMAGE.R1\0\0",16))
+			loadedDisk = new imageDiskNFD(diskfile, fname, (uint32_t)filesize, false, 1);
+		else
+			loadedDisk = new imageDisk(diskfile, fname, rawsize, (is_hdd | (rawsize > 2880 * 1024)));
+	}
+
+	readonly = loadedDisk->writeProtected = readonly || loadedDisk->writeProtected;
+	fatDriveInit(sysFilename, bytesector, cylsector, headscyl, cylinders, filesize, options);
 }
 
+fatDrive::fatDrive(imageDisk *sourceLoadedDisk, std::vector<std::string> &options) {
+	if (!sourceLoadedDisk) {
+		created_successfully = false;
+		return;
+	}
+	created_successfully = true;
+
+	if(imgDTASeg == 0) {
+		imgDTASeg = DOS_GetMemory(4,"imgDTASeg");
+		imgDTAPtr = RealMake(imgDTASeg, 0);
+		imgDTA    = new DOS_DTA(imgDTAPtr);
+	}
+	std::vector<std::string>::iterator it = std::find(options.begin(), options.end(), "readonly");
+	if (it!=options.end()) readonly = true;
+	opts = {0,0,0,0,-1};
+	imageDiskElToritoFloppy *idelt=dynamic_cast<imageDiskElToritoFloppy *>(sourceLoadedDisk);
+	imageDiskMemory* idmem=dynamic_cast<imageDiskMemory *>(sourceLoadedDisk);
+	imageDiskVHD* idvhd=dynamic_cast<imageDiskVHD *>(sourceLoadedDisk);
+	if (idelt!=NULL) {
+		readonly = true;
+		opts.mounttype = 1;
+		el.CDROM_drive = idelt->CDROM_drive;
+		el.cdrom_sector_offset = idelt->cdrom_sector_offset;
+		el.floppy_emu_type = idelt->floppy_type;
+	} else if (idmem!=NULL) {
+		opts.mounttype=2;
+	} else if (idvhd!=NULL) {
+		opts.mounttype=3;
+	}
+
+	loadedDisk = sourceLoadedDisk;
+	readonly = readonly || loadedDisk->writeProtected;
+
+	fatDriveInit("", loadedDisk->sector_size, loadedDisk->sectors, loadedDisk->heads, loadedDisk->cylinders, loadedDisk->diskSizeK, options);
+}
 
 uint8_t fatDrive::Read_AbsoluteSector(uint32_t sectnum, void * data) {
     if (loadedDisk != NULL) {
@@ -1342,6 +1643,7 @@ uint8_t fatDrive::Read_AbsoluteSector(uint32_t sectnum, void * data) {
 }
 
 uint8_t fatDrive::Write_AbsoluteSector(uint32_t sectnum, void * data) {
+    if (readonly) return (uint8_t)Int13Status::WriteProtected;
     if (loadedDisk != NULL) {
         /* this will only work if the logical sector size is larger than the disk sector size */
         const unsigned int lsz = loadedDisk->getSectSize();
@@ -1467,9 +1769,18 @@ static bool IsFloppyBPBSane(const FAT_BootSector::bpb_union_t& bpb)
     return true;
 }
 
-void fatDrive::fatDriveInit(const char *sysFilename, uint32_t bytesector, uint32_t cylsector, uint32_t headscyl, uint32_t cylinders, uint64_t filesize) {
+void fatDrive::fatDriveInit(const char *sysFilename, uint32_t bytesector, uint32_t cylsector, uint32_t headscyl, uint32_t cylinders, uint64_t filesize, const std::vector<std::string> &options) {
+	Bits opt_startsector = Bits(-1),opt_countsector = Bits(-1);
 	uint32_t startSector = 0,countSector = 0;
+	bool pc98_512_to_1024_allow = false;
+	int opt_partition_index = -1;
+	int int13 = -1;
 	bool is_hdd = (filesize > 2880);
+	if(!is_hdd) {
+		const char *ext = ImageExtension(sysFilename);
+		if(ext != NULL && (!strcasecmp(ext, ".hdi") || !strcasecmp(ext, ".nhd"))) is_hdd = true;
+	}
+	bool is_pc98fd = (IS_PC98_ARCH && !is_hdd);
 
 	physToLogAdj = 0;
 	req_ver_major = req_ver_minor = 0;
@@ -1479,7 +1790,50 @@ void fatDrive::fatDriveInit(const char *sysFilename, uint32_t bytesector, uint32
 		return;
 	}
 
+	for (const auto &opt : options) {
+		size_t equ = opt.find_first_of('=');
+		std::string name,value;
+
+		if (equ != std::string::npos) {
+			name = opt.substr(0,equ);
+			value = opt.substr(equ+1);
+		}
+		else {
+			name = opt;
+			value.clear();
+		}
+
+		if (name == "partidx") {
+			if (!value.empty())
+				opt_partition_index = (int)atol(value.c_str());
+		}
+		else if (name == "sectoff") {
+			if (!value.empty())
+				opt_startsector = Bits(strtoul(value.c_str(),NULL,0));
+		}
+		else if (name == "sectlen") {
+			if (!value.empty())
+				opt_countsector = Bits(strtoul(value.c_str(),NULL,0));
+		}
+		else if (name == "int13") {
+			if (!value.empty())
+				int13 = strtoul(value.c_str(),NULL,0);
+		}
+		else {
+			LOG(LOG_DOSMISC,LOG_DEBUG)("FAT: option '%s' = '%s' ignored, unknown",name.c_str(),value.c_str());
+		}
+
+//		LOG_MSG("'%s' = '%s'",name.c_str(),value.c_str());
+	}
+
+	if (int13 >= 0 && int13 <= 0xFF) {
+		imageDiskINT13Drive *x = new imageDiskINT13Drive(loadedDisk);
+		x->bios_disk = (uint8_t)int13;
+		loadedDisk = x;
+	}
+
 	loadedDisk->Addref();
+	bool isipl1 = false;
 
 	{
 		FAT_BootSector bootbuffer = {};
@@ -1490,7 +1844,24 @@ void fatDrive::fatDriveInit(const char *sysFilename, uint32_t bytesector, uint32
 			return;
 		}
 
-		if (is_hdd) {
+		if(opt_startsector >= Bits(0)) {
+			/* User knows best! */
+			startSector = uint32_t(opt_startsector);
+
+			if (opt_countsector > Bits(0))
+				countSector = uint32_t(opt_countsector);
+			else
+				countSector = 0;
+
+			partSectOff = startSector;
+			partSectSize = countSector;
+		}
+		/* NTS: MS-DOS block devices cannot represent a disk with a partition table.
+		 *      There is no consideration or support for it. The BIOS block devices
+		 *      built in do not either. Partition support only works because MSINIT
+		 *      takes the time to parse the partition table and create block devices
+		 *      for it. This is why you have to reboot after using FDISK. */
+		else if(is_hdd && loadedDisk->class_id != imageDisk::ID_MSDOSBLOCKDEV) {
 			/* Set user specified harddrive parameters */
 			if (headscyl > 0 && cylinders > 0 && cylsector > 0 && bytesector > 0)
 				loadedDisk->Set_Geometry(headscyl, cylinders,cylsector, bytesector);
@@ -1503,7 +1874,63 @@ void fatDrive::fatDriveInit(const char *sysFilename, uint32_t bytesector, uint32
 
 			startSector = 0;
 
-			{
+			const std::string ptype = PartitionIdentifyType(loadedDisk);
+			if (ptype == "IPL1") {
+				/* PC-98 IPL1 boot record search */
+				std::vector<_PC98RawPartition> parts;
+				int chosen_idx = (int)parts.size();
+
+				/* store partitions into a vector, including extended partitions */
+				LOG_MSG("FAT: Partition type is IPL1 (PC-98)");
+				if (!PartitionLoadIPL1(parts,loadedDisk)) {
+					LOG_MSG("Failed to read partition table");
+					created_successfully = false;
+					return;
+				}
+
+				LogPrintPartitionTable(parts);
+
+				/* user knows best! */
+				if (opt_partition_index >= 0)
+					chosen_idx = opt_partition_index;
+				else
+					chosen_idx = PC98AutoChoose_FAT(parts,loadedDisk);
+
+				if (chosen_idx < 0 || (size_t)chosen_idx >= parts.size()) {
+					LOG_MSG("No partition chosen");
+					created_successfully = false;
+					return;
+				}
+
+				{ /* assume chosen_idx is in range */
+					const _PC98RawPartition &pe = parts[(size_t)chosen_idx];
+
+					/* unfortunately start and end are in C/H/S geometry, so we have to translate.
+					 * this is why it matters so much to read the geometry from the HDI header.
+					 *
+					 * NOTE: C/H/S values in the IPL1 table are similar to IBM PC except that sectors are counted from 0, not 1 */
+					startSector =
+						(pe.cyl * loadedDisk->sectors * loadedDisk->heads) +
+						(pe.head * loadedDisk->sectors) +
+						pe.sector;
+
+					/* Many HDI images I've encountered so far indicate 512 bytes/sector,
+					 * but then the FAT filesystem itself indicates 1024 bytes per sector. */
+					pc98_512_to_1024_allow = true;
+
+					{
+						/* FIXME: What if the label contains SHIFT-JIS? */
+						std::string name = std::string(pe.name,sizeof(pe.name));
+
+						LOG_MSG("Using IPL1 entry %lu name '%s' which starts at sector %lu",
+							(unsigned long)chosen_idx,name.c_str(),(unsigned long)startSector);
+					}
+
+					partition_index = chosen_idx;
+				}
+				isipl1 = true;
+			}
+			else if (ptype == "MBR") {
 				/* IBM PC master boot record search */
 				std::vector<partTable::partentry_t> parts;
 				int chosen_idx = (int)parts.size();
@@ -1516,6 +1943,13 @@ void fatDrive::fatDriveInit(const char *sysFilename, uint32_t bytesector, uint32
 					return;
 				}
 
+				LogPrintPartitionTable(parts);
+
+				/* user knows best! */
+				if (opt_partition_index >= 0) {
+					chosen_idx = opt_partition_index;
+				}
+				else {
 					chosen_idx = MBRAutoChoose_FAT(parts,loadedDisk);
 					if (chosen_idx < 0) {
 						/* If no chosen partition by default, but chosen partition if acting like later DOS version,
@@ -1525,6 +1959,7 @@ void fatDrive::fatDriveInit(const char *sysFilename, uint32_t bytesector, uint32
 							LOG_MSG("Partitions are available to mount, but a higher DOS version is required");
 						}
 					}
+				}
 
 				if (chosen_idx < 0 || (size_t)chosen_idx >= parts.size()) {
 					LOG_MSG("No partition chosen");
@@ -1539,6 +1974,11 @@ void fatDrive::fatDriveInit(const char *sysFilename, uint32_t bytesector, uint32
 					startSector = pe.absSectStart;
 					countSector = pe.partSize;
 				}
+			}
+			else {
+				LOG_MSG("Unknown partition type '%s'",ptype.c_str());
+				created_successfully = false;
+				return;
 			}
 
 			/* if the partition is already in use, do not mount.
@@ -1597,7 +2037,8 @@ void fatDrive::fatDriveInit(const char *sysFilename, uint32_t bytesector, uint32
 				memset(fatSectBuffer,0,1024);
 				curFatSect = 0xffffffff;
 
-				snprintf(info,sizeof(info),"fatDrive %s",sysFilename);
+				strcpy(info, "fatDrive ");
+				strcat(info, wpcolon&&strlen(sysFilename)>1&&sysFilename[0]==':'?sysFilename+1:sysFilename);
 
 				/* NTS: Real MS-DOS behavior is that an unformatted partition is inaccessible but INT 21h AX=440Dh CX=0x0860 (Get Device Parameters)
 				 *      has a ready-made BPB for use in formatting the partition. FORMAT.COM then formats the filesystem based on the MS-DOS kernel's
@@ -1765,7 +2206,7 @@ void fatDrive::fatDriveInit(const char *sysFilename, uint32_t bytesector, uint32
                 bootbuffer.magic1 = 0x55;	// to silence warning
                 bootbuffer.magic2 = 0xaa;
             }
-            else {
+            else if(!IS_PC98_ARCH) {
                 /* Before DOS 2.0 there was no BPB. DOS 1.x identified the floppy format
                  * solely by the media descriptor byte at the start of the FAT. Read it and
                  * build the BPB from that (done before matching against DiskGeometryList). */
@@ -1842,7 +2283,7 @@ void fatDrive::fatDriveInit(const char *sysFilename, uint32_t bytesector, uint32
 				if(headscyl == 0 || cylsector == 0 || bytesector == 0 || loadedDisk->image_length == 0 || ((bytesector & (bytesector - 1)) != 0)/*not a power of 2*/){
 					LOG_MSG("drive_fat.cpp: Illegal BPB value");
 					LOG(LOG_MISC,LOG_DEBUG)("heads=%u cyls=%u sect=%u sizeK=%u bytesect=%u",headscyl,cylsector,bytesector,(unsigned int)loadedDisk->diskSizeK,bytesector);
-					{
+					if(!IS_PC98_ARCH){
 						created_successfully = false;
 						return;
 					}
@@ -1870,7 +2311,7 @@ void fatDrive::fatDriveInit(const char *sysFilename, uint32_t bytesector, uint32
 			BPB.v.BPB_BytsPerSec);
 
 		/* NTS: PC-98 floppies (the 1024 byte/sector format) do not have magic bytes */
-		if (fatDrive::getSectSize() == 512) {
+		if (fatDrive::getSectSize() == 512 && !IS_PC98_ARCH) {
 			if ((bootbuffer.magic1 != 0x55) || (bootbuffer.magic2 != 0xaa)) {
 				/* Not a FAT filesystem */
 				LOG_MSG("Loaded image has no valid magicnumbers at the end!");
@@ -1881,7 +2322,7 @@ void fatDrive::fatDriveInit(const char *sysFilename, uint32_t bytesector, uint32
 	}
 
 	/* NTS: Some HDI images of PC-98 games do in fact have BPB_NumHeads == 0. Some like "Amaranth 5" have BPB_SecPerTrk == 0 too! */
-	if (is_hdd) {
+	if (!IS_PC98_ARCH && is_hdd) {
         /* a clue that we're not really looking at FAT is invalid or weird values in the boot sector */
         if(BPB.v.BPB_SecPerTrk == 0 ||
             BPB.v.BPB_SecPerTrk > 255 ||
@@ -1895,15 +2336,71 @@ void fatDrive::fatDriveInit(const char *sysFilename, uint32_t bytesector, uint32
 	/* work at this point in logical sectors */
 	sector_size = loadedDisk->getSectSize();
 
+	/* Many HDI images indicate a disk format of 256 or 512 bytes per sector combined with a FAT filesystem
+	 * that indicates 1024 bytes per sector. */
+	if (pc98_512_to_1024_allow &&
+		BPB.v.BPB_BytsPerSec != fatDrive::getSectSize() &&
+		BPB.v.BPB_BytsPerSec >  fatDrive::getSectSize() &&
+		(BPB.v.BPB_BytsPerSec %  fatDrive::getSectSize()) == 0) {
+		unsigned int ratioshift = 1;
+
+		while ((unsigned int)(BPB.v.BPB_BytsPerSec >> ratioshift) > fatDrive::getSectSize())
+			ratioshift++;
+
+		unsigned int ratio = 1u << ratioshift;
+
+		LOG_MSG("Disk indicates %u bytes/sector, FAT filesystem indicates %u bytes/sector. Ratio=%u:1 shift=%u",
+			fatDrive::getSectSize(),BPB.v.BPB_BytsPerSec,ratio,ratioshift);
+
+		if ((unsigned int)(BPB.v.BPB_BytsPerSec >> ratioshift) == fatDrive::getSectSize()) {
+			assert(ratio >= 2);
+
+			/* the best case conversion is one where the starting sector is a multiple
+			 * of the ratio, but there are enough PC-98 HDI images (Dragon Knight 4 reported by
+			 * shiningforceforever) that don't fit that model, so we have to make do with a
+			 * physical sector adjust too. */
+			physToLogAdj = partSectOff & (ratio - 1);
+			partSectOff >>= ratioshift;
+			startSector >>= ratioshift;
+			sector_size = BPB.v.BPB_BytsPerSec;
+			LOG_MSG("Using logical sector size %u, offset by %u physical sectors",sector_size,physToLogAdj);
+		}
+	}
+
+	/* Sanity checks */
+	/* NTS: DOSBox-X *does* support non-standard sector sizes, though not in IBM PC mode and not through INT 13h.
+	 *      In DOSBox-X INT 13h emulation will enforce the standard (512 byte) sector size.
+	 *      In PC-98 mode mounting disk images requires "non-standard" sector sizes because PC-98 floppies (other
+	 *      than ones formatted 1.44MB) generally use 1024 bytes/sector and MAY use 128 or 256 bytes per sector. */
+	/* NTS: Loosen geometry checks for PC-98 mode, for two reasons. One, is that the geometry check will fail
+	 *      when logical vs physical sector translation is involved, since it is apparently common for PC-98 HDI
+	 *      images to be formatted with 256, 512, 1024, or in rare cases even 2048 bytes per sector, yet the FAT
+	 *      file format will report a sector size that is a power of 2 multiple of the disk sector size. The
+	 *      most common appears to be 512 byte/sector HDI images formatted with 1024 byte/sector FAT filesystems.
+	 *
+	 *      Second, there are some HDI images that are valid yet the FAT filesystem reports a head count of 0
+	 *      for some reason (Touhou Project) */
+	bool pc98fd_sanity_failed = false;
 	if ((BPB.v.BPB_SecPerClus == 0) ||
 		(BPB.v.BPB_NumFATs == 0) ||
-		(BPB.v.BPB_NumHeads == 0) ||
-		//(BPB.v.BPB_NumHeads > headscyl) ||
-		(BPB.v.BPB_SecPerTrk == 0) ||
-		(cylsector != 0 && BPB.v.BPB_SecPerTrk > cylsector)) {
+		(BPB.v.BPB_NumHeads == 0 && !IS_PC98_ARCH) ||
+		//(BPB.v.BPB_NumHeads > headscyl && !IS_PC98_ARCH) ||
+		(BPB.v.BPB_SecPerTrk == 0 && !IS_PC98_ARCH) ||
+		// VHD footer CHS describes the container, not necessarily the formatted volume.
+		(cylsector != 0 && BPB.v.BPB_SecPerTrk > cylsector && !IS_PC98_ARCH &&
+		 (opts.mounttype != 3 || BPB.v.BPB_SecPerTrk > 63))) {
+		if (isipl1 && !IS_PC98_ARCH && (BPB.v.BPB_NumHeads == 0 || BPB.v.BPB_SecPerTrk == 0 || BPB.v.BPB_SecPerTrk > cylsector)) {
+			const char *msg = "Please restart DOSBox-X in PC-98 mode to mount HDI disk images.\r\n";
+			uint16_t n = (uint16_t)strlen(msg);
+			DOS_WriteFile (STDOUT,(uint8_t *)msg, &n);
+		}
 		LOG_MSG("drive_fat.cpp: Sanity checks failed");
+		if(!is_pc98fd){ // PC-98 replaces corrupted FDD BPB with correct values
 			created_successfully = false;
 			return;
+		}
+		else
+			pc98fd_sanity_failed = true;
 	}
 
 	/* Sanity check: Root directory count is nonzero if FAT16/FAT12, or is zero if FAT32 */
@@ -1917,15 +2414,83 @@ void fatDrive::fatDriveInit(const char *sysFilename, uint32_t bytesector, uint32
 	else {
 		if (BPB.v.BPB_RootEntCnt == 0) {
 			LOG_MSG("drive_fat.cpp: Sanity check fail: Root directory count == 0 and not FAT32");
+			if(!is_pc98fd){
 				created_successfully = false;
 				return;
+			}
+			else
+				pc98fd_sanity_failed = true;
 		}
 	}
 
-	if (BPB.v.BPB_BytsPerSec != 512) {
+	/* too much of this code assumes 512 bytes per sector or more.
+	 * MS-DOS itself as I understand it relies on bytes per sector being a power of 2.
+	 * this is to protect against errant FAT structures and to help prep this code
+	 * later to work with the 1024 bytes/sector used by PC-98 floppy formats.
+	 * When done, this code should be able to then handle the FDI/FDD images
+	 * PC-98 games are normally distributed in on the internet.
+	 *
+	 * The value "128" comes from the smallest sector size possible on the floppy
+	 * controller of MS-DOS based systems. */
+	/* NTS: Power of 2 test: A number is a power of 2 if (x & (x - 1)) == 0
+	 *
+	 * 15        15 & 14       01111 AND 01110     RESULT: 01110 (15)
+	 * 16        16 & 15       10000 AND 01111     RESULT: 00000 (0)
+	 * 17        17 & 16       10001 AND 10000     RESULT: 10000 (16) */
+	if (BPB.v.BPB_BytsPerSec < 128 || BPB.v.BPB_BytsPerSec > SECTOR_SIZE_MAX ||
+		(BPB.v.BPB_BytsPerSec & (BPB.v.BPB_BytsPerSec - 1)) != 0/*not a power of 2*/
+		|| pc98fd_sanity_failed) {
+		if(is_pc98fd && ((bytesector == 1024)||(bytesector == 512))) {
+			LOG_MSG("Experimental: PC-98 autodetect BPB parameters when it is corrupted");
+			BPB.v.BPB_BytsPerSec = bytesector;
+			BPB.v.BPB_SecPerClus = 1;
+			BPB.v.BPB_RsvdSecCnt = 1;
+			BPB.v.BPB_NumFATs = 2;
+			BPB.v.BPB_SecPerTrk = cylsector;
+			BPB.v.BPB_NumHeads = headscyl;
+			if((bytesector == 1024) && (cylsector == 8) && (cylinders == 77)) { // PC-98 2HD 1.25MB
+				BPB.v.BPB_RootEntCnt = 0xc0;
+				BPB.v.BPB_TotSec16 = 0x4d0;
+				BPB.v.BPB_FATSz16 = 2;
+				BPB.v.BPB_Media = 0xfe;
+			}
+			else if((bytesector == 512) && (cylsector == 15) && (cylinders == 80)) { // PC-98 2HC 1.21MB
+				BPB.v.BPB_RootEntCnt = 0xe0;
+				BPB.v.BPB_TotSec16 = 0x960;
+				BPB.v.BPB_FATSz16 = 7;
+				BPB.v.BPB_Media = 0xf9;
+			}
+			else if((bytesector == 512) && (cylsector == 18) && (cylinders == 80)) { // PC-98 2HD 1.44MB
+				BPB.v.BPB_RootEntCnt = 0xe0;
+				BPB.v.BPB_TotSec16 = 0xb40;
+				BPB.v.BPB_FATSz16 = 9;
+				BPB.v.BPB_Media = 0xf0;
+			}
+			else if((bytesector == 512) && (cylsector == 8) && (cylinders == 80)) { // PC-98 2DD 640kB
+				BPB.v.BPB_RootEntCnt = 0x70;
+				BPB.v.BPB_TotSec16 = 0x500;
+				BPB.v.BPB_FATSz16 = 2;
+				BPB.v.BPB_Media = 0xfb;
+			}
+			else if((bytesector == 512) && (cylsector == 9) && (cylinders == 80)) { // PC-98 2DD 720kB
+				BPB.v.BPB_RootEntCnt = 0x70;
+				BPB.v.BPB_TotSec16 = 0x5a0;
+				BPB.v.BPB_FATSz16 = 3;
+				BPB.v.BPB_Media = 0xf9;
+			}
+			else {
+				LOG_MSG("Experimental: PC-98 assuming BPB parameters to be 1.25MB 2HD floppy, this may not work.");
+				BPB.v.BPB_RootEntCnt = 0xc0;
+				BPB.v.BPB_TotSec16 = 0x4d0;
+				BPB.v.BPB_Media = 0xfe;
+				BPB.v.BPB_FATSz16 = 2;
+			}
+		}
+		else {
 			LOG_MSG("FAT bytes/sector value %u not supported", BPB.v.BPB_BytsPerSec);
 			created_successfully = false;
 			return;
+		}
 	}
 
 	/* another fault of this code is that it assumes the sector size of the medium matches
@@ -1942,7 +2507,7 @@ void fatDrive::fatDriveInit(const char *sysFilename, uint32_t bytesector, uint32
     */
 	/* Filesystem must be contiguous to use absolute sectors, otherwise CHS will be used. */
 	/* MS-DOS block devices can only do absolute sectors, there is no support for C/H/S */
-	absolute = loadedDisk->class_id == imageDisk::ID_MSDOSBLOCKDEV || ((BPB.v.BPB_NumHeads == headscyl) && (BPB.v.BPB_SecPerTrk == cylsector));
+	absolute = IS_PC98_ARCH || loadedDisk->class_id == imageDisk::ID_MSDOSBLOCKDEV || ((BPB.v.BPB_NumHeads == headscyl) && (BPB.v.BPB_SecPerTrk == cylsector));
 	LOG(LOG_DOSMISC,LOG_DEBUG)("FAT driver: Using %s sector access",absolute ? "absolute" : "C/H/S");
 
 	/* Determine FAT format, 12, 16 or 32 */
@@ -2026,15 +2591,21 @@ void fatDrive::fatDriveInit(const char *sysFilename, uint32_t bytesector, uint32
 	memset(fatSectBuffer,0,1024);
 	curFatSect = 0xffffffff;
 
-	snprintf(info,sizeof(info),"fatDrive %s",sysFilename);
+	strcpy(info, "fatDrive ");
+	strcat(info, wpcolon&&strlen(sysFilename)>1&&sysFilename[0]==':'?sysFilename+1:sysFilename);
 }
 
+#ifdef _MSC_VER
+# define MIN(a,b) ((a) < (b) ? (a) : (b))
+# define MAX(a,b) ((a) > (b) ? (a) : (b))
+#else
 # ifndef MIN
 #  define MIN(a,b) std::min(a,b)
 # endif
 # ifndef MAX
 #  define MAX(a,b) std::max(a,b)
 # endif
+#endif
 
 bool fatDrive::AllocationInfo32(uint32_t * _bytes_sector,uint32_t * _sectors_cluster,uint32_t * _total_clusters,uint32_t * _free_clusters) {
 	uint32_t countFree = 0;
@@ -2197,6 +2768,7 @@ void fatDrive::SetBPB(const FAT_BootSector::bpb_union_t &bpb) {
 }
 
 bool fatDrive::FileCreate(DOS_File **file, const char *name, uint16_t attributes) {
+	const char *lfn = NULL;
 
 	if (unformatted) return false;
 
@@ -2209,7 +2781,7 @@ bool fatDrive::FileCreate(DOS_File **file, const char *name, uint16_t attributes
     direntry fileEntry = {};
 	uint32_t dirClust, subEntry;
 	char dirName[DOS_NAMELENGTH_ASCII];
-	char pathName[11];
+	char pathName[11], path[DOS_PATHLENGTH];
 
 	uint16_t save_errorcode=dos.errorcode;
 
@@ -2230,7 +2802,6 @@ bool fatDrive::FileCreate(DOS_File **file, const char *name, uint16_t attributes
 
 	/* Check if file already exists */
 	if(getFileDirEntry(name, &fileEntry, &dirClust, &subEntry, true/*dirOk*/)) {
-		/* You can't create/truncate a directory! */
 		if (fileEntry.attrib & (DOS_ATTR_DIRECTORY | DOS_ATTR_READ_ONLY)) {
 			DOS_SetError(DOSERR_ACCESS_DENIED);
 			return false;
@@ -2253,6 +2824,28 @@ bool fatDrive::FileCreate(DOS_File **file, const char *name, uint16_t attributes
 		/* Can we find the base directory? */
 		if(!getDirClustNum(name, &dirClust, true)) return false;
 
+#if !defined(OSFREE)
+		/* NTS: "name" is the full relative path. For LFN creation to work we need only the final element of the path */
+		if (uselfn && !force_sfn) {
+			lfn = strrchr_dbcs((char *)name,'\\');
+
+			if (lfn != NULL) {
+				lfn++; /* step past '\' */
+				strcpy(path, name);
+				*(strrchr_dbcs(path,'\\')+1)=0;
+			} else {
+				lfn = name; /* no path elements */
+				*path=0;
+			}
+
+			if (filename_not_strict_8x3(lfn)) {
+				char *sfn=Generate_SFN(path, lfn);
+				if (sfn!=NULL) convToDirFile(sfn, &pathName[0]);
+			} else
+				lfn = NULL;
+		}
+#endif
+
 		memset(&fileEntry, 0, sizeof(direntry));
 		memcpy(&fileEntry.entryname, &pathName[0], 11);
         {
@@ -2262,14 +2855,13 @@ bool fatDrive::FileCreate(DOS_File **file, const char *name, uint16_t attributes
             fileEntry.modDate = cd;
         }
         fileEntry.attrib = (uint8_t)(attributes & 0xff);
-		addDirectoryEntry(dirClust, fileEntry);
+		if (!addDirectoryEntry(dirClust, fileEntry, lfn)) return false;
 
 		/* Check if file exists now */
 		if(!getFileDirEntry(name, &fileEntry, &dirClust, &subEntry)) return false;
 	}
 
 	/* Empty file created, now lets open it */
-	/* TODO: check for read-only flag and requested write access */
 	*file = new fatFile(name, BPB.is_fat32() ? fileEntry.Cluster32() : fileEntry.loFirstClust, fileEntry.entrysize, this);
 	(*file)->flags=OPEN_READWRITE;
 	((fatFile *)(*file))->dirCluster = dirClust;
@@ -2310,9 +2902,11 @@ bool fatDrive::FileOpen(DOS_File **file, const char *name, uint32_t flags) {
 	}
 
 	if(!getFileDirEntry(name, &fileEntry, &dirClust, &subEntry)) return false;
-	if ((flags & 3) != OPEN_READ && (readonly || (fileEntry.attrib & DOS_ATTR_READ_ONLY))) {
-		DOS_SetError(DOSERR_ACCESS_DENIED);
-		return false;
+	if ((flags & 0xf) == OPEN_WRITE || (flags & 0xf) == OPEN_READWRITE) {
+		if (readonly || (fileEntry.attrib & DOS_ATTR_READ_ONLY)) {
+			DOS_SetError(readonly ? DOSERR_WRITE_PROTECTED : DOSERR_ACCESS_DENIED);
+			return false;
+		}
 	}
 	*file = new fatFile(name, BPB.is_fat32() ? fileEntry.Cluster32() : fileEntry.loFirstClust, fileEntry.entrysize, this);
     (*file)->SetName(name);
@@ -2325,15 +2919,9 @@ bool fatDrive::FileOpen(DOS_File **file, const char *name, uint32_t flags) {
 	return true;
 }
 
-bool fatDrive::FileStat(const char *name, FileStat_Block *status) {
-	direntry entry = {};
-	uint32_t cluster, index;
-	if (unformatted || !getFileDirEntry(name,&entry,&cluster,&index,true)) return false;
-	status->size = entry.entrysize;
-	status->time = entry.modTime;
-	status->date = entry.modDate;
-	status->attr = entry.attrib;
-	return true;
+bool fatDrive::FileStat(const char * /*name*/, FileStat_Block *const /*stat_block*/) {
+	/* TODO: Stub */
+	return false;
 }
 
 bool fatDrive::FileUnlink(const char * name) {
@@ -2359,6 +2947,7 @@ bool fatDrive::FileUnlink(const char * name) {
 	if(!getFileDirEntry(name, &fileEntry, &dirClust, &subEntry)) return false; /* Do not use dirOk, DOS should never call this unless a file */
 	lfnRange_t dir_lfn_range = lfnRange; /* copy down LFN results before they are obliterated by the next call to FindNextInternal. */
 
+#if !defined(OSFREE)
 	/* delete LFNs */
 	if (!dir_lfn_range.empty() && (dos.version.major >= 7 || uselfn)) {
 		/* last LFN entry should be fileidx */
@@ -2371,6 +2960,7 @@ bool fatDrive::FileUnlink(const char * name) {
 			}
 		}
 	}
+#endif
 
 	/* remove primary 8.3 SFN */
 	fileEntry.entryname[0] = 0xe5;
@@ -2425,8 +3015,13 @@ bool fatDrive::FindFirst(const char *_dir, DOS_DTA &dta,bool fcb_findfirst) {
 	/* need to remember whether doing an FCB or FindFirst (AH=4Eh) search */
 	findFirstFCB = fcb_findfirst;
 
-	dta.SetDirID(0);
-	dta.SetDirIDCluster(cwdDirCluster);
+	if (lfn_filefind_handle>=LFN_FILEFIND_MAX) {
+		dta.SetDirID(0);
+		dta.SetDirIDCluster(cwdDirCluster);
+	} else {
+		dpos[lfn_filefind_handle]=0;
+		dnum[lfn_filefind_handle]=cwdDirCluster;
+	}
 
 	return FindNextInternal(cwdDirCluster, dta, &dummyClust);
 }
@@ -2560,8 +3155,8 @@ bool fatDrive::FindNextInternal(uint32_t dirClustNumber, DOS_DTA &dta, direntry 
 	assert(dirent_per_sector <= MAX_DIRENTS_PER_SECTOR);
 	assert((dirent_per_sector * sizeof(direntry)) <= SECTOR_SIZE_MAX);
 
-	dta.GetSearchParams(attrs, srch_pattern);
-	dirPos = dta.GetDirID();
+	dta.GetSearchParams(attrs, srch_pattern,false);
+	dirPos = lfn_filefind_handle>=LFN_FILEFIND_MAX?dta.GetDirID():dpos[lfn_filefind_handle]; /* NTS: Windows 9x is said to have a 65536 dirent limit even for FAT32, so dirPos as 16-bit is acceptable */
 
 	memset(lfind_name,0,LFN_NAMELENGTH);
 	lfnRange.clear();
@@ -2576,6 +3171,10 @@ nextfile:
 		if (BPB.is_fat32()) return false;
 
 		if(dirPos >= BPB.v.BPB_RootEntCnt) {
+			if (lfn_filefind_handle<LFN_FILEFIND_MAX) {
+				dpos[lfn_filefind_handle]=0;
+				dnum[lfn_filefind_handle]=0;
+			}
 			DOS_SetError(DOSERR_NO_MORE_FILES);
 			return false;
 		}
@@ -2590,6 +3189,10 @@ nextfile:
 		tmpsector = getAbsoluteSectFromChain(dirClustNumber, logentsector, &dir_ccm);
 		/* A zero sector number can't happen */
 		if(tmpsector == 0) {
+			if (lfn_filefind_handle<LFN_FILEFIND_MAX) {
+				dpos[lfn_filefind_handle]=0;
+				dnum[lfn_filefind_handle]=0;
+			}
 			DOS_SetError(DOSERR_NO_MORE_FILES);
 			return false;
 		}
@@ -2602,7 +3205,8 @@ nextfile:
 		}
 	}
 	dirPos++;
-	dta.SetDirID(dirPos);
+	if (lfn_filefind_handle>=LFN_FILEFIND_MAX) dta.SetDirID(dirPos);
+	else dpos[lfn_filefind_handle]=dirPos;
 
 	/* Deleted file entry */
 	if (sectbuf[entryoffset].entryname[0] == 0xe5) {
@@ -2614,6 +3218,10 @@ nextfile:
 
 	/* End of directory list */
 	if (sectbuf[entryoffset].entryname[0] == 0x00) {
+		if (lfn_filefind_handle<LFN_FILEFIND_MAX) {
+			dpos[lfn_filefind_handle]=0;
+			dnum[lfn_filefind_handle]=0;
+		}
 		DOS_SetError(DOSERR_NO_MORE_FILES);
 		return false;
 	}
@@ -2685,15 +3293,106 @@ nextfile:
 
 	//TODO What about attrs = DOS_ATTR_VOLUME|DOS_ATTR_DIRECTORY ?
 	if (attrs == DOS_ATTR_VOLUME) {
-		if ((sectbuf[entryoffset].attrib & 0x3F) == 0x0F) goto nextfile;
+#if !defined(OSFREE)
+		if (dos.version.major >= 7 || uselfn) {
+			/* skip LFN entries */
+			if ((sectbuf[entryoffset].attrib & 0x3F) == 0x0F)
+				goto nextfile;
+		}
+#endif
 
 		if (!(sectbuf[entryoffset].attrib & DOS_ATTR_VOLUME) || !VolumeLabelCmp((const char*)sectbuf[entryoffset].entryname, srch_pattern)) goto nextfile;
 		std::array<char, 12> volume_label = {};
 		memcpy(volume_label.data(), sectbuf[entryoffset].entryname, 11);
 		trimString(volume_label.data());
 		labelCache.SetLabel(volume_label.data(), false, true);
-	} else if ((sectbuf[entryoffset].attrib & 0x3F) == 0x0F) {
+#if !defined(OSFREE)
+	} else if ((dos.version.major >= 7 || uselfn) && (sectbuf[entryoffset].attrib & 0x3F) == 0x0F) { /* long filename piece */
+		struct direntry_lfn *dlfn = (struct direntry_lfn*)(&sectbuf[entryoffset]);
+
+		/* assume last entry comes first, because that's how Windows 9x does it and that is how you're supposed to do it according to Microsoft */
+		if (dlfn->LDIR_Ord & 0x40) {
+			lfn_max_ord = (dlfn->LDIR_Ord & 0x3F); /* NTS: First entry has ordinal 1, this is the HIGHEST ordinal in the LFN. The other entries follow in descending ordinal. */
+			for (unsigned int i=0;i < 0x40;i++) lfn_ord_found[i] = false;
+			lfn_checksum = dlfn->LDIR_Chksum;
+			memset(lfind_name,0,LFN_NAMELENGTH);
+			lfnRange.clear();
+			lfnRange.dirPos_start = dirPos - 1; /* NTS: The code above has already incremented dirPos */
+		}
+
+		if (lfn_max_ord != 0 && (dlfn->LDIR_Ord & 0x3F) > 0 && (dlfn->LDIR_Ord & 0x3Fu) <= lfn_max_ord && dlfn->LDIR_Chksum == lfn_checksum) {
+			unsigned int oidx = (dlfn->LDIR_Ord & 0x3Fu) - 1u;
+			unsigned int stridx = oidx * 13u, len = 0;
+			uint16_t lchar = 0;
+			char lname[27] = {0};
+			char text[10];
+			uint16_t uname[4];
+
+			for (unsigned int i=0;i < 5;i++) {
+				text[0] = text[1] = text[2] = 0;
+				lchar = (uint16_t)(dlfn->LDIR_Name1[i]);
+				if (lchar < 0x100 || lchar == 0xFFFF)
+					lname[len++] = lchar != 0xFFFF && CodePageHostToGuestUTF16(text,&lchar) && text[0] && !text[1] ? text[0] : (char)(lchar & 0xFF);
+				else {
+					uname[0]=lchar;
+					uname[1]=0;
+					if (CodePageHostToGuestUTF16(text,uname)) {
+						lname[len++] = (char)(text[0] & 0xFF);
+						lname[len++] = (char)(text[1] & 0xFF);
+					} else
+						lname[len++] = '_';
+				}
+			}
+			for (unsigned int i=0;i < 6;i++) {
+				text[0] = text[1] = text[2] = 0;
+				lchar = (uint16_t)(dlfn->LDIR_Name2[i]);
+				if (lchar < 0x100 || lchar == 0xFFFF)
+					lname[len++] = lchar != 0xFFFF && CodePageHostToGuestUTF16(text,&lchar) && text[0] && !text[1] ? text[0] : (char)(lchar & 0xFF);
+				else {
+					char text[10];
+					uint16_t uname[4];
+					uname[0]=lchar;
+					uname[1]=0;
+					text[0] = 0;
+					text[1] = 0;
+					text[2] = 0;
+					if (CodePageHostToGuestUTF16(text,uname)) {
+						lname[len++] = (char)(text[0] & 0xFF);
+						lname[len++] = (char)(text[1] & 0xFF);
+					} else
+						lname[len++] = '_';
+				}
+			}
+			for (unsigned int i=0;i < 2;i++) {
+				text[0] = text[1] = text[2] = 0;
+				lchar = (uint16_t)(dlfn->LDIR_Name3[i]);
+				if (lchar < 0x100 || lchar == 0xFFFF)
+					lname[len++] = lchar != 0xFFFF && CodePageHostToGuestUTF16(text,&lchar) && text[0] && !text[1] ? text[0] : (char)(lchar & 0xFF);
+				else {
+					char text[10];
+					uint16_t uname[4];
+					uname[0]=lchar;
+					uname[1]=0;
+					text[0] = 0;
+					text[1] = 0;
+					text[2] = 0;
+					if (CodePageHostToGuestUTF16(text,uname)) {
+						lname[len++] = (char)(text[0] & 0xFF);
+						lname[len++] = (char)(text[1] & 0xFF);
+					} else
+						lname[len++] = '_';
+				}
+			}
+			lname[len] = 0;
+			if ((stridx+len) <= LFN_NAMELENGTH) {
+				std::string full = std::string(lname) + std::string(lfind_name);
+				strcpy(lfind_name, full.c_str());
+				lfn_ord_found[oidx] = true;
+			}
+		}
+
 		goto nextfile;
+#endif
 	} else {
 		if (~attrs & sectbuf[entryoffset].attrib & (DOS_ATTR_DIRECTORY | DOS_ATTR_VOLUME) ) {
 			lfind_name[0] = 0; /* LFN code will memset() it in full upon next dirent */
@@ -2703,7 +3402,42 @@ nextfile:
 		}
 	}
 
-	if (attrs != DOS_ATTR_VOLUME && !WildFileCmp(find_name,srch_pattern)) goto nextfile;
+	if (lfn_max_ord != 0) {
+		bool ok = false;
+		unsigned int complete = 0;
+		for (unsigned int i=0;i < lfn_max_ord;i++) complete += lfn_ord_found[i]?1:0;
+
+		if (complete == lfn_max_ord) {
+			unsigned char chk = 0;
+			for (unsigned int i=0;i < 11;i++) {
+				chk = ((chk & 1u) ? 0x80u : 0x00u) + (chk >> 1u) + sectbuf[entryoffset].entryname[i];
+			}
+
+			if (lfn_checksum == chk) {
+				lfnRange.dirPos_end = dirPos - 1; /* NTS: The code above has already incremented dirPos */
+				ok = true;
+			}
+		}
+
+		if (!ok) {
+			lfind_name[0] = 0; /* LFN code will memset() it in full upon next dirent */
+			lfn_max_ord = 0;
+			lfnRange.clear();
+		}
+	}
+	else {
+		lfind_name[0] = 0; /* LFN code will memset() it in full upon next dirent */
+		lfn_max_ord = 0;
+		lfnRange.clear();
+	}
+
+	/* Compare name to search pattern. Skip long filename match if no long filename given. */
+	if (attrs != DOS_ATTR_VOLUME && (!(WildFileCmp(find_name,srch_pattern) || (lfn_max_ord != 0 && lfind_name[0] != 0 && LWildFileCmp(lfind_name,srch_pattern))))) {
+		lfind_name[0] = 0; /* LFN code will memset() it in full upon next dirent */
+		lfn_max_ord = 0;
+		lfnRange.clear();
+		goto nextfile;
+	}
 
 	// Drive emulation does not need to require a LFN in case there is no corresponding 8.3 names.
 	if (lfind_name[0] == 0) strcpy(lfind_name,find_name);
@@ -2712,7 +3446,7 @@ nextfile:
 
 	//dta.SetResult(find_name, foundEntry->entrysize, foundEntry->crtDate, foundEntry->crtTime, foundEntry->attrib);
 
-	dta.SetResult(find_name,foundEntry->entrysize, foundEntry->modDate, foundEntry->modTime, foundEntry->attrib);
+	dta.SetResult(find_name, lfind_name, foundEntry->entrysize, 0, foundEntry->modDate, foundEntry->modTime, foundEntry->attrib);
 
 	return true;
 }
@@ -2722,7 +3456,7 @@ bool fatDrive::FindNext(DOS_DTA &dta) {
 
 	direntry dummyClust = {};
 
-	return FindNextInternal(dta.GetDirIDCluster(),dta,&dummyClust);
+	return FindNextInternal(lfn_filefind_handle>=LFN_FILEFIND_MAX?dta.GetDirIDCluster():(dnum[lfn_filefind_handle]?dnum[lfn_filefind_handle]:0), dta, &dummyClust);
 }
 
 
@@ -2774,22 +3508,23 @@ bool fatDrive::GetFileAttr(const char *name, uint16_t *attr) {
 }
 
 bool fatDrive::GetFileAttrEx(char* name, struct stat *status) {
-	FileStat_Block entry;
-	if (!FileStat(name,&entry)) return false;
-	*status = {};
-	status->st_mode = (entry.attr & DOS_ATTR_DIRECTORY ? S_IFDIR : S_IFREG) | S_IRUSR;
-	if (!readonly && !(entry.attr & DOS_ATTR_READ_ONLY)) status->st_mode |= S_IWUSR;
-	status->st_size = entry.size;
-	return true;
+    (void)name;
+    (void)status;
+	return false;
 }
 
 unsigned long fatDrive::GetCompressedSize(char* name) {
-	FileStat_Block entry;
-	if (!FileStat(name,&entry)) return 0xffffffffUL;
-	const uint32_t cluster = getClusterSize();
-	return (entry.size + cluster - 1) / cluster * cluster;
+    (void)name;
+	return 0;
 }
 
+#if defined (WIN32)
+HANDLE fatDrive::CreateOpenFile(const char* name) {
+    (void)name;
+	DOS_SetError(1);
+	return INVALID_HANDLE_VALUE;
+}
+#endif
 
 unsigned long fatDrive::GetSerial() {
 	if (BPB.is_fat32())
@@ -2829,7 +3564,7 @@ bool fatDrive::directoryBrowse(uint32_t dirClustNumber, direntry *useEntry, int3
 		if(tmpsector == 0) return false;
 	}
 
-	readSector(tmpsector,sectbuf);
+	if (readSector(tmpsector,sectbuf)) return false;
 	if (sectbuf[entryoffset].entryname[0] == 0x00) return false; /* End of directory list? */
 	copyDirEntry(&sectbuf[entryoffset], useEntry);
 	return true;
@@ -2864,14 +3599,13 @@ bool fatDrive::directoryChange(uint32_t dirClustNumber, const direntry *useEntry
 		if(tmpsector == 0) return false;
 	}
 
-	readSector(tmpsector,sectbuf);
+	if (readSector(tmpsector,sectbuf)) return false;
 	if (sectbuf[entryoffset].entryname[0] == 0x00) return false; /* End of directory list? */
 	copyDirEntry(useEntry, &sectbuf[entryoffset]);
-	writeSector(tmpsector, sectbuf);
-	return true;
+	return !writeSector(tmpsector, sectbuf);
 }
 
-bool fatDrive::addDirectoryEntry(uint32_t dirClustNumber, const direntry& useEntry) {
+bool fatDrive::addDirectoryEntry(uint32_t dirClustNumber, const direntry& useEntry,const char *lfn) {
 	if (unformatted) return false;
 
 	clusterChainMemory dir_ccm;
@@ -2884,6 +3618,38 @@ bool fatDrive::addDirectoryEntry(uint32_t dirClustNumber, const direntry& useEnt
 	unsigned int found = 0;
 	uint16_t dirPosFound = 0;
 
+	unsigned int len = 0;
+	uint16_t lfnw[LFN_NAMELENGTH+13] = {0};
+	if (lfn != NULL && *lfn != 0) {
+		/* 13 characters per LFN entry */
+		bool lead = false;
+		char text[3];
+		uint16_t uname[4];
+		for (const char *scan = lfn; *scan; scan++) {
+			if (lead) {
+				lead = false;
+				text[0]=*(scan-1)&0xFF;
+				text[1]=*scan&0xFF;
+				text[2]=0;
+				uname[0]=0;
+				uname[1]=0;
+				if (CodePageGuestToHostUTF16(uname,text)&&uname[0]!=0&&uname[1]==0) {
+					lfnw[len++] = uname[0];
+				} else {
+					lfnw[len++] = *(scan-1)&0xFF;
+					if (len < LFN_NAMELENGTH) lfnw[len++] = *scan&0xFF;
+				}
+			} else if (*(scan+1) && ((IS_PC98_ARCH && shiftjis_lead_byte(*scan&0xFF)) || (isDBCSCP() && isKanji1_gbk(*scan&0xFF)))) lead = true;
+			else if (dos.loaded_codepage != 437) {
+				text[0]=*scan&0xFF;
+				text[1]=0;
+				lfnw[len++] = CodePageGuestToHostUTF16(uname,text)&&uname[0]!=0&&uname[1]==0 ? uname[0] : (uint16_t)((unsigned char)(*scan));
+			} else
+				lfnw[len++] = (uint16_t)((unsigned char)(*scan));
+		}
+		lfnw[len] = 0;
+		need = (unsigned int)(1 + (len + 12) / 13); /*round up*/;
+	}
 
 	size_t dirent_per_sector = getSectSize() / sizeof(direntry);
 	assert(dirent_per_sector <= MAX_DIRENTS_PER_SECTOR);
@@ -2903,8 +3669,7 @@ bool fatDrive::addDirectoryEntry(uint32_t dirClustNumber, const direntry& useEnt
 			if(tmpsector == 0) {
 				uint32_t newClust;
 				newClust = appendCluster(dirClustNumber, &dir_ccm);
-				if(newClust == 0) return false;
-				zeroOutCluster(newClust);
+				if(newClust == 0 || !zeroOutCluster(newClust)) return false;
 				/* Try again to get tmpsector */
 				tmpsector = getAbsoluteSectFromChain(dirClustNumber, logentsector, &dir_ccm);
 				if(tmpsector == 0) return false; /* Give up if still can't get more room for directory */
@@ -2912,7 +3677,7 @@ bool fatDrive::addDirectoryEntry(uint32_t dirClustNumber, const direntry& useEnt
 		}
 
 		if (!sectbuf_valid || sectbuf_sector != tmpsector) {
-			readSector(tmpsector,sectbuf);
+			if (readSector(tmpsector,sectbuf)) return false;
 			sectbuf_sector = tmpsector;
 			sectbuf_valid = true;
 		}
@@ -2922,32 +3687,93 @@ bool fatDrive::addDirectoryEntry(uint32_t dirClustNumber, const direntry& useEnt
 			if (found == 0) dirPosFound = dirPos;
 
 			if ((++found) >= need) {
-				copyDirEntry(&useEntry, &sectbuf[entryoffset]);
-				writeSector(tmpsector,sectbuf);
+				const uint32_t shortSector = tmpsector;
+				const uint32_t shortOffset = entryoffset;
 
+				/* Add LFN entries */
+				if (need != 1/*LFN*/) {
+					uint16_t lfnbuf[LFN_NAMELENGTH+13]; /* on disk, LFNs are WCHAR unicode (UCS-16) */
 
-				break;
+					assert(lfn != NULL && len != 0);
+
+					unsigned int o = 0;
+					const uint16_t *scan = lfnw;
+
+					while (*scan) {
+						if (o >= LFN_NAMELENGTH) return false; /* Nope! */
+						lfnbuf[o++] = (uint16_t)(*scan++);
+					}
+
+					/* on disk, LFNs are padded with 0x0000 followed by a run of 0xFFFF to fill the dirent */
+					lfnbuf[o++] = 0x0000;
+					for (unsigned int i=0;i < 13;i++) lfnbuf[o++] = 0xFFFF;
+					assert(o <= (LFN_NAMELENGTH+13));
+
+					unsigned char chk = 0;
+					for (unsigned int i=0;i < 11;i++) {
+						chk = ((chk & 1u) ? 0x80u : 0x00u) + (chk >> 1u) + useEntry.entryname[i];
+					}
+
+					dirPos = dirPosFound;
+					for (unsigned int s=0;s < (need-1u);s++) {
+						unsigned int lfnsrci = (need-2u-s);
+						unsigned int lfnsrc = lfnsrci * 13;
+
+						logentsector = ((uint32_t)((size_t)dirPos / dirent_per_sector)); /* Logical entry sector */
+						entryoffset = ((uint32_t)((size_t)dirPos % dirent_per_sector)); /* Index offset within sector */
+
+						if(dirClustNumber==0) {
+							assert(!BPB.is_fat32());
+							if(dirPos >= BPB.v.BPB_RootEntCnt) return false;
+							tmpsector = firstRootDirSect+logentsector;
+						} else {
+							tmpsector = getAbsoluteSectFromChain(dirClustNumber, logentsector, &dir_ccm);
+							/* A zero sector number can't happen - we need to allocate more room for this directory*/
+							if(tmpsector == 0) return false;
+						}
+						if (readSector(tmpsector,sectbuf)) return false;
+
+#if !defined(OSFREE)
+						direntry_lfn *dlfn = (direntry_lfn*)(&sectbuf[entryoffset]);
+
+						memset(dlfn,0,sizeof(*dlfn));
+
+						dlfn->LDIR_Ord = (s == 0 ? 0x40 : 0x00) + lfnsrci + 1;
+						dlfn->LDIR_Chksum = chk;
+						dlfn->attrib = 0x0F;
+
+						for (unsigned int i=0;i < 5;i++) dlfn->LDIR_Name1[i] = lfnbuf[lfnsrc++];
+						for (unsigned int i=0;i < 6;i++) dlfn->LDIR_Name2[i] = lfnbuf[lfnsrc++];
+						for (unsigned int i=0;i < 2;i++) dlfn->LDIR_Name3[i] = lfnbuf[lfnsrc++];
+#endif
+
+						if (writeSector(tmpsector,sectbuf)) return false;
+						dirPos++;
+					}
+				}
+
+				// Only the short entry links the cluster into the parent directory.
+				if (tmpsector != shortSector && readSector(shortSector,sectbuf)) return false;
+				copyDirEntry(&useEntry, &sectbuf[shortOffset]);
+				return !writeSector(shortSector,sectbuf);
 			}
 		}
 		else {
 			found = 0;
 		}
 
-		dirPos++;
+		if (++dirPos == 0) return false;
 	}
-
-	return true;
 }
 
-void fatDrive::zeroOutCluster(uint32_t clustNumber) {
-	uint8_t secBuffer[SECTOR_SIZE_MAX];
-
-	memset(&secBuffer[0], 0, SECTOR_SIZE_MAX);
-
-	unsigned int i;
-	for(i=0;i<BPB.v.BPB_SecPerClus;i++) {
-		writeSector(getAbsoluteSectFromChain(clustNumber,i), &secBuffer[0]);
+bool fatDrive::zeroOutCluster(uint32_t clustNumber) {
+	uint8_t secBuffer[SECTOR_SIZE_MAX] = {};
+	const uint32_t first = getClustFirstSect(clustNumber);
+	if (!first) return false;
+	for(unsigned int i=0;i<BPB.v.BPB_SecPerClus;i++) {
+		if (writeSector(first + i, secBuffer)) return false;
 	}
+	return true;
 }
 
 bool fatDrive::MakeDir(const char *dir) {
@@ -2955,6 +3781,7 @@ bool fatDrive::MakeDir(const char *dir) {
 
 	checkDiskChange();
 
+	const char *lfn = NULL;
 
 	if (readonly) {
 		DOS_SetError(DOSERR_WRITE_PROTECTED);
@@ -2963,7 +3790,7 @@ bool fatDrive::MakeDir(const char *dir) {
 	uint32_t dummyClust, dirClust, subEntry;
 	direntry tmpentry;
 	char dirName[DOS_NAMELENGTH_ASCII];
-	char pathName[11];
+	char pathName[11], path[DOS_PATHLENGTH];
 	uint16_t ct,cd;
 
 	/* you cannot mkdir root directory */
@@ -2988,19 +3815,35 @@ bool fatDrive::MakeDir(const char *dir) {
 
 	if(!allocateCluster(dummyClust, 0)) return false;
 
-	zeroOutCluster(dummyClust);
+#if !defined(OSFREE)
+	/* NTS: "dir" is the full relative path. For LFN creation to work we need only the final element of the path */
+	if (uselfn && !force_sfn) {
+		lfn = strrchr_dbcs((char *)dir,'\\');
+
+		if (lfn != NULL) {
+			lfn++; /* step past '\' */
+			strcpy(path, dir);
+			*(strrchr_dbcs(path,'\\')+1)=0;
+		} else {
+			lfn = dir; /* no path elements */
+			*path=0;
+		}
+
+		if (filename_not_strict_8x3(lfn)) {
+			char *sfn=Generate_SFN(path, lfn);
+			if (sfn!=NULL) convToDirFile(sfn, &pathName[0]);
+		} else
+			lfn = NULL;
+	}
+#endif
+
+	if (!zeroOutCluster(dummyClust)) {
+		deleteClustChain(dummyClust, 0);
+		DOS_SetError(DOSERR_ACCESS_DENIED);
+		return false;
+	}
 
 	time_t_to_DOS_DateTime(/*&*/ct,/*&*/cd,::time(NULL));
-
-	/* Add the new directory to the base directory */
-	memset(&tmpentry,0, sizeof(direntry));
-	memcpy(&tmpentry.entryname, &pathName[0], 11);
-	tmpentry.loFirstClust = (uint16_t)(dummyClust & 0xffff);
-	tmpentry.hiFirstClust = (uint16_t)(dummyClust >> 16);
-	tmpentry.attrib = DOS_ATTR_DIRECTORY;
-	tmpentry.modTime = ct;
-	tmpentry.modDate = cd;
-	addDirectoryEntry(dirClust, tmpentry);
 
 	/* Add the [.] and [..] entries to our new directory*/
 	/* [.] entry */
@@ -3011,10 +3854,11 @@ bool fatDrive::MakeDir(const char *dir) {
 	tmpentry.attrib = DOS_ATTR_DIRECTORY;
 	tmpentry.modTime = ct;
 	tmpentry.modDate = cd;
-	addDirectoryEntry(dummyClust, tmpentry);
+	direntry parentEntry = tmpentry;
+	memcpy(parentEntry.entryname, pathName, 11);
+	if (!addDirectoryEntry(dummyClust, tmpentry)) goto fail;
 
 	/* [..] entry */
-	memset(&tmpentry,0, sizeof(direntry));
 	memcpy(&tmpentry.entryname, "..         ", 11);
 	if (BPB.is_fat32() && dirClust == BPB.v32.BPB_RootClus) {
 		/* Windows 98 SCANDISK.EXE considers it an error for the '..' entry of a top level
@@ -3027,13 +3871,13 @@ bool fatDrive::MakeDir(const char *dir) {
 		tmpentry.loFirstClust = (uint16_t)(dirClust & 0xffff);
 		tmpentry.hiFirstClust = (uint16_t)(dirClust >> 16);
 	}
-	tmpentry.attrib = DOS_ATTR_DIRECTORY;
-	tmpentry.modTime = ct;
-	tmpentry.modDate = cd;
-	addDirectoryEntry(dummyClust, tmpentry);
-	//if(!getDirClustNum(dir, &dummyClust, false)) return false;
+	if (addDirectoryEntry(dummyClust, tmpentry) && addDirectoryEntry(dirClust, parentEntry, lfn))
+		return true;
 
-	return true;
+fail:
+	deleteClustChain(dummyClust, 0);
+	DOS_SetError(DOSERR_ACCESS_DENIED);
+	return false;
 }
 
 bool fatDrive::RemoveDir(const char *dir) {
@@ -3086,6 +3930,7 @@ bool fatDrive::RemoveDir(const char *dir) {
 	/* Return if directory is not empty */
 	if(filecount > 0) return false;
 
+#if !defined(OSFREE)
 	/* delete LFNs */
 	if (!dir_lfn_range.empty() && (dos.version.major >= 7 || uselfn)) {
 		/* last LFN entry should be fileidx */
@@ -3098,6 +3943,7 @@ bool fatDrive::RemoveDir(const char *dir) {
 			}
 		}
 	}
+#endif
 
 	/* remove primary 8.3 entry */
 	if (!directoryBrowse(dirClust, &tmpentry, subEntry)) return false;
@@ -3114,6 +3960,7 @@ bool fatDrive::Rename(const char * oldname, const char * newname) {
 
 	checkDiskChange();
 
+	const char *lfn = NULL;
 
     if (readonly) {
 		DOS_SetError(DOSERR_WRITE_PROTECTED);
@@ -3129,7 +3976,7 @@ bool fatDrive::Rename(const char * oldname, const char * newname) {
     direntry fileEntry1 = {}, fileEntry2 = {};
 	uint32_t dirClust1, subEntry1, dirClust2, subEntry2;
 	char dirName2[DOS_NAMELENGTH_ASCII];
-	char pathName2[11];
+	char pathName2[11], path[DOS_PATHLENGTH];
 	lfnRange_t dir_lfn_range;
 
 	/* Check that old name exists (file or directory) */
@@ -3138,7 +3985,7 @@ bool fatDrive::Rename(const char * oldname, const char * newname) {
 	dir_lfn_range = lfnRange;
 
 	/* Check if new name (file or directory) already exists, fail if so */
-	if(getFileDirEntry(newname, &fileEntry2, &dirClust2, &subEntry2, /*dirOk*/true)) return false;
+	if(getFileDirEntry(newname, &fileEntry2, &dirClust2, &subEntry2, /*dirOk*/true)&&!(uselfn&&!force_sfn&&strcmp(oldname, newname)&&!strcasecmp(oldname, newname))) return false;
 
 	/* Can we even get the name of the file itself? */
 	if(!getEntryName(newname, &dirName2[0])||!strlen(trim(dirName2))) return false;
@@ -3147,15 +3994,43 @@ bool fatDrive::Rename(const char * oldname, const char * newname) {
 	/* Can we find the base directory of the new name? (we know the parent dir of oldname in dirClust1) */
 	if(!getDirClustNum(newname, &dirClust2, true)) return false;
 
+#if !defined(OSFREE)
+	/* NTS: "newname" is the full relative path. For LFN creation to work we need only the final element of the path */
+	if (uselfn && !force_sfn) {
+		lfn = strrchr_dbcs((char *)newname,'\\');
+
+		if (lfn != NULL) {
+			lfn++; /* step past '\' */
+			strcpy(path, newname);
+			*(strrchr_dbcs(path,'\\')+1)=0;
+		} else {
+			lfn = newname; /* no path elements */
+			*path=0;
+		}
+
+		if (filename_not_strict_8x3(lfn)) {
+			char oldchar=fileEntry1.entryname[0];
+			fileEntry1.entryname[0] = 0xe5;
+			directoryChange(dirClust1, &fileEntry1, (int32_t)subEntry1);
+			char *sfn=Generate_SFN(path, lfn);
+			if (sfn!=NULL) convToDirFile(sfn, &pathName2[0]);
+			fileEntry1.entryname[0] = oldchar;
+			directoryChange(dirClust1, &fileEntry1, (int32_t)subEntry1);
+		} else
+			lfn = NULL;
+	}
+#endif
+
 	/* add new dirent */
 	memcpy(&fileEntry2, &fileEntry1, sizeof(direntry));
 	memcpy(&fileEntry2.entryname, &pathName2[0], 11);
-	addDirectoryEntry(dirClust2, fileEntry2);
+	if (!addDirectoryEntry(dirClust2, fileEntry2, lfn)) return false;
 
 	/* Remove old 8.3 SFN entry */
 	fileEntry1.entryname[0] = 0xe5;
 	directoryChange(dirClust1, &fileEntry1, (int32_t)subEntry1);
 
+#if !defined(OSFREE)
 	/* remove LFNs of old entry only if emulating LFNs or DOS version 7.0.
 	 * Earlier DOS versions ignore LFNs. */
 	if (!dir_lfn_range.empty() && (dos.version.major >= 7 || uselfn)) {
@@ -3169,6 +4044,7 @@ bool fatDrive::Rename(const char * oldname, const char * newname) {
 			}
 		}
 	}
+#endif
 
 	return true;
 }
@@ -3282,3 +4158,4 @@ void fatDrive::checkDiskChange(void) {
 			(unsigned long)RootDirSectors,(unsigned long)DataSectors);
 	}
 }
+#endif
